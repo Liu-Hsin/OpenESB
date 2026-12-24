@@ -29,7 +29,9 @@ fallback `Partitions` setting.
   the frozen store contract. A process crash can reset retry accounting when the
   original WAL message is replayed.
 - Shared forward/retry/DLQ metric names are recorded through the standard-library
-  `expvar` registry and are visible as JSON under `/debug/vars`; this package does
-  not add a Prometheus exposition endpoint.
+  `expvar` registry and are visible as JSON under `/debug/vars` on the default mux;
+  this package does not add a Prometheus exposition endpoint.
+- `go test -race ./...` and `go vet ./...` pass on the integrated committed
+  Agent A + Agent B branches.
 - Performance targets (5,000 QPS and P99 ≤ 50ms) have not been independently
   benchmarked in this environment.
