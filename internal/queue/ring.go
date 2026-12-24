@@ -68,7 +68,7 @@ func (r *RingBuffer) RangeFrom(offset int64, limit int) []*contract.Message {
 	}
 	result := make([]*contract.Message, count)
 	for i := 0; i < count; i++ {
-		result[i] = r.buf[(r.head+int(start)+i)%r.capacity]
+		result[i] = cloneMessage(r.buf[(r.head+int(start)+i)%r.capacity])
 	}
 	return result
 }

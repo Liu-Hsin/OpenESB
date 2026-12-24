@@ -20,14 +20,14 @@ func TestRingBufferPushPopAndWrap(t *testing.T) {
 	if r.Push(third) {
 		t.Fatal("Push on full ring succeeded")
 	}
-	if got, ok := r.Pop(); !ok || got != first {
+	if got, ok := r.Pop(); !ok || got.Offset != first.Offset {
 		t.Fatalf("Pop() = %v, %v; want first message", got, ok)
 	}
 	if !r.Push(third) {
 		t.Fatal("Push after Pop failed")
 	}
 	got := r.RangeFrom(1, 2)
-	if len(got) != 2 || got[0] != second || got[1] != third {
+	if len(got) != 2 || got[0].Offset != second.Offset || got[1].Offset != third.Offset {
 		t.Fatalf("RangeFrom() = %#v; want second and third messages", got)
 	}
 }
