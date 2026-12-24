@@ -6,21 +6,33 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/openesb/forwardmq/pkg/contract"
 )
 
+const dlqPartitionID int32 = 1<<31 - 1
+
 type partition struct {
-	id        int32
-	dir       string
-	mu        sync.RWMutex
-	enqueueMu sync.Mutex
-	commitMu  sync.Mutex
-	ring      *RingBuffer
-	committed int64
-	next      int64
-	writer    *walWriter
-	dlqCount  int64
+	id         int32
+	dir        string
+	mu         sync.RWMutex
+	enqueueMu  sync.Mutex
+	commitMu   sync.Mutex
+	cond       *sync.Cond
+	ring       *RingBuffer
+	committed  int64
+	next       int64
+	published  int64
+	reserved   int
+	pending    map[int64]*contract.Message
+	publishErr error
+	pendingWG  sync.WaitGroup
+	writer     *walWriter
+	dlqCount   int64
+	dlqCounts  []int64
+	fullSince  time.Time
+	isDLQ      bool
 }
 
 func routePartition(targetURL string, count int) (int32, error) {

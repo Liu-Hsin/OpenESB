@@ -5,26 +5,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/openesb/forwardmq/internal/observability"
 	"github.com/openesb/forwardmq/pkg/contract"
 )
+
+var logger = observability.NewLogger()
 
 type QueueStore struct {
 	cfg        StoreConfig
 	partitions []*partition
 	dlq        *partition
 	closed     atomic.Bool
+	closeDone  chan struct{}
+	closeErr   error
 }
 
 type PartitionStats struct {
-	Partition       int32 `json:"partition"`
-	Depth           int   `json:"depth"`
-	CommittedOffset int64 `json:"committed_offset"`
-	DLQCount        int64 `json:"dlq_count"`
+	Partition               int32   `json:"partition"`
+	Depth                   int     `json:"depth"`
+	CommittedOffset         int64   `json:"committed_offset"`
+	DLQCount                int64   `json:"dlq_count"`
+	WALFsyncDurationSeconds float64 `json:"-"`
 }
 
 var _ contract.QueueStore = (*QueueStore)(nil)
@@ -37,7 +43,9 @@ func NewQueueStore(cfg StoreConfig) (contract.QueueStore, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
-	store := &QueueStore{cfg: cfg, partitions: make([]*partition, cfg.Partitions)}
+	store := &QueueStore{
+		cfg: cfg, partitions: make([]*partition, cfg.Partitions), closeDone: make(chan struct{}),
+	}
 	for id := range store.partitions {
 		p, err := openPartition(cfg, int32(id), false)
 		if err != nil {
@@ -46,7 +54,7 @@ func NewQueueStore(cfg StoreConfig) (contract.QueueStore, error) {
 		}
 		store.partitions[id] = p
 	}
-	dlq, err := openPartition(cfg, int32(cfg.Partitions), true)
+	dlq, err := openPartition(cfg, dlqPartitionID, true)
 	if err != nil {
 		_ = store.Close()
 		return nil, fmt.Errorf("open DLQ partition: %w", err)
@@ -60,18 +68,17 @@ func openPartition(cfg StoreConfig, id int32, isDLQ bool) (*partition, error) {
 	if err != nil {
 		return nil, err
 	}
-	records, segments, next, err := recoverWAL(cfg.DataDir, id, committed)
+	records, segments, next, discarded, err := recoverWALLimited(cfg.DataDir, id, committed, cfg.QueueCapacity)
 	if err != nil {
 		return nil, err
 	}
 	if next < committed+1 {
 		next = committed + 1
 	}
-	if len(records) > cfg.QueueCapacity {
-		slog.Warn("recovery exceeded queue capacity; keeping newest messages",
+	if discarded > 0 {
+		logger.Warn("recovery exceeded queue capacity; keeping newest messages",
 			"ts", time.Now().UnixMilli(), "trace_id", "", "partition", id,
-			"recovered", len(records), "capacity", cfg.QueueCapacity)
-		records = records[len(records)-cfg.QueueCapacity:]
+			"discarded", discarded, "capacity", cfg.QueueCapacity)
 	}
 	base := committed + 1
 	if len(records) > 0 {
@@ -84,7 +91,14 @@ func openPartition(cfg StoreConfig, id int32, isDLQ bool) (*partition, error) {
 		dir:       cfg.DataDir,
 		committed: committed,
 		next:      next,
+		published: next,
+		pending:   make(map[int64]*contract.Message),
 		ring:      NewRingBuffer(cfg.QueueCapacity, base),
+		isDLQ:     isDLQ,
+	}
+	p.cond = sync.NewCond(&p.mu)
+	if isDLQ {
+		p.dlqCounts = make([]int64, cfg.Partitions)
 	}
 	for _, record := range records {
 		msg := fromEnvelope(record.entry.Message)
@@ -94,9 +108,15 @@ func openPartition(cfg StoreConfig, id int32, isDLQ bool) (*partition, error) {
 			}
 			msg.Headers["X-DLQ-Reason"] = record.entry.Reason
 		}
+		if isDLQ && record.entry.SourcePartition >= 0 && int(record.entry.SourcePartition) < cfg.Partitions {
+			p.dlqCounts[record.entry.SourcePartition]++
+		}
 		if !p.ring.Push(msg) {
 			return nil, errors.New("recovered messages exceed queue capacity")
 		}
+	}
+	if p.ring.Len() == cfg.QueueCapacity {
+		p.fullSince = time.Now()
 	}
 	p.dlqCount = int64(next)
 	p.writer, err = newWALWriter(cfg.DataDir, id, cfg.WALSegmentBytes, cfg.WALBatchSize,
@@ -127,21 +147,45 @@ func (s *QueueStore) enqueue(ctx context.Context, p *partition, msg *contract.Me
 		return 0, contract.ErrNotReady
 	}
 	p.enqueueMu.Lock()
-	defer p.enqueueMu.Unlock()
+	enqueueLocked := true
+	defer func() {
+		if enqueueLocked {
+			p.enqueueMu.Unlock()
+		}
+	}()
 	if s.closed.Load() {
 		return 0, contract.ErrNotReady
+	}
+	if p.writer.failed() {
+		return 0, fmt.Errorf("%w: WAL writer is unavailable", contract.ErrStorage)
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	p.mu.RLock()
-	if p.ring.Len() >= p.ring.capacity {
-		p.mu.RUnlock()
+	p.mu.Lock()
+	if p.publishErr != nil {
+		err := p.publishErr
+		p.mu.Unlock()
+		return 0, fmt.Errorf("%w: %v", contract.ErrStorage, err)
+	}
+	if p.ring.Len()+p.reserved >= p.ring.capacity {
+		if p.fullSince.IsZero() {
+			p.fullSince = time.Now()
+		}
+		p.mu.Unlock()
 		return 0, contract.ErrQueueFull
 	}
 	offset := p.next
-	p.mu.RUnlock()
+	p.next++
+	p.reserved++
+	if p.ring.Len()+p.reserved >= p.ring.capacity && p.fullSince.IsZero() {
+		p.fullSince = time.Now()
+	}
+	p.pendingWG.Add(1)
+	p.mu.Unlock()
+	defer p.pendingWG.Done()
 
+	sourcePartition := msg.Partition
 	enqueued := cloneMessage(msg)
 	enqueued.Partition = p.id
 	enqueued.Offset = offset
@@ -154,27 +198,85 @@ func (s *QueueStore) enqueue(ctx context.Context, p *partition, msg *contract.Me
 		}
 		enqueued.Headers["X-DLQ-Reason"] = reason
 	}
-	payload, err := json.Marshal(walEntry{Message: toEnvelope(enqueued), Reason: reason})
+	payload, err := json.Marshal(walEntry{
+		Message: toEnvelope(enqueued), Reason: reason, SourcePartition: sourcePartition,
+	})
 	if err != nil {
+		p.releaseReservation(offset)
+		p.mu.Lock()
+		if p.next == offset+1 {
+			p.next--
+		}
+		p.mu.Unlock()
 		return 0, fmt.Errorf("%w: encode WAL message: %v", contract.ErrStorage, err)
 	}
-	if err := p.writer.append(offset, payload); err != nil {
+	if p.writer.failed() {
+		p.releaseReservation(offset)
+		p.mu.Lock()
+		if p.next == offset+1 {
+			p.next--
+		}
+		p.mu.Unlock()
+		return 0, fmt.Errorf("%w: WAL writer is unavailable", contract.ErrStorage)
+	}
+	done := p.writer.submit(offset, payload)
+	p.enqueueMu.Unlock()
+	enqueueLocked = false
+
+	if err := <-done; err != nil {
+		p.releaseReservation(offset)
 		return 0, fmt.Errorf("%w: %v", contract.ErrStorage, err)
 	}
 
 	p.mu.Lock()
-	pushed := p.ring.Push(enqueued)
-	if pushed {
-		p.next++
-		if reason != "" {
+	p.pending[offset] = enqueued
+	for {
+		next, ok := p.pending[p.published]
+		if !ok {
+			break
+		}
+		if !p.ring.Push(next) {
+			p.publishErr = fmt.Errorf("partition %d ring rejected persisted offset %d", p.id, p.published)
+			p.cond.Broadcast()
+			p.mu.Unlock()
+			return 0, fmt.Errorf("%w: %v", contract.ErrStorage, p.publishErr)
+		}
+		delete(p.pending, p.published)
+		p.published++
+		p.reserved--
+		if p.isDLQ {
 			p.dlqCount++
+			if sourcePartition >= 0 && int(sourcePartition) < len(p.dlqCounts) {
+				p.dlqCounts[sourcePartition]++
+			}
 		}
 	}
-	p.mu.Unlock()
-	if !pushed {
-		return 0, fmt.Errorf("%w: durable message could not enter memory queue", contract.ErrStorage)
+	if p.ring.Len() < p.ring.capacity && p.reserved == 0 {
+		p.fullSince = time.Time{}
 	}
+	p.cond.Broadcast()
+	for p.published <= offset && p.publishErr == nil {
+		p.cond.Wait()
+	}
+	if p.publishErr != nil {
+		err := p.publishErr
+		p.mu.Unlock()
+		return 0, fmt.Errorf("%w: %v", contract.ErrStorage, err)
+	}
+	p.mu.Unlock()
 	return offset, nil
+}
+
+func (p *partition) releaseReservation(offset int64) {
+	p.mu.Lock()
+	if _, ok := p.pending[offset]; !ok && p.reserved > 0 {
+		p.reserved--
+	}
+	if p.ring.Len()+p.reserved < p.ring.capacity {
+		p.fullSince = time.Time{}
+	}
+	p.cond.Broadcast()
+	p.mu.Unlock()
 }
 
 func (s *QueueStore) Fetch(ctx context.Context, id int32, offset int64, limit int) ([]*contract.Message, error) {
@@ -197,6 +299,9 @@ func (s *QueueStore) Commit(ctx context.Context, id int32, offset int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if offset < 0 {
+		return contract.ErrInvalidParam
+	}
 	p, err := s.getPartition(id)
 	if err != nil {
 		return err
@@ -208,7 +313,7 @@ func (s *QueueStore) Commit(ctx context.Context, id int32, offset int64) error {
 		p.mu.RUnlock()
 		return nil
 	}
-	if offset >= p.next {
+	if offset >= p.published {
 		p.mu.RUnlock()
 		return contract.ErrInvalidParam
 	}
@@ -220,6 +325,9 @@ func (s *QueueStore) Commit(ctx context.Context, id int32, offset int64) error {
 	p.mu.Lock()
 	p.committed = offset
 	p.ring.RemoveBefore(offset + 1)
+	if p.ring.Len()+p.reserved < p.ring.capacity {
+		p.fullSince = time.Time{}
+	}
 	p.mu.Unlock()
 	if err := p.writer.removeCommitted(offset); err != nil {
 		return fmt.Errorf("%w: %v", contract.ErrStorage, err)
@@ -237,39 +345,47 @@ func (s *QueueStore) PutDLQ(ctx context.Context, msg *contract.Message, reason s
 
 func (s *QueueStore) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
-		return nil
+		<-s.closeDone
+		return s.closeErr
 	}
 	var closeErr error
+	defer close(s.closeDone)
 	all := append(append([]*partition(nil), s.partitions...), s.dlq)
 	for _, p := range all {
 		if p == nil {
 			continue
 		}
 		p.enqueueMu.Lock()
+		p.enqueueMu.Unlock()
+		p.pendingWG.Wait()
 		if err := p.writer.close(); err != nil && closeErr == nil {
 			closeErr = err
 		}
-		p.enqueueMu.Unlock()
 	}
-	return closeErr
+	s.closeErr = closeErr
+	return s.closeErr
 }
 
 func (s *QueueStore) Stats() []PartitionStats {
 	stats := make([]PartitionStats, 0, len(s.partitions))
 	s.dlq.mu.RLock()
-	dlqCount := s.dlq.dlqCount
-	s.dlq.mu.RUnlock()
 	for _, p := range s.partitions {
 		p.mu.RLock()
 		stats = append(stats, PartitionStats{
-			Partition:       p.id,
-			Depth:           p.ring.Len(),
-			CommittedOffset: p.committed,
-			DLQCount:        dlqCount,
+			Partition:               p.id,
+			Depth:                   p.ring.Len(),
+			CommittedOffset:         p.committed,
+			DLQCount:                s.dlq.dlqCounts[p.id],
+			WALFsyncDurationSeconds: p.writer.fsyncDurationSeconds(),
 		})
 		p.mu.RUnlock()
 	}
+	s.dlq.mu.RUnlock()
 	return stats
+}
+
+func (s *QueueStore) PartitionCount() int {
+	return len(s.partitions)
 }
 
 func (s *QueueStore) Ready() bool {
@@ -280,6 +396,50 @@ func (s *QueueStore) Ready() bool {
 		if p == nil || p.writer.failed() {
 			return false
 		}
+	}
+	now := time.Now()
+	for _, p := range s.partitions {
+		p.mu.RLock()
+		fullSince := p.fullSince
+		publishErr := p.publishErr
+		p.mu.RUnlock()
+		if publishErr != nil {
+			return false
+		}
+		if !fullSince.IsZero() && now.Sub(fullSince) >= time.Second {
+			return false
+		}
+	}
+	return !s.closed.Load() && s.dataDirWritable()
+}
+
+func (s *QueueStore) dataDirWritable() bool {
+	f, err := os.CreateTemp(s.cfg.DataDir, ".ready-*")
+	if err != nil {
+		logger.Warn("readiness write check failed", "ts", time.Now().UnixMilli(), "trace_id", "", "error", err)
+		return false
+	}
+	name := f.Name()
+	if _, err := f.Write([]byte{0}); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		logger.Warn("readiness write check failed", "ts", time.Now().UnixMilli(), "trace_id", "", "error", err)
+		return false
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		logger.Warn("readiness sync check failed", "ts", time.Now().UnixMilli(), "trace_id", "", "error", err)
+		return false
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		logger.Warn("readiness close check failed", "ts", time.Now().UnixMilli(), "trace_id", "", "error", err)
+		return false
+	}
+	if err := os.Remove(name); err != nil {
+		logger.Warn("readiness cleanup failed", "ts", time.Now().UnixMilli(), "trace_id", "", "error", err)
+		return false
 	}
 	return true
 }
@@ -320,4 +480,3 @@ func fromEnvelope(msg *messageEnvelope) *contract.Message {
 		Attempt: msg.Attempt, NextRetryAt: msg.NextRetryAt, MaxAttempts: msg.MaxAttempts,
 	}
 }
-
