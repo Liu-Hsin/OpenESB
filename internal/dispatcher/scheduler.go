@@ -82,9 +82,20 @@ func (s *Scheduler) Run(fetchCtx, dispatchCtx context.Context) error {
 			continue
 		}
 		interval = s.cfg.FetchInterval
+		if messages[0] == nil {
+			return errors.New("queue store returned nil message")
+		}
+		expectedOffset := messages[0].Offset
 		for _, msg := range messages {
 			if msg == nil {
 				return errors.New("queue store returned nil message")
+			}
+			if msg.Partition != s.partition {
+				return fmt.Errorf("queue store returned partition %d message while fetching partition %d", msg.Partition, s.partition)
+			}
+			if msg.Offset != expectedOffset {
+				return fmt.Errorf("queue store returned non-contiguous offset %d, expected %d for partition %d",
+					msg.Offset, expectedOffset, s.partition)
 			}
 			if !s.committer.Track(msg.Offset) {
 				return fmt.Errorf("duplicate or stale offset %d from partition %d", msg.Offset, s.partition)
@@ -94,6 +105,7 @@ func (s *Scheduler) Run(fetchCtx, dispatchCtx context.Context) error {
 				return fmt.Errorf("submit partition %d offset %d: %w", s.partition, msg.Offset, err)
 			}
 			cursor = msg.Offset + 1
+			expectedOffset++
 		}
 	}
 }

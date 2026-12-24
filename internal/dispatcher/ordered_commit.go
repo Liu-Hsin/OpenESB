@@ -4,11 +4,21 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/openesb/forwardmq/pkg/contract"
 )
+
+var commitLogger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+		if attr.Key == slog.TimeKey {
+			attr.Key = "ts"
+		}
+		return attr
+	},
+}))
 
 type OrderedCommitter struct {
 	store     contract.QueueStore
@@ -93,13 +103,16 @@ func (c *OrderedCommitter) Done(ctx context.Context, offset int64, _ bool) error
 				if ctx.Err() != nil {
 					return fmt.Errorf("commit partition %d offset %d: %w", c.partition, commitOffset, ctx.Err())
 				}
-				slog.Error("offset commit failed; retrying",
-					"partition", c.partition, "offset", commitOffset, "error", err)
+				commitLogger.Error("offset commit failed; retrying",
+					"trace_id", "", "partition", c.partition, "offset", commitOffset, "error", err)
 				timer := time.NewTimer(100 * time.Millisecond)
 				select {
 				case <-ctx.Done():
 					if !timer.Stop() {
-						<-timer.C
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
 					return fmt.Errorf("commit partition %d offset %d: %w", c.partition, commitOffset, ctx.Err())
 				case <-timer.C:

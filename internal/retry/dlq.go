@@ -13,6 +13,7 @@ const (
 	ReasonNonRetryable4xx     = "non_retryable_4xx"
 	ReasonInvalidTargetURL    = "invalid_target_url"
 	ReasonShutdownPending     = "shutdown_pending_retry"
+	ReasonRetryQueueFull      = "retry_queue_full"
 )
 
 func PutDLQ(ctx context.Context, store contract.QueueStore, msg *contract.Message, reason string) error {

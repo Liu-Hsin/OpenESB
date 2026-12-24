@@ -50,6 +50,7 @@ func TestTimingWheelRotatesAndDrainsOnClose(t *testing.T) {
 	if err := wheel.Schedule(&contract.Message{ID: "pending"}, time.Second); err != nil {
 		t.Fatal(err)
 	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- wheel.Run(ctx) }()
@@ -65,5 +66,15 @@ func TestTimingWheelRotatesAndDrainsOnClose(t *testing.T) {
 	defer mu.Unlock()
 	if len(drained) != 1 || drained[0] != "pending" {
 		t.Fatalf("drained = %v, want [pending]", drained)
+	}
+}
+
+func TestTimingWheelRejectsBeyondCapacity(t *testing.T) {
+	wheel := NewTimingWheelWithCapacity(1, nil, nil)
+	if err := wheel.Schedule(&contract.Message{ID: "one"}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := wheel.Schedule(&contract.Message{ID: "two"}, time.Second); err != ErrTimingWheelFull {
+		t.Fatalf("second Schedule() error = %v, want ErrTimingWheelFull", err)
 	}
 }

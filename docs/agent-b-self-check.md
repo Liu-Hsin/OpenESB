@@ -1,0 +1,35 @@
+# Agent B self-check
+
+## Delivered API
+
+- `forwarder.NewForwarder(cfg, store) *Forwarder`
+- `(*Forwarder).Run(ctx) error`
+
+The implementation uses only the standard library and the frozen `contract.QueueStore`.
+It does not modify `cmd/`, `pkg/contract/`, `internal/gateway/`, or `internal/queue/`.
+
+## Configuration
+
+`ForwarderConfig` defaults to 256 workers, 100-message fetches, 16 partitions, 512
+in-flight messages per partition, 32 concurrent requests and 100 QPS per host.
+HTTP timeouts default to 3s connect, 5s response headers and 10s total; response
+bodies are capped at 1 MiB. Retries default to 1s exponential backoff capped at
+60s, with a 10s/50%/10-sample circuit window and 30s cooldown. Shutdown defaults
+to 30s. The retry wheel is bounded to `Partitions * PartitionInflight` entries.
+When the store implements `PartitionCount() int`, that count overrides the
+fallback `Partitions` setting.
+
+## Reliability notes
+
+- Offsets stay uncommitted while a retry is only in memory. A successful delivery
+  or a durable DLQ write is required before the ordered committer advances; on
+  abrupt restart, the store can therefore replay the original message.
+- Graceful shutdown drains scheduled retries to DLQ before returning.
+- Retry attempt count and `NextRetryAt` are in-memory mutations, not persisted by
+  the frozen store contract. A process crash can reset retry accounting when the
+  original WAL message is replayed.
+- Shared forward/retry/DLQ metric names are recorded through the standard-library
+  `expvar` registry and are visible as JSON under `/debug/vars`; this package does
+  not add a Prometheus exposition endpoint.
+- Performance targets (5,000 QPS and P99 ≤ 50ms) have not been independently
+  benchmarked in this environment.
