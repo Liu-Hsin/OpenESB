@@ -23,17 +23,18 @@ go mod tidy
 go build ./cmd/forwardmq
 ```
 
-前端产物 `web/dist/` 已包含在仓库中，无需重新构建即可启动。若修改了 Vue 源码，重新构建：
+前端产物 `web/dist/` 不纳入版本库，运行前需先构建（Go 服务通过 `ESB_WEB_DIR` 默认托管 `./web/dist`）：
 
 ```powershell
 cd web
-npm install
+npm ci
 npm run build
+cd ..
 ```
 
 ## 运行
 
-**前置条件**：MySQL 审计库可用（启动会自动建表 `esb_call_log`），`ESB_MYSQL_DSN` 为必填项。
+**前置条件**：MySQL 审计库可用（启动会自动建表 `esb_call_log`），`ESB_MYSQL_DSN` 为必填项；管理界面需已执行上述前端构建。
 
 ```powershell
 $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true&charset=utf8mb4"
