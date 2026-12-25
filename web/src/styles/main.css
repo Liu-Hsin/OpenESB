@@ -151,6 +151,32 @@ td strong { color: #35425a; font-size: 13.5px; font-weight: 650; }
 .range-caption { color: #9aa4b4; font-size: 10px; font-weight: 600; letter-spacing: .3px; }
 .preset-chip { min-height: 30px; padding: 0 12px; border: 1px solid #dde4f0; border-radius: 15px; color: #5a6a90; background: white; font-size: 11px; font-weight: 600; transition: .15s; }
 .preset-chip:hover { border-color: #9fb2ee; color: #3f5cc4; background: #f2f5ff; }
+.range-field input { cursor: pointer; }
+.range-field input::placeholder { color: #b0b8c5; }
+
+/* flatpickr 主题化：与控制台配色统一 */
+.flatpickr-calendar { border-radius: 10px; box-shadow: 0 14px 45px #111d3330; border: 1px solid #e7ebf2; font-family: inherit; }
+.flatpickr-calendar.open { animation: picker-in .16s ease-out; }
+@keyframes picker-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+.flatpickr-months .flatpickr-month { background: #111d33; border-radius: 9px 9px 0 0; }
+.flatpickr-current-month .flatpickr-monthDropdown-months, .flatpickr-current-month input.cur-year { color: white; font-weight: 700; }
+.flatpickr-monthDropdown-months:hover, input.cur-year:hover { background: #34446b !important; }
+.flatpickr-prev-month, .flatpickr-next-month { color: #c1ccdf; fill: #c1ccdf; }
+.flatpickr-prev-month:hover, .flatpickr-next-month:hover { color: white; fill: white; }
+.flatpickr-weekdays { background: #111d33; }
+span.flatpickr-weekday { color: #9eabc1; font-size: 11px; font-weight: 600; }
+.flatpickr-days { border-top: 1px solid #eef1f5; }
+.flatpickr-day { border-radius: 6px; font-weight: 500; }
+.flatpickr-day:hover { background: #edf1ff; border-color: #edf1ff; }
+.flatpickr-day.today { border-color: #7090ff; }
+.flatpickr-day.today:hover { background: #7090ff; color: white; }
+.flatpickr-day.selected, .flatpickr-day.inRange, .flatpickr-day.startRange, .flatpickr-day.endRange { background: #4268e8; border-color: #4268e8; color: white; box-shadow: none; }
+.flatpickr-day.inRange { background: #dfe7ff; color: #31467e; }
+.flatpickr-day.selected.startRange { border-radius: 6px 0 0 6px; }
+.flatpickr-day.selected.endRange { border-radius: 0 6px 6px 0; }
+.flatpickr-time input, .flatpickr-time .flatpickr-time-separator, .flatpickr-time .flatpickr-am-pm { font-weight: 600; color: #34425a; }
+.flatpickr-time input:hover, .flatpickr-time input:focus { background: #f0f4ff; }
+.flatpickr-time .numInputWrapper span:hover { background: #edf1ff; }
 .field input[type='datetime-local'] { padding: 8px 10px; cursor: pointer; }
 .field input[type='datetime-local']::-webkit-calendar-picker-indicator { opacity: .55; cursor: pointer; }
 .field input[type='datetime-local']::-webkit-calendar-picker-indicator:hover { opacity: .9; }
