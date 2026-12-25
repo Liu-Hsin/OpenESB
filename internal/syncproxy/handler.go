@@ -1,0 +1,308 @@
+package syncproxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+)
+
+type Handler struct {
+	cfg       HandlerConfig
+	cfgRepo   esb.ConfigRepo
+	auditRepo esb.AuditRepo
+	clients   *transportPool
+}
+
+func NewHandler(cfg HandlerConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo) *Handler {
+	cfg = cfg.withDefaults()
+	return &Handler{
+		cfg: cfg, cfgRepo: cfgRepo, auditRepo: auditRepo,
+		clients: newTransportPool(cfg),
+	}
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	requestID := strings.TrimSpace(r.Header.Get("X-ESB-Request-Id"))
+	systemName := strings.TrimSpace(r.Header.Get("X-ESB-System-Name"))
+	serviceID := serviceIDFromHeader(r.Header)
+	pathCode, pathErr := systemCodeFromPath(r.URL.Path)
+	method := strings.ToUpper(r.Method)
+	var requestBody []byte
+	var readErr error
+	if r.Body != nil {
+		requestBody, readErr = io.ReadAll(io.LimitReader(r.Body, h.cfg.MaxBodyBytes+1))
+		_ = r.Body.Close()
+	}
+	base := esb.CallLog{
+		RequestID: requestID, SystemName: systemName, ServiceID: serviceID,
+		SrcPath: r.URL.RequestURI(), HTTPMethod: method,
+		ReqHeaders: auditHeaders(r.Header, h.cfg.SensitiveHeaders),
+		ReqParams:  cloneValues(r.URL.Query()),
+		ReqBody:    encodeBody(requestBody),
+		ESBStatus:  "REJECTED", AttemptNo: 1, CreatedAt: time.Now().UnixMilli(),
+	}
+	if readErr != nil {
+		base.ErrorMsg = "read request body: " + readErr.Error()
+		h.reject(w, r, &base, http.StatusBadRequest, "ESB_40001", "could not read request body")
+		return
+	}
+	if int64(len(requestBody)) > h.cfg.MaxBodyBytes {
+		base.ErrorMsg = "request body exceeds configured limit"
+		h.reject(w, r, &base, http.StatusRequestEntityTooLarge, "ESB_40001", base.ErrorMsg)
+		return
+	}
+	if !supportedMethod(method) {
+		base.ErrorMsg = "unsupported HTTP method"
+		h.reject(w, r, &base, http.StatusMethodNotAllowed, "ESB_40001", base.ErrorMsg)
+		return
+	}
+	if err := validateRequiredHeaders(r.Header); err != nil {
+		base.ErrorMsg = err.Error()
+		h.reject(w, r, &base, http.StatusBadRequest, "ESB_40001", err.Error())
+		return
+	}
+	if pathErr != nil {
+		base.ErrorMsg = pathErr.Error()
+		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "unknown service system")
+		return
+	}
+	if h.cfgRepo == nil {
+		base.ErrorMsg = "configuration repository unavailable"
+		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", base.ErrorMsg)
+		return
+	}
+	system, err := h.cfgRepo.GetSystemByCode(r.Context(), pathCode)
+	if errors.Is(err, esb.ErrNotFound) || (err == nil && (system == nil || !system.Enabled)) {
+		base.ErrorMsg = "system not found or disabled"
+		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", base.ErrorMsg)
+		return
+	}
+	if err != nil {
+		base.ErrorMsg = "load system: " + err.Error()
+		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
+		return
+	}
+	byName, err := h.cfgRepo.GetSystemByName(r.Context(), systemName)
+	if errors.Is(err, esb.ErrNotFound) || (err == nil && (byName == nil || byName.ID != system.ID)) {
+		base.ErrorMsg = "system name does not match path system"
+		h.reject(w, r, &base, http.StatusForbidden, "ESB_40301", base.ErrorMsg)
+		return
+	}
+	if err != nil {
+		base.ErrorMsg = "load system name: " + err.Error()
+		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
+		return
+	}
+	service, err := h.cfgRepo.GetService(r.Context(), system.ID, serviceID)
+	if errors.Is(err, esb.ErrNotFound) || (err == nil && (service == nil || !service.Enabled)) {
+		base.ErrorMsg = "service not found or disabled"
+		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", base.ErrorMsg)
+		return
+	}
+	if err != nil {
+		base.ErrorMsg = "load service: " + err.Error()
+		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
+		return
+	}
+	base.TargetURL = service.TargetURL
+	if exists, err := h.requestAlreadySucceeded(r.Context(), requestID); err != nil {
+		base.ErrorMsg = "check request id: " + err.Error()
+		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "request validation unavailable")
+		return
+	} else if exists {
+		base.ErrorMsg = "request id has already completed successfully"
+		h.reject(w, r, &base, http.StatusConflict, "ESB_40901", base.ErrorMsg)
+		return
+	}
+	if err := validateTarget(service.TargetURL, h.cfg.StrictSSRF); err != nil {
+		base.ErrorMsg = err.Error()
+		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "service target is invalid")
+		return
+	}
+	if configured := strings.TrimSpace(service.HTTPMethod); configured != "" &&
+		!supportedMethod(strings.ToUpper(configured)) {
+		base.ErrorMsg = "configured service method is unsupported"
+		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "service method is invalid")
+		return
+	}
+	outboundBody := requestBody
+	if strings.TrimSpace(service.TransformRuleJSON) != "" {
+		outboundBody, err = transformJSON(requestBody, headerValue(r.Header, "Content-Type"), service.TransformRuleJSON, true)
+		if err != nil {
+			base.ErrorMsg = "transform request: " + err.Error()
+			h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "request transformation failed")
+			return
+		}
+	}
+	base.HTTPMethod = method
+	if configured := strings.ToUpper(strings.TrimSpace(service.HTTPMethod)); configured != "" {
+		base.HTTPMethod = configured
+	}
+	base.ReqBody = encodeBody(outboundBody)
+	callCtx, cancel := context.WithTimeout(r.Context(), serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
+	defer cancel()
+	response, forwardErr := h.forward(callCtx, service.TargetURL, base.HTTPMethod, r, outboundBody, system.SystemName, serviceID, requestID)
+	base.DurationMS = time.Since(started).Milliseconds()
+	if forwardErr != nil {
+		base.ESBStatus = "UPSTREAM_ERROR"
+		if isTimeout(forwardErr) {
+			base.ESBStatus = "TIMEOUT"
+		}
+		base.ErrorMsg = forwardErr.Error()
+		if response != nil {
+			base.RespStatus = response.StatusCode
+			base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
+			responseBody, truncated, bodyErr := readLimited(response.Body, h.cfg.MaxBodyBytes)
+			_ = response.Body.Close()
+			base.RespBody = encodeBody(responseBody)
+			if truncated {
+				base.ErrorMsg += "; response body truncated at configured limit"
+			}
+			if bodyErr != nil {
+				base.ErrorMsg += "; read response body: " + bodyErr.Error()
+			}
+		}
+		h.insertAudit(r.Context(), &base)
+		logFields := h.logFields(&base)
+		h.cfg.Logger.Error("upstream request failed", append(logFields, "error", forwardErr)...)
+		recordForward(system.SystemName, serviceID, base.ESBStatus, time.Since(started).Seconds())
+		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream request failed", requestID)
+		return
+	}
+	defer response.Body.Close()
+	responseBody, truncated, bodyErr := readLimited(response.Body, h.cfg.MaxBodyBytes)
+	if bodyErr != nil {
+		base.RespStatus = response.StatusCode
+		base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
+		base.RespBody = encodeBody(responseBody)
+		if truncated {
+			base.ErrorMsg = "upstream response exceeded configured body limit"
+		}
+		base.ESBStatus = "UPSTREAM_ERROR"
+		if base.ErrorMsg != "" {
+			base.ErrorMsg += "; "
+		}
+		base.ErrorMsg += "read upstream response: " + bodyErr.Error()
+		h.insertAudit(r.Context(), &base)
+		h.cfg.Logger.Error("upstream response read failed", append(h.logFields(&base), "error", bodyErr)...)
+		recordForward(system.SystemName, serviceID, base.ESBStatus, time.Since(started).Seconds())
+		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream response could not be read", requestID)
+		return
+	}
+	if strings.TrimSpace(service.TransformRuleJSON) != "" {
+		rawResponseBody := responseBody
+		if !truncated {
+			responseBody, err = transformJSON(rawResponseBody, headerValue(response.Header, "Content-Type"), service.TransformRuleJSON, false)
+		}
+		if err != nil {
+			base.ESBStatus = "UPSTREAM_ERROR"
+			base.RespStatus = response.StatusCode
+			base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
+			base.RespBody = encodeBody(rawResponseBody)
+			base.ErrorMsg = "transform response: " + err.Error()
+			h.insertAudit(r.Context(), &base)
+			h.cfg.Logger.Error("response transformation failed", append(h.logFields(&base), "error", err)...)
+			recordForward(system.SystemName, serviceID, base.ESBStatus, time.Since(started).Seconds())
+			writeErrorResponse(w, http.StatusInternalServerError, "ESB_50001", "response transformation failed", requestID)
+			return
+		}
+	}
+	base.RespStatus = response.StatusCode
+	base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
+	base.RespBody = encodeBody(responseBody)
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		base.ESBStatus = "OK"
+	} else {
+		base.ESBStatus = "UPSTREAM_ERROR"
+		base.ErrorMsg = fmt.Sprintf("upstream returned HTTP %d", response.StatusCode)
+	}
+	if truncated {
+		if base.ErrorMsg != "" {
+			base.ErrorMsg += "; "
+		}
+		base.ErrorMsg += "response body truncated at configured limit"
+	}
+	base.DurationMS = time.Since(started).Milliseconds()
+	h.insertAudit(r.Context(), &base)
+	recordForward(system.SystemName, serviceID, base.ESBStatus, time.Since(started).Seconds())
+	copyResponse(w, response.Header, response.StatusCode, responseBody, requestID)
+}
+
+func (h *Handler) requestAlreadySucceeded(ctx context.Context, requestID string) (bool, error) {
+	if h.auditRepo == nil {
+		return false, errors.New("audit repository unavailable")
+	}
+	return h.auditRepo.ExistsSuccessfulRequest(ctx, requestID)
+}
+
+func (h *Handler) reject(w http.ResponseWriter, r *http.Request, call *esb.CallLog, status int, code, message string) {
+	h.insertAudit(r.Context(), call)
+	h.cfg.Logger.Warn("request rejected", append(h.logFields(call), "error", call.ErrorMsg)...)
+	recordReject(code)
+	writeErrorResponse(w, status, code, message, call.RequestID)
+}
+
+func (h *Handler) insertAudit(ctx context.Context, call *esb.CallLog) error {
+	if h.auditRepo == nil {
+		err := errors.New("audit repository unavailable")
+		h.cfg.Logger.Error("audit write failed", append(h.logFields(call), "error", err)...)
+		recordAuditError()
+		return err
+	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if _, err := h.auditRepo.Insert(auditCtx, call); err != nil {
+		h.cfg.Logger.Error("audit write failed", append(h.logFields(call), "error", err)...)
+		recordAuditError()
+		return err
+	}
+	return nil
+}
+
+func (h *Handler) logFields(call *esb.CallLog) []any {
+	return []any{"request_id", call.RequestID, "system_name", call.SystemName, "service_id", call.ServiceID}
+}
+
+func writeErrorResponse(w http.ResponseWriter, status int, code, message, requestID string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-ESB-Request-Id", requestID)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"code": code, "message": message, "request_id": requestID,
+	})
+}
+
+func serviceTimeout(serviceMS, maxMS int) time.Duration {
+	if serviceMS <= 0 {
+		serviceMS = 10000
+	}
+	if maxMS <= 0 || serviceMS > maxMS {
+		serviceMS = maxMS
+	}
+	return time.Duration(serviceMS) * time.Millisecond
+}
+
+func cloneValues(values url.Values) map[string][]string {
+	out := make(map[string][]string, len(values))
+	for key, value := range values {
+		out[key] = append([]string(nil), value...)
+	}
+	return out
+}
+
+func readLimited(body io.Reader, limit int64) ([]byte, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if int64(len(data)) > limit {
+		return data[:limit], true, err
+	}
+	return data, false, err
+}
