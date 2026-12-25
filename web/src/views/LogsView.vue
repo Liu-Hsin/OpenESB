@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import flatpickr from 'flatpickr'
+import { Mandarin } from 'flatpickr/dist/l10n/zh.js'
+import 'flatpickr/dist/flatpickr.css'
 import { api } from '../api/client'
 import { toast } from '../api/toast'
 import type { CallLog, EsbStatus, System } from '../api/types'
@@ -17,6 +20,8 @@ const selected = ref<CallLog | null>(null)
 const drawerOpen = ref(false)
 const page = ref(1)
 const pageSize = 20
+const rangeInput = ref<HTMLInputElement | null>(null)
+let rangePicker: flatpickr.Instance | null = null
 const filters = reactive({
   start_time: '', end_time: '', system_code: '', service_id: '', request_id: '', esb_status: '' as '' | EsbStatus,
 })
@@ -45,6 +50,50 @@ async function load(): Promise<void> {
 function search(): void {
   page.value = 1
   void load()
+}
+
+function toLocalInput(date: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function applyRange(hours: number | 'today'): void {
+  const end = new Date()
+  const start = new Date(end)
+  if (hours === 'today') start.setHours(0, 0, 0, 0)
+  else start.setHours(start.getHours() - hours)
+  filters.start_time = toLocalInput(start)
+  filters.end_time = toLocalInput(end)
+  rangePicker?.setDate([start, end], false)
+  search()
+}
+
+function initRangePicker(): void {
+  if (!rangeInput.value) return
+  rangePicker = flatpickr(rangeInput.value, {
+    mode: 'range',
+    locale: Mandarin,
+    enableTime: true,
+    time_24hr: true,
+    dateFormat: 'Y-m-d H:i',
+    minuteIncrement: 1,
+    maxDate: 'today',
+    onChange(selectedDates) {
+      if (selectedDates.length === 1) {
+        // 区间模式选第一个日期后等待第二个，先只记录开始时间。
+        filters.start_time = toLocalInput(selectedDates[0])
+        filters.end_time = ''
+        return
+      }
+      if (selectedDates.length === 2) {
+        filters.start_time = toLocalInput(selectedDates[0])
+        filters.end_time = toLocalInput(selectedDates[1])
+      }
+    },
+    onClose(selectedDates) {
+      if (selectedDates.length === 2) search()
+    },
+  }) as unknown as flatpickr.Instance
 }
 
 function showDetail(log: CallLog): void {
@@ -81,6 +130,7 @@ onMounted(async () => {
     if (typeof route.query.request_id === 'string') filters.request_id = route.query.request_id
   } finally {
     await load()
+    initRangePicker()
   }
 })
 </script>
@@ -93,13 +143,11 @@ onMounted(async () => {
     </div>
     <form class="panel filter-panel" @submit.prevent="search">
       <div class="filter-grid">
-        <label class="field"><span>开始时间</span><input v-model="filters.start_time" type="datetime-local" /></label>
-        <label class="field"><span>结束时间</span><input v-model="filters.end_time" type="datetime-local" /></label>
         <label class="field"><span>系统</span><select v-model="filters.system_code"><option value="">全部系统</option><option v-for="system in systems" :key="system.id" :value="system.system_code">{{ system.system_code }}</option></select></label>
         <label class="field"><span>服务编号</span><input v-model.trim="filters.service_id" placeholder="输入服务编号" /></label>
         <label class="field"><span>Request ID</span><input v-model.trim="filters.request_id" placeholder="输入请求标识" /></label>
         <label class="field"><span>调用状态</span><select v-model="filters.esb_status"><option value="">全部状态</option><option value="OK">成功</option><option value="REJECTED">已拒绝</option><option value="UPSTREAM_ERROR">上游错误</option><option value="TIMEOUT">超时</option></select></label>
-        <div class="filter-submit"><button class="button primary" :disabled="loading">查询日志</button><button type="button" class="button secondary" @click="Object.assign(filters, { start_time: '', end_time: '', system_code: '', service_id: '', request_id: '', esb_status: '' }); search()">重置</button></div>
+        <div class="filter-submit"><input ref="rangeInput" class="range-input" placeholder="开始 — 结束时间" /><div class="range-presets"><button type="button" class="preset-chip" @click="applyRange(1)">近 1 小时</button><button type="button" class="preset-chip" @click="applyRange(24)">近 24 小时</button><button type="button" class="preset-chip" @click="applyRange('today')">今天</button></div><div class="filter-actions"><button class="button primary" :disabled="loading">查询日志</button><button type="button" class="button secondary" @click="Object.assign(filters, { start_time: '', end_time: '', system_code: '', service_id: '', request_id: '', esb_status: '' }); rangePicker?.clear(); search()">重置</button></div></div>
       </div>
     </form>
     <div class="panel">
