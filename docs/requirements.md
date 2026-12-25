@@ -312,6 +312,7 @@ CREATE TABLE esb_call_log (
 | `ESB_SQLITE_PATH` | `./data/esb_config.db` | SQLite 配置库路径 |
 | `ESB_MYSQL_DSN` | 必填 | MySQL 审计库 DSN |
 | `ESB_WEB_DIR` | `./web/dist` | Vue 构建产物目录 |
+| `ESB_ADMIN_TOKEN` | 未设置 | 可选管理 API 密钥；设置后需通过 `X-Admin-Token` 或 Bearer Token 鉴权 |
 | `ESB_REQUEST_TIMEOUT_MS` | 10000 | 同步转发默认超时 |
 | `ESB_MAX_BODY_BYTES` | 1048576 | 审计报文记录上限 |
 | `ESB_STRICT_SSRF` | `true` | 是否拦截私有/链路本地目标地址 |
