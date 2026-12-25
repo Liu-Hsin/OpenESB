@@ -176,3 +176,4 @@ go test -race ./...
 - `docs/agent-a-dev.md` — Agent A 同步转发引擎开发文档
 - `docs/agent-b-dev.md` — Agent B 双库与管理 API 开发文档
 - `docs/agent-c-dev.md` — Agent C Vue 管理界面开发文档
+- `docs/v2-self-check.md` — v2 自检、500 并发压测基线与已知缺口

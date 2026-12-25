@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
+| 文档版本 | v2.0（同步 v2.1 三进程拆分架构） |
 | 目标读者 | Agent C |
 | 开发语言 | TypeScript + Vue 3 + Vite |
-| 需求依据 | `docs/requirements.md`（第 6.3、7.2 节） |
-| 职责范围 | 系统管理、服务配置、调用日志查询与详情、手动重试、概览仪表盘 |
+| 需求依据 | `docs/requirements.md`（第 4、6.3、7.2 节） |
+| 职责范围 | 系统管理、服务配置、调用日志查询与详情、手动重试、概览仪表盘；默认走 `esb-web` 同源 `/api` 反代，`VITE_API_BASE` 仅用于外置静态托管 |
 
 ---
 
@@ -14,7 +14,7 @@
 
 ### 1.1 你要交付什么
 
-一套 Vue 3 单页应用，构建产物输出到 `web/dist/`，由 Go 服务托管（单端口）。运维人员通过它完成系统与服务配置维护、调用报文审计查询以及失败记录手动重试。
+一套 Vue 3 单页应用，构建产物输出到 `web/dist/`，由独立的 `cmd/esb-web` 静态服务托管（默认 `:8082`），与管理后端 `esb-admin`（默认 `:8081`）分进程部署。运维人员通过它完成系统与服务配置维护、调用报文审计查询以及失败记录手动重试。
 
 ### 1.2 严格禁止（Do NOT）
 
@@ -34,7 +34,7 @@ web/                           # Agent C 负责（唯一允许写入的目录）
     main.ts
     App.vue                    # 布局 + 侧边导航
     router/index.ts            # /systems /services /logs /dashboard
-    api/client.ts              # 统一 fetch 封装、错误提示
+    api/client.ts              # 统一 fetch 封装、VITE_API_BASE 基址、错误提示
     api/types.ts               # 与 docs/requirements.md 第 5 节一致的 TS 类型
     views/
       DashboardView.vue        # 概览仪表盘（P1）
@@ -47,12 +47,14 @@ web/                           # Agent C 负责（唯一允许写入的目录）
       LogDetailDrawer.vue      # 全量报文与 JSON 头分栏展示
       JsonViewer.vue           # JSON 格式化展示
     styles/
-  dist/                        # 构建产物，由 Go 托管，提交或按约定生成
+  dist/                        # 构建产物，由 cmd/esb-web 托管；不入库（.gitignore）
 ```
 
 ---
 
 ## 2. 后端 API 契约（只读依赖）
+
+`api/client.ts` 从 `import.meta.env.VITE_API_BASE` 读取 API 基址（默认空字符串，即同源 `/api`）。`esb-web` 已内置 `/api` 同源反向代理，默认转发到 `http://127.0.0.1:8081`（`ESB_ADMIN_UPSTREAM` 可覆盖，`off` 关闭），因此默认三进程部署无需 CORS，也无需设置 `VITE_API_BASE`。仅当把静态产物放到不经过 `esb-web` 的其他域名或网关时，才在构建期设置 `VITE_API_BASE=http://<admin-host>:8081`。
 
 所有接口均以 `/api` 为前缀，返回 `application/json`。
 
@@ -175,8 +177,9 @@ export interface CallLog {
 - `api/client.ts` 统一封装 `fetch`：设置 `Content-Type`、解析错误码、超时 30s、全局错误 Toast
 - 所有表单提交防重复点击（loading 状态）
 - 时间展示统一本地化格式，列表支持刷新按钮
-- 路由使用 `history` 模式；Go 端已对非 `/api`、`/Esb` 路径回退 `index.html`
-- 构建命令：`npm install && npm run build`，产物必须落在 `web/dist/`，含 `index.html` 与静态资源
+- 路由使用 `history` 模式；`cmd/esb-web` 已对不存在的静态路径回退 `index.html`（SPA 深链不 404），并防目录穿越
+- 构建命令：`npm ci && npm run build`，产物必须落在 `web/dist/`，含 `index.html` 与静态资源；默认留空 `VITE_API_BASE` 由 `esb-web` 反代 `/api`，仅外置静态托管时构建前设置 `VITE_API_BASE`
+- 静态资源环境变量：`ESB_WEB_ADDR`（默认 `:8082`）、`ESB_WEB_DIR`（默认 `./web/dist`）
 - 不引入重型 UI 库也可；若引入，需保证产物可离线静态托管（无外网 CDN 依赖）
 
 ---
@@ -190,15 +193,17 @@ export interface CallLog {
 | 服务配置 | 新增服务并绑定系统，配置 B 地址后前端校验通过 |
 | 日志查询 | 按条件筛选与分页正确，详情抽屉完整展示 JSON 头、参数与报文 |
 | 手动重试 | 失败记录二次确认后重试成功，展示新记录并关联原 `request_id` |
-| 静态托管联调 | Go 服务托管后直接刷新 `/logs`、`/systems` 等深链不 404 |
+| 静态托管联调 | `esb-web` 托管后直接刷新 `/logs`、`/systems` 等深链不 404 |
+| 同源反代联调 | 经 `esb-web` 访问页面时 `/api/*` 正确转发 `esb-admin`；admin 宕机返回 502 `ESB_50202` JSON，静态页面仍可打开 |
 
 ---
 
 ## 6. 验收标准（Done 定义）
 
-- [ ] 仅修改 `web/` 目录，未触碰任何 Go 代码与文档
-- [ ] `npm run build` 通过，`web/dist/` 产物完整
-- [ ] 上述 6 项验收全部通过，与 Agent B 管理 API 联调无误
+- [x] 仅修改 `web/` 目录，未触碰任何 Go 代码与文档
+- [x] `npm run build` 通过，`web/dist/` 产物完整（含 `vue-tsc -b` 类型检查）
+- [x] 上述功能验收通过，与 Agent B 管理 API 联调无误
+- [x] 独立三进程部署下 API 基址开箱即用（`esb-web` 内置 `/api` 同源反代，`ESB_ADMIN_UPSTREAM` 默认 `http://127.0.0.1:8081`）
 - [ ] 自检报告：页面清单、API 依赖、已知限制
 
-> 完成后不要修改其他 Agent 的目录；集成由项目负责人完成。
+> 后续不要修改 Go 代码或 `docs/`；集成由项目负责人完成。
