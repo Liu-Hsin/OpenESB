@@ -16,7 +16,7 @@
 
 ### 1.1 定位
 
-OpenESB 是一套**配置驱动的企业级同步服务转发总线**。运维人员通过前端维护界面登记「系统简称、接口编号/服务名称、目标系统接口地址」，总线为调用方生成统一入口；调用方携带系统名与服务编号访问入口，总线完成归属校验、路由查表、可选报文转换后，同步调用目标系统并**将目标响应原样回传调用方**。
+OpenESB 是一套**配置驱动的企业级同步服务转发总线**。运维人员通过前端维护界面登记「系统标识、接口编号/服务名称、目标系统接口地址」，总线为调用方生成统一入口；调用方携带系统标识与服务编号访问入口，总线完成归属校验、路由查表、可选报文转换后，同步调用目标系统并**将目标响应原样回传调用方**。
 
 ### 1.2 与 v1.0 的根本差异
 
@@ -41,13 +41,17 @@ OpenESB 是一套**配置驱动的企业级同步服务转发总线**。运维�
 
 | 术语 | 定义 |
 |---|---|
-| 系统简称（`system_code`） | 生成入口路径的短名，如 `A`，对应 `/Esb/Service/A` |
-| 系统名称（`system_name`） | 请求头 `X-ESB-System-Name` 的值，与配置台账中的系统绑定 |
+| 系统（`system_code`） | 接入系统的唯一标识，如 `A`，对应 `/Esb/Service/A`，同时是请求头 `X-ESB-System-Name` 的取值 |
+| 系统描述（`description`） | 系统的可选说明文字，不参与路由与校验 |
 | 服务编号（`service_id`） | 接口编号或接口服务名称，由请求头传递，作为路由主键之一 |
 | 请求标识（`request_id`） | 请求头 `X-ESB-Request-Id` 的值，全链路唯一标识与审计主键 |
 | 统一入口 | `/Esb/Service/{system_code}`，A 系统唯一需要知道的地址 |
 | 目标地址（`target_url`） | 配置台账中登记的 B 系统接口完整 URL |
 | 手动重试 | 运维在前端对失败记录点击「重试」，复用原始请求重放并生成新审计记录 |
+| 透传请求头 | 服务级白名单，声明允许原样转发至下游的请求头，只能收窄部署级允许范围 |
+| 下游鉴权 | 总线访问 B 系统时使用的凭据，支持 Bearer、Basic、API Key 与自定义请求头，密文存储 |
+| 权限点 | 后端定义的最小授权单位，如 `services:write`，由角色批量授予 |
+| 预置角色 | admin 管理员、operator 运维、viewer 只读三种内置角色，不可自定义 |
 
 ---
 
@@ -58,7 +62,7 @@ OpenESB 是一套**配置驱动的企业级同步服务转发总线**。运维�
 ```
 A 系统
   │  POST /Esb/Service/A
-  │  X-ESB-System-Name: A-SYSTEM
+  │  X-ESB-System-Name: A
   │  X-ESB-Request-Id:  req-20261225-0001
   │  Service-Id:        SVC_ORDER_CREATE
   ▼
@@ -88,17 +92,19 @@ B 系统
 
 | 头字段 | 必填 | 说明 |
 |---|---|---|
-| `X-ESB-System-Name` | 是 | 调用方系统名称；与配置台账 `sys_system.system_name` 匹配 |
+| `X-ESB-System-Name` | 是 | 调用方系统标识；与配置台账 `sys_system.system_code` 匹配 |
 | `X-ESB-Request-Id` | 是 | 接口唯一标识，用于全链路追踪与审计主键 |
 | `Service-Id` | 是 | 接口编号或服务名称；亦兼容 `X-ESB-Service-Id` 头（二选一，同时存在且不一致时拒绝） |
 | `Content-Type` | 视请求体 | 原样透传至 B 系统 |
 | 其他自定义头 | 否 | 按白名单/黑名单策略透传，见 3.4 |
 
+请求头只接受上述完整写法。`X-Request-Id`、`Request-Id`、`X-System-Name` 等简写形式一律拒绝，并在错误信息中指明应当使用的完整头名称。
+
 ### 3.2 校验规则（全部通过才允许转发）
 
 1. `X-ESB-System-Name`、`Service-Id`、`X-ESB-Request-Id` 非空
 2. 路径 `/Esb/Service/{system_code}` 中的 `system_code` 在 `sys_system` 中存在且启用
-3. `X-ESB-System-Name` 对应的系统与路径 `system_code` 指向同一系统（或存在明确的系统别名映射）
+3. `X-ESB-System-Name` 对应的系统与路径 `system_code` 指向同一系统
 4. `(system_id, service_id)` 在 `sys_service` 中存在、启用且 `target_url` 非空
 5. 若 `X-ESB-Request-Id` 已存在于审计表且状态为成功，拒绝重复提交（防重放；手动重试走独立入口不受此限）
 
@@ -151,9 +157,8 @@ SQLite 文件随服务部署，MySQL 独立部署；三个进程共享同一份 
 ```sql
 CREATE TABLE sys_system (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    system_code   TEXT NOT NULL UNIQUE,      -- 系统简称，如 A，用于 /Esb/Service/A
-    system_name   TEXT NOT NULL UNIQUE,      -- X-ESB-System-Name
-    description   TEXT NOT NULL DEFAULT '',
+    system_code   TEXT NOT NULL UNIQUE,      -- 系统标识，如 A，用于 /Esb/Service/A 与 X-ESB-System-Name
+    description   TEXT NOT NULL DEFAULT '',  -- 系统描述，可选
     enabled       INTEGER NOT NULL DEFAULT 1,
     created_at    INTEGER NOT NULL,          -- unix ms
     updated_at    INTEGER NOT NULL
@@ -164,15 +169,39 @@ CREATE TABLE sys_service (
     system_id           INTEGER NOT NULL REFERENCES sys_system(id),
     service_id          TEXT NOT NULL,       -- 接口编号/服务名称
     service_name        TEXT NOT NULL DEFAULT '',
+    description         TEXT NOT NULL DEFAULT '',  -- 服务描述，可选
     target_url          TEXT NOT NULL,
     http_method         TEXT NOT NULL DEFAULT 'POST',
     timeout_ms          INTEGER NOT NULL DEFAULT 10000,
     transform_rule_json TEXT NOT NULL DEFAULT '',  -- 可选转换规则 JSON，空表示直通
+    pass_through_headers TEXT NOT NULL DEFAULT '[]', -- 服务级透传请求头白名单，JSON 数组
+    auth_type           TEXT NOT NULL DEFAULT 'none', -- none/bearer/basic/api_key/custom_header
+    auth_username       TEXT NOT NULL DEFAULT '',      -- Basic 认证用户名
+    auth_header_name    TEXT NOT NULL DEFAULT '',      -- API Key / 自定义头的名称
+    auth_credential     TEXT NOT NULL DEFAULT '',      -- AES-GCM 密文，仅后端可解
     enabled             INTEGER NOT NULL DEFAULT 1,
     allow_private_target INTEGER NOT NULL DEFAULT 0, -- 仅此服务可访问 RFC1918 / IPv6 ULA 私有网段
     created_at          INTEGER NOT NULL,
     updated_at          INTEGER NOT NULL,
     UNIQUE(system_id, service_id)
+);
+
+CREATE TABLE sys_account (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,      -- 登录名
+    display_name  TEXT NOT NULL DEFAULT '',  -- 展示名称
+    role          TEXT NOT NULL DEFAULT 'viewer', -- admin / operator / viewer
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    password_hash TEXT NOT NULL,             -- PBKDF2-HMAC-SHA256，随机盐
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE sys_account_session (
+    token      TEXT PRIMARY KEY,              -- 随机会话令牌
+    account_id INTEGER NOT NULL REFERENCES sys_account(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
 );
 ```
 
@@ -182,7 +211,7 @@ CREATE TABLE sys_service (
 CREATE TABLE esb_call_log (
     id                  BIGINT AUTO_INCREMENT PRIMARY KEY,
     request_id          VARCHAR(128) NOT NULL,          -- X-ESB-Request-Id
-    system_name         VARCHAR(128) NOT NULL,
+    system_name         VARCHAR(128) NOT NULL,         -- 系统标识（沿用历史列名）
     service_id          VARCHAR(128) NOT NULL,
     src_path            VARCHAR(512) NOT NULL,
     target_url          VARCHAR(2048) NOT NULL,
@@ -216,9 +245,9 @@ CREATE TABLE esb_call_log (
 
 | 编号 | 优先级 | 需求 | 验收标准 |
 |---|---|---|---|
-| FR-A1 | P0 | 提供 `ANY /Esb/Service/{system_code}` 统一入口 | 支持 GET/POST/PUT/DELETE/PATCH；提取路径系统简称 |
-| FR-A2 | P0 | 必填头与格式校验 | 校验 `X-ESB-System-Name`、`Service-Id`、`X-ESB-Request-Id`；缺失返回 `400 / ESB_40001` |
-| FR-A3 | P0 | 归属校验 | 系统名与服务编号配对且归属路径系统简称；不匹配返回 `403 / ESB_40301` |
+| FR-A1 | P0 | 提供 `ANY /Esb/Service/{system_code}` 统一入口 | 支持 GET/POST/PUT/DELETE/PATCH；提取路径系统标识 |
+| FR-A2 | P0 | 必填头与格式校验 | 校验 `X-ESB-System-Name`、`Service-Id`、`X-ESB-Request-Id`；缺失返回 `400 / ESB_40001`；简写头形式一并拒绝并指明正确名称 |
+| FR-A3 | P0 | 归属校验 | 系统标识与服务编号配对且归属路径系统；不匹配返回 `403 / ESB_40301` |
 | FR-A4 | P0 | 路由查表 | 从配置 Repository 读取 `target_url`、`timeout_ms`、`http_method`；未配置返回 `404 / ESB_40401` |
 | FR-A5 | P0 | 同步转发与响应回传 | 按目标地址调用 B，透传请求参数与报文，B 的响应状态码、响应头、响应体原路返回 A |
 | FR-A6 | P0 | 全量审计写入 | 请求头/响应头/请求参数转 JSON，请求响应报文、状态、耗时写入 MySQL；审计写失败不得吞掉 B 的响应，须告警 |
@@ -230,25 +259,30 @@ CREATE TABLE esb_call_log (
 
 | 编号 | 优先级 | 需求 | 验收标准 |
 |---|---|---|---|
-| FR-B1 | P0 | SQLite 配置 Repository | 建表、系统与服务 CRUD、按 `(system_name, service_id)` 联合查询、唯一键冲突处理、配置热生效（不重启） |
+| FR-B1 | P0 | SQLite 配置 Repository | 建表、系统与服务 CRUD、按 `(system_code, service_id)` 联合查询、唯一键冲突处理、配置热生效（不重启） |
 | FR-B2 | P0 | MySQL 审计 Repository | 建表、写入调用记录、按时间/系统/服务/request_id/状态分页查询、按 ID 查详情 |
 | FR-B3 | P0 | 系统管理 API | `GET/POST/PUT/DELETE /api/systems`，启停系统 |
-| FR-B4 | P0 | 服务管理 API | `GET/POST/PUT/DELETE /api/services`，启停服务、配置 `target_url` 与可选转换规则 |
+| FR-B4 | P0 | 服务管理 API | `GET/POST/PUT/DELETE /api/services`，启停服务、配置 `target_url`、透传请求头白名单、下游鉴权与可选转换规则 |
 | FR-B5 | P0 | 调用日志 API | `GET /api/logs` 分页筛选；`GET /api/logs/{id}` 返回完整 JSON 头、参数与报文 |
 | FR-B6 | P0 | 手动重试 API | `POST /api/logs/{id}/retry`，调用 Agent A 重试执行器，返回新审计记录 ID |
 | FR-B7 | P0 | Vue 静态资源托管 | Go 托管 `web/dist`，非 `/api`、`/Esb` 路径回退 `index.html` |
-| FR-B8 | P1 | 管理接口鉴权 | 管理员登录或 API-Key，防止未授权改配置与触发重试 |
+| FR-B8 | P0 | 管理接口鉴权 | 账号登录会话或共享 API-Token；按权限点逐项校验，防止未授权改配置与触发重试 |
+| FR-B9 | P0 | 账号与会话 API | 登录、登出、会话查询、角色列表、账号增删改查；密码哈希存储，会话可撤销 |
+| FR-B10 | P0 | 凭据加密存储 | 下游鉴权凭据以 AES-GCM 密文存储，主密钥来自环境变量，接口不回显明文 |
 
 ### 6.3 Agent C：Vue 管理界面
 
 | 编号 | 优先级 | 需求 | 验收标准 |
 |---|---|---|---|
-| FR-C1 | P0 | 系统管理页 | 新增/编辑/启停系统，展示系统简称与系统名称、自动生成入口示例 `/Esb/Service/{code}` |
-| FR-C2 | P0 | 服务配置页 | 按系统维护服务编号、服务名称、B 接口地址、超时、启用状态、私有网段访问授权与可选转换规则 |
-| FR-C3 | P0 | 调用日志列表 | 按时间、系统名、服务编号、状态、request_id 筛选与分页 |
+| FR-C1 | P0 | 系统管理页 | 新增/编辑/启停系统，展示系统标识与可选系统描述、自动生成入口示例 `/Esb/Service/{code}` |
+| FR-C2 | P0 | 服务配置页 | 按系统维护服务编号、服务名称、可选描述、B 接口地址、超时、启用状态、私有网段访问授权、可选转换规则、透传请求头白名单与下游鉴权配置 |
+| FR-C3 | P0 | 调用日志列表 | 按时间、系统标识、服务编号、状态、request_id 筛选与分页 |
 | FR-C4 | P0 | 调用详情抽屉 | 分栏展示请求头 JSON、请求参数 JSON、请求报文、响应头 JSON、响应报文、耗时与错误 |
 | FR-C5 | P0 | 手动重试按钮 | 失败记录可点击重试，展示重试结果并关联原记录 |
 | FR-C6 | P1 | 概览仪表盘 | 调用总量、成功率、平均耗时、失败趋势 |
+| FR-C7 | P0 | 登录与账号管理页 | 账号登录登出、账号增删改与启停、角色分配、密码重置 |
+| FR-C8 | P0 | 权限化界面 | 侧边导航按权限点显示；路由守卫拦截越权访问 |
+| FR-C9 | P0 | 服务凭据安全 | 下游凭据仅写不回显，编辑留空保持原值 |
 
 ---
 

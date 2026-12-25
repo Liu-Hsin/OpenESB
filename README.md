@@ -60,7 +60,10 @@ $env:ESB_SQLITE_PATH = "./data/esb_config.db"
 $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true&charset=utf8mb4"
 $env:ESB_PROXY_URL = "http://127.0.0.1:8080"
 $env:ESB_INTERNAL_TOKEN = "change-me-internal-token"
-$env:ESB_ADMIN_TOKEN = "change-me-admin-token"   # 可选
+$env:ESB_ADMIN_TOKEN = "change-me-admin-token"   # 可选，自动化调用用
+$env:ESB_ADMIN_USERNAME = "admin"                # 首次启动时创建初始管理员
+$env:ESB_ADMIN_PASSWORD = "change-me-strong-password"
+$env:ESB_CREDENTIAL_KEY = "<base64 32 字节>"     # 下游鉴权凭据的加密主密钥
 .\esb-admin.exe
 
 # 3) 前端静态站（同源反代 /api 到 esb-admin）
@@ -99,7 +102,11 @@ $env:ESB_ADMIN_UPSTREAM = "http://127.0.0.1:8081"   # 默认值，设为 off 可
 | `ESB_MYSQL_DSN` | 空 | MySQL 审计读库（懒连接，故障不阻断启动） |
 | `ESB_PROXY_URL` | `http://127.0.0.1:8080` | proxy 地址，用于手动重试 |
 | `ESB_INTERNAL_TOKEN` | 空 | 需与 proxy 一致 |
-| `ESB_ADMIN_TOKEN` | 空 | 非空时管理 API 要求 `X-Admin-Token` 或 Bearer Token |
+| `ESB_ADMIN_TOKEN` | 空 | 非空时管理 API 额外接受 `X-Admin-Token` 或 Bearer Token，校验通过即拥有全部权限 |
+| `ESB_ADMIN_USERNAME` | 空 | 配置库中尚无账号时，用它与 `ESB_ADMIN_PASSWORD` 创建初始管理员 |
+| `ESB_ADMIN_PASSWORD` | 空 | 初始管理员密码，仅在创建账号时读取一次 |
+| `ESB_ADMIN_DISPLAY_NAME` | `Administrator` | 初始管理员的显示名称 |
+| `ESB_CREDENTIAL_KEY` | 空 | 下游鉴权凭据的加密主密钥，Base64 编码的 32 字节；未配置时禁止保存含凭据的服务 |
 | `ESB_STRICT_SSRF` | `true` | 服务配置校验用 SSRF 策略 |
 
 **esb-web**
@@ -112,13 +119,15 @@ $env:ESB_ADMIN_UPSTREAM = "http://127.0.0.1:8081"   # 默认值，设为 off 可
 
 ## 快速上手
 
-1. 打开管理界面 → **系统管理**：新增系统，填系统简称 `A` 与系统名称 `A-SYSTEM`，界面自动生成入口 `/Esb/Service/A`
-2. **服务配置**：为该系统新增服务，填服务编号 `SVC_ORDER_CREATE` 与 B 系统接口地址 `https://b.example.com/api/order`。若 B 系统在内网（RFC1918 / IPv6 ULA），勾选「允许此服务访问私有网段」；`localhost`、链路本地与元数据地址无论是否勾选都会被严格 SSRF 拒绝
-3. A 系统带上三个请求头调用 `esb-proxy`：
+1. 首次启动前设置 `ESB_ADMIN_USERNAME` 与 `ESB_ADMIN_PASSWORD`，`esb-admin` 会在空库中创建初始管理员；如需下游鉴权，另设 `ESB_CREDENTIAL_KEY`（Base64 编码的 32 字节）
+2. 打开管理界面 → **登录**：使用上一步创建的账号登录
+3. **系统管理**：新增系统，填系统 `A`（即统一入口标识）与可选的系统描述，界面自动生成入口 `/Esb/Service/A`
+4. **服务配置**：为该系统新增服务，填服务编号 `SVC_ORDER_CREATE` 与 B 系统接口地址 `https://b.example.com/api/order`。若 B 系统在内网（RFC1918 / IPv6 ULA），勾选「允许此服务访问私有网段」；`localhost`、链路本地与元数据地址无论是否勾选都会被严格 SSRF 拒绝
+5. A 系统带上三个请求头调用 `esb-proxy`：
 
 ```bash
 curl -X POST "http://localhost:8080/Esb/Service/A?biz=1" \
-  -H "X-ESB-System-Name: A-SYSTEM" \
+  -H "X-ESB-System-Name: A" \
   -H "X-ESB-Request-Id: req-20261225-0001" \
   -H "Service-Id: SVC_ORDER_CREATE" \
   -H "Content-Type: application/json" \
@@ -127,18 +136,37 @@ curl -X POST "http://localhost:8080/Esb/Service/A?biz=1" \
 
 B 系统的状态码、响应头与响应体将原样返回给 A 系统；同时 `X-ESB-Request-Id` 会写入响应头。
 
-4. **调用日志**：按系统、服务编号、状态或 `request_id` 查询，点击查看请求头/参数/报文与响应头/报文（头与参数以 JSON 展示）；失败记录可点击「手动重试」，`esb-admin` 通过内部 HTTP 调用 `esb-proxy` 重放原始请求，生成新的 `request_id` 并以 `retry_of_request_id` 关联原记录。
+6. **调用日志**：按系统、服务编号、状态或 `request_id` 查询，点击查看请求头/参数/报文与响应头/报文（头与参数以 JSON 展示）；失败记录可点击「手动重试」，`esb-admin` 通过内部 HTTP 调用 `esb-proxy` 重放原始请求，生成新的 `request_id` 并以 `retry_of_request_id` 关联原记录。
+
+### 账号与权限
+
+管理台账号采用预置角色模型，权限点由后端统一维护并在服务端逐项校验：
+
+| 角色 | 权限 |
+|---|---|
+| 管理员 admin | 全部权限，含账号管理 |
+| 运维 operator | 系统与服务配置、日志查看与重试 |
+| 只读 viewer | 系统、服务与日志的只读查看 |
+
+修改账号角色或停用账号会立即撤销该账号的登录会话。`ESB_ADMIN_TOKEN` 共享令牌机制保留，自动化调用不受角色限制。
+
+### 下游鉴权与透传请求头
+
+服务配置可声明总线访问下游系统时使用的凭据，支持 Bearer、Basic、API Key 与自定义请求头四种方式。凭据以 AES-GCM 密文存入配置库，主密钥来自 `ESB_CREDENTIAL_KEY`，管理接口只回显掩码占位符，编辑时留空表示保持原值不变。
+
+服务还可声明允许透传至下游的请求头白名单。白名单只能收窄部署级允许范围，无法绕过全局限制；`X-ESB-*` 与逐跳头部始终拒绝转发。
 
 ### 校验与错误码
 
 - 必填头：`X-ESB-System-Name`、`Service-Id`（兼容 `X-ESB-Service-Id`）、`X-ESB-Request-Id`
-- 校验规则：系统名与服务编号必须在台账中配对，且归属路径上的系统简称
+- 请求头只接受完整写法，`X-Request-Id`、`Request-Id` 等简写形式会被明确拒绝并提示正确名称
+- 校验规则：`X-ESB-System-Name` 必须是系统标识，且与服务编号配对后归属路径上的同一系统
 - 错误响应：`{"code":"ESB_40301","message":"...","request_id":"..."}`
 
 | 场景 | HTTP | 错误码 |
 |---|---|---|
-| 缺少必填头 | 400 | `ESB_40001` |
-| 系统名与服务编号不匹配 | 403 | `ESB_40301` |
+| 缺少必填头或使用了简写头 | 400 | `ESB_40001` |
+| 系统标识与服务编号不匹配 | 403 | `ESB_40301` |
 | 服务未配置或停用 | 404 | `ESB_40401` |
 | 请求标识重复 | 409 | `ESB_40901` |
 | 目标不可达/超时 | 502 | `ESB_50201` |
@@ -153,6 +181,9 @@ B 系统的状态码、响应头与响应体将原样返回给 A 系统；同时
 | proxy | `ANY /Esb/Service/{system_code}` | 同步转发统一入口 |
 | proxy | `POST /internal/retry` | 供 admin 调用的内部重试端点（`X-Internal-Token`） |
 | proxy | `GET /healthz`、`/metrics` | 健康检查与 Prometheus 指标 |
+| admin | `POST /api/auth/login`、`POST /api/auth/logout` | 登录签发会话、登出撤销会话 |
+| admin | `GET /api/auth/session`、`GET /api/auth/roles` | 当前账号与权限、内置角色列表 |
+| admin | `GET/POST /api/accounts`、`PUT/DELETE /api/accounts/{id}` | 账号管理（需 `accounts:*` 权限） |
 | admin | `GET/POST /api/systems`、`PUT/DELETE /api/systems/{id}` | 系统台账 |
 | admin | `GET/POST /api/services`、`PUT/DELETE /api/services/{id}` | 服务配置 |
 | admin | `GET /api/logs`、`GET /api/logs/{id}` | 调用日志分页与详情 |
