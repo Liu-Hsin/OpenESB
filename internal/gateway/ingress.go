@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/openesb/forwardmq/internal/forwarder"
 	"github.com/openesb/forwardmq/internal/observability"
 	"github.com/openesb/forwardmq/internal/queue"
 	"github.com/openesb/forwardmq/pkg/contract"
@@ -83,6 +84,11 @@ func (i *Ingress) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		gatewayLogger.Warn("render metrics failed", "ts", time.Now().UnixMilli(), "trace_id", "", "error", err)
+		writeError(w, http.StatusInternalServerError, contract.CodeInternal, "metrics unavailable", 0)
+		return
+	}
+	if err := forwarder.WritePrometheus(&body); err != nil {
+		gatewayLogger.Warn("render forwarder metrics failed", "ts", time.Now().UnixMilli(), "trace_id", "", "error", err)
 		writeError(w, http.StatusInternalServerError, contract.CodeInternal, "metrics unavailable", 0)
 		return
 	}

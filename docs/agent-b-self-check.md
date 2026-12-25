@@ -29,10 +29,15 @@ fallback `Partitions` setting.
 - Retry attempt count and `NextRetryAt` are in-memory mutations, not persisted by
   the frozen store contract. A process crash can reset retry accounting when the
   original WAL message is replayed.
-- Shared forward/retry/DLQ metric names are recorded through the standard-library
-  `expvar` registry and are visible as JSON under `/debug/vars` on the default mux;
-  this package does not add a Prometheus exposition endpoint.
+- Forward/retry/DLQ metrics are recorded through the standard-library `expvar`
+  registry and exported in Prometheus format by the combined `/metrics` endpoint.
 - `go test -race ./...` and `go vet ./...` pass on the integrated committed
-  Agent A + Agent B branches.
-- Performance targets (5,000 QPS and P99 ≤ 50ms) have not been independently
-  benchmarked in this environment.
+  Agent A + Agent B branches; both were rerun after metric integration.
+- Windows AMD64, Ryzen 7 5800H: a 2-second single-producer authenticated
+  ingress-to-WAL-to-forwarder-to-local-sink benchmark delivered about 165
+  messages/s with end-to-end P99 16.7ms. Its test store maps the validated
+  public target to a local sink and disables strict SSRF mode for the benchmark.
+  This validates the path, not peak throughput. The isolated 16-partition
+  enqueue benchmark measured about 84k ops/s with P99 9.6ms. Sustained parallel
+  load was inconclusive because the Windows host exhausted local TCP ports; the
+  5,000 QPS target still needs a suitable load-test host and concurrency profile.

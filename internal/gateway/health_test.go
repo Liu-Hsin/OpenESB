@@ -29,7 +29,10 @@ func TestHealthAndMetricsEndpoints(t *testing.T) {
 
 	metrics := httptest.NewRecorder()
 	handler.ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	for _, metric := range []string{"fmq_enqueue_total", "fmq_queue_depth", "fmq_wal_fsync_duration_seconds"} {
+	for _, metric := range []string{
+		"fmq_enqueue_total", "fmq_queue_depth", "fmq_wal_fsync_duration_seconds",
+		"fmq_forward_total", "fmq_forward_duration_seconds", "fmq_retry_total", "fmq_dlq_total",
+	} {
 		if metrics.Code != http.StatusOK || !strings.Contains(metrics.Body.String(), metric) {
 			t.Fatalf("metrics response status=%d body=%s", metrics.Code, metrics.Body.String())
 		}
