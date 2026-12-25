@@ -1,0 +1,179 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/openesb/forwardmq/internal/auditstore"
+	"github.com/openesb/forwardmq/internal/configstore"
+	"github.com/openesb/forwardmq/internal/syncproxy"
+	"github.com/openesb/forwardmq/pkg/esb"
+)
+
+type noopAuditRepo struct{}
+
+func (noopAuditRepo) Insert(context.Context, *esb.CallLog) (int64, error) { return 0, nil }
+func (noopAuditRepo) GetByID(context.Context, int64) (*esb.CallLog, error) {
+	return nil, esb.ErrNotFound
+}
+func (noopAuditRepo) ExistsSuccessfulRequest(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (noopAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64, error) {
+	return nil, 0, nil
+}
+
+type proxyConfig struct {
+	Addr          string
+	SQLitePath    string
+	MySQLDSN      string
+	InternalToken string
+	StrictSSRF    bool
+	TimeoutMS     int
+	MaxBodyBytes  int64
+	QueueSize     int
+	BatchSize     int
+	FlushMS       int
+}
+
+func envString(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		if parsed, err := strconv.Atoi(value); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		if parsed, err := strconv.ParseBool(value); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func loadConfig() proxyConfig {
+	return proxyConfig{
+		Addr:          envString("ESB_PROXY_ADDR", ":8080"),
+		SQLitePath:    envString("ESB_SQLITE_PATH", "./data/esb_config.db"),
+		MySQLDSN:      strings.TrimSpace(os.Getenv("ESB_MYSQL_DSN")),
+		InternalToken: os.Getenv("ESB_INTERNAL_TOKEN"),
+		StrictSSRF:    envBool("ESB_STRICT_SSRF", true),
+		TimeoutMS:     envInt("ESB_REQUEST_TIMEOUT_MS", 10000),
+		MaxBodyBytes:  int64(envInt("ESB_MAX_BODY_BYTES", 1<<20)),
+		QueueSize:     envInt("ESB_AUDIT_QUEUE_SIZE", 8192),
+		BatchSize:     envInt("ESB_AUDIT_BATCH_SIZE", 64),
+		FlushMS:       envInt("ESB_AUDIT_FLUSH_MS", 200),
+	}
+}
+
+func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo, asyncStore *auditstore.AsyncStore) http.Handler {
+	proxy := syncproxy.NewHandler(syncproxy.HandlerConfig{
+		StrictSSRF:   cfg.StrictSSRF,
+		MaxBodyBytes: cfg.MaxBodyBytes,
+		MaxTimeoutMS: cfg.TimeoutMS,
+	}, cfgRepo, auditRepo)
+
+	mux := http.NewServeMux()
+	mux.Handle("/Esb/Service/", proxy)
+	mux.Handle("/internal/retry", syncproxy.NewInternalRetryHandler(proxy, cfg.InternalToken))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		healthy := true
+		sqliteOK := true
+		if pinger, ok := cfgRepo.(interface{ Ping(context.Context) error }); ok {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			sqliteOK = pinger.Ping(ctx) == nil
+			cancel()
+		}
+		healthy = sqliteOK
+		status := "ok"
+		if !healthy {
+			status = "error"
+		}
+		body := map[string]any{"status": status, "sqlite": sqliteOK, "role": "proxy"}
+		if asyncStore != nil {
+			written, dropped, failed, queued := asyncStore.Stats()
+			body["audit_async"] = map[string]any{
+				"written": written, "dropped": dropped, "failed": failed, "queued": queued,
+			}
+		} else {
+			body["audit_async"] = "disabled"
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if !healthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(body)
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_ = syncproxy.WritePrometheus(w)
+	})
+	return mux
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	cfg := loadConfig()
+	cfgRepo, err := configstore.NewSQLite(configstore.SQLiteConfig{Path: cfg.SQLitePath})
+	if err != nil {
+		logger.Error("proxy cannot start without SQLite config", "error", err)
+		os.Exit(1)
+	}
+	defer cfgRepo.Close()
+
+	var auditRepo esb.AuditRepo = noopAuditRepo{}
+	var asyncStore *auditstore.AsyncStore
+	if cfg.MySQLDSN != "" {
+		asyncStore, err = auditstore.NewAsync(auditstore.AsyncConfig{
+			DSN: cfg.MySQLDSN, QueueSize: cfg.QueueSize,
+			BatchSize: cfg.BatchSize, FlushInterval: time.Duration(cfg.FlushMS) * time.Millisecond,
+		})
+		if err != nil {
+			logger.Error("proxy cannot initialize async audit writer", "error", err)
+			os.Exit(1)
+		}
+		defer asyncStore.Close()
+		auditRepo = asyncStore
+	}
+
+	server := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           newHandler(cfg, cfgRepo, auditRepo, asyncStore),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      time.Duration(cfg.TimeoutMS+5000) * time.Millisecond,
+		IdleTimeout:       90 * time.Second,
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer shutdownCancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+	logger.Info("esb-proxy listening", "addr", cfg.Addr, "strict_ssrf", cfg.StrictSSRF, "async_audit", cfg.MySQLDSN != "")
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("esb-proxy stopped", "error", err)
+		os.Exit(1)
+	}
+}

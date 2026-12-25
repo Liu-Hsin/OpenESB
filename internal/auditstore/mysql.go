@@ -23,6 +23,29 @@ type MySQLStore struct {
 
 var _ esb.AuditRepo = (*MySQLStore)(nil)
 
+// NewLazyMySQL opens the MySQL driver without pinging or creating the schema.
+// It lets the admin process start even while the audit database is unavailable.
+func NewLazyMySQL(cfg MySQLConfig) (*MySQLStore, error) {
+	dsn := strings.TrimSpace(cfg.DSN)
+	if dsn == "" {
+		return nil, fmt.Errorf("MySQL DSN is required")
+	}
+	if cfg.MaxOpenConns <= 0 {
+		cfg.MaxOpenConns = 32
+	}
+	if cfg.MaxIdleConns <= 0 {
+		cfg.MaxIdleConns = 16
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open MySQL audit database: %w", err)
+	}
+	db.SetMaxOpenConns(cfg.MaxOpenConns)
+	db.SetMaxIdleConns(cfg.MaxIdleConns)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	return &MySQLStore{db: db}, nil
+}
+
 func NewMySQL(cfg MySQLConfig) (*MySQLStore, error) {
 	dsn := strings.TrimSpace(cfg.DSN)
 	if dsn == "" {

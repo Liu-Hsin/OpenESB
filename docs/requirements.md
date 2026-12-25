@@ -132,7 +132,15 @@ B 系统
 | 静态资源托管 | Agent B / 主程序 | Go 托管 Vue 构建产物，单端口提供 API 与前端 |
 | 可选异步与留痕 | 既有基线 | 保留现有 WAL 队列模块，作为可选异步模式与审计缓冲，不参与同步主链路 |
 
-**部署形态**：Go 单进程同时提供转发入口、管理 API 与 Vue 静态页面；SQLite 文件随服务部署，MySQL 独立部署。
+**部署形态（v2.1 三进程拆分）**：按故障域拆为三个独立进程，任一组件故障不拖垮其余进程：
+
+| 进程 | 入口 | 默认端口 | 必需依赖 | 可选/降级依赖 |
+|---|---|---|---|---|
+| `esb-proxy` | `cmd/esb-proxy` | `:8080` | SQLite 配置库 | MySQL 审计库（有界队列异步写，不可达时仅告警不阻断转发） |
+| `esb-admin` | `cmd/esb-admin` | `:8081` | SQLite 配置库 | MySQL 审计读库（懒连接）；proxy（手动重试经内部 HTTP 调用） |
+| `esb-web` | `cmd/esb-web` | `:8082` | `web/dist` 静态产物 | `VITE_API_BASE` 指向 `esb-admin` |
+
+SQLite 文件随服务部署，MySQL 独立部署；三个进程共享同一份 SQLite 配置（WAL 模式，配置热生效）。v1 异步基线保留在 `cmd/forwardmq` 独立入口，不再参与 v2 装配。
 
 ---
 
@@ -317,3 +325,17 @@ CREATE TABLE esb_call_log (
 | `ESB_REQUEST_TIMEOUT_MS` | 10000 | 同步转发默认超时 |
 | `ESB_MAX_BODY_BYTES` | 1048576 | 审计报文记录上限 |
 | `ESB_STRICT_SSRF` | `true` | 是否启用严格 SSRF 防护；开启时私有网段默认拒绝，可在服务配置中单独授权 |
+
+**v2.1 三进程变量补充**
+
+| 变量 | 适用进程 | 默认值 | 说明 |
+|---|---|---|---|
+| `ESB_PROXY_ADDR` | esb-proxy | `:8080` | 转发监听地址（兼容原 `ESB_LISTEN_ADDR`） |
+| `ESB_ADMIN_ADDR` | esb-admin | `:8081` | 管理 API 监听地址 |
+| `ESB_WEB_ADDR` | esb-web | `:8082` | Vue 静态站监听地址 |
+| `ESB_PROXY_URL` | esb-admin | `http://127.0.0.1:8080` | 供手动重试调用的内部 proxy 地址 |
+| `ESB_INTERNAL_TOKEN` | proxy / admin | 空 | `/internal/retry` 共享密钥（`X-Internal-Token`） |
+| `ESB_AUDIT_QUEUE_SIZE` | esb-proxy | `8192` | 异步审计有界队列容量 |
+| `ESB_AUDIT_BATCH_SIZE` | esb-proxy | `64` | 审计批量写入条数 |
+| `ESB_AUDIT_FLUSH_MS` | esb-proxy | `200` | 审计刷盘间隔 |
+| `VITE_API_BASE` | web 构建期 | 空 | 前端 API 基址，独立端口部署时指向 esb-admin |

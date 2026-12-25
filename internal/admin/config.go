@@ -5,6 +5,7 @@ type AdminConfig struct {
 	APIToken      string
 	StrictSSRF    bool
 	StrictSSRFSet bool
+	DisableStatic bool
 }
 
 func (c AdminConfig) withDefaults() AdminConfig {

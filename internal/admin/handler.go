@@ -33,7 +33,9 @@ func NewHandler(cfg AdminConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 	mux.HandleFunc("/Esb/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
-	mux.HandleFunc("/", h.handleStatic)
+	if !h.cfg.DisableStatic {
+		mux.HandleFunc("/", h.handleStatic)
+	}
 	return mux
 }
 

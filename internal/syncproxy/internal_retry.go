@@ -1,0 +1,45 @@
+package syncproxy
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+)
+
+// NewInternalRetryHandler exposes the retry executor to the admin service over
+// an internal HTTP channel with a shared secret.
+func NewInternalRetryHandler(proxy *Handler, token string) http.Handler {
+	return &internalRetryHandler{proxy: proxy, token: token}
+}
+
+type internalRetryHandler struct {
+	proxy *Handler
+	token string
+}
+
+func (h *internalRetryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if h.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Internal-Token")), []byte(h.token)) != 1 {
+		writeErrorResponse(w, http.StatusUnauthorized, "ESB_40101", "internal token mismatch", "")
+		return
+	}
+	var old esb.CallLog
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := decoder.Decode(&old); err != nil {
+		writeErrorResponse(w, http.StatusBadRequest, "ESB_40001", "invalid call log payload", "")
+		return
+	}
+	created, err := h.proxy.Retry(r.Context(), &old)
+	if err != nil {
+		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", err.Error(), old.RequestID)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(created)
+}

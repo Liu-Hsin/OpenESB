@@ -36,13 +36,18 @@ jobs:
       - name: Test with race detector
         run: go test -race -count=1 ./...
 
-      - name: Build binary
-        run: go build -o forwardmq ./cmd/forwardmq
+      - name: Build binaries
+        run: |
+          mkdir -p bin
+          go build -o bin/esb-proxy ./cmd/esb-proxy
+          go build -o bin/esb-admin ./cmd/esb-admin
+          go build -o bin/esb-web ./cmd/esb-web
+          go build -o bin/forwardmq ./cmd/forwardmq
 
       - uses: actions/upload-artifact@v4
         with:
-          name: forwardmq-linux-amd64
-          path: forwardmq
+          name: openesb-bin-linux-amd64
+          path: bin
           retention-days: 7
 
   web:
@@ -80,7 +85,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: forwardmq-linux-amd64
+          name: openesb-bin-linux-amd64
           path: pkg/bin
 
       - uses: actions/download-artifact@v4
