@@ -1,0 +1,296 @@
+package syncproxy
+
+import (
+	"encoding/base64"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+	"github.com/openesb/forwardmq/pkg/secretbox"
+)
+
+// setMasterKey installs a fresh master key so that downstream credentials
+// can be sealed and opened. It returns the cipher built from that key.
+func setMasterKey(t *testing.T) *secretbox.Box {
+	t.Helper()
+	key, err := secretbox.GenerateMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(secretbox.MasterKeyEnv, key)
+	// The cipher is cached on first use, so reset it for the new key.
+	credentialBoxOnce = sync.Once{}
+	credentialBox = nil
+	box, err := secretbox.New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return box
+}
+
+func TestServicePassThroughHeadersNarrowForwardedHeaders(t *testing.T) {
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{
+				SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+				PassThroughHeaders: []string{"X-Tenant"},
+			},
+		}, audit)
+
+	request := requestFor(upstream.URL)
+	request.Header.Set("X-Tenant", "acme")
+	request.Header.Set("X-Other", "should-not-pass")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("response = %d body=%s", response.Code, response.Body.String())
+	}
+	if received.Get("X-Tenant") != "acme" {
+		t.Fatalf("allowed header was not forwarded: %v", received)
+	}
+	if received.Get("X-Other") != "" {
+		t.Fatalf("header outside the allow list was forwarded: %v", received)
+	}
+}
+
+func TestServicePassThroughHeadersCannotWidenTheGlobalAllowList(t *testing.T) {
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{
+		PassThroughHeaders: []string{"X-Global"},
+		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	}, &testConfigRepo{
+		system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+		service: esb.Service{
+			SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
+			HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+			PassThroughHeaders: []string{"X-Service"},
+		},
+	}, audit)
+
+	request := requestFor(upstream.URL)
+	request.Header.Set("X-Global", "global")
+	request.Header.Set("X-Service", "service")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if received.Get("X-Service") != "service" {
+		t.Fatalf("service header was not forwarded: %v", received)
+	}
+	if received.Get("X-Global") != "" {
+		t.Fatalf("service allow list widened the global list: %v", received)
+	}
+}
+
+func TestDownstreamBearerCredentialIsInjected(t *testing.T) {
+	box := setMasterKey(t)
+	sealed, err := box.Seal("downstream-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{
+				SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+				AuthType: "bearer", AuthCredential: sealed,
+			},
+		}, audit)
+
+	request := requestFor(upstream.URL)
+	request.Header.Set("Authorization", "caller-supplied")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if received.Get("Authorization") != "Bearer downstream-token" {
+		t.Fatalf("downstream authorization = %q", received.Get("Authorization"))
+	}
+}
+
+func TestDownstreamBasicCredentialIsInjected(t *testing.T) {
+	box := setMasterKey(t)
+	sealed, err := box.Seal("pa55word")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{
+				SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+				AuthType: "basic", AuthUsername: "svc", AuthCredential: sealed,
+			},
+		}, audit)
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, requestFor(upstream.URL))
+
+	expected := "Basic " + base64.StdEncoding.EncodeToString([]byte("svc:pa55word"))
+	if received.Get("Authorization") != expected {
+		t.Fatalf("downstream authorization = %q, want %q", received.Get("Authorization"), expected)
+	}
+}
+
+func TestDownstreamAPIKeyCredentialUsesConfiguredHeader(t *testing.T) {
+	box := setMasterKey(t)
+	sealed, err := box.Seal("api-key-value")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{
+				SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+				AuthType: "api_key", AuthHeaderName: "X-Api-Key", AuthCredential: sealed,
+			},
+		}, audit)
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, requestFor(upstream.URL))
+
+	if received.Get("X-Api-Key") != "api-key-value" {
+		t.Fatalf("downstream api key = %q", received.Get("X-Api-Key"))
+	}
+}
+
+func TestDownstreamAuthIsNotAppliedWhenTypeIsNone(t *testing.T) {
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{
+				SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+				AuthType: "none",
+			},
+		}, audit)
+
+	request := requestFor(upstream.URL)
+	request.Header.Set("Authorization", "caller-supplied")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if received.Get("Authorization") != "caller-supplied" {
+		t.Fatalf("caller authorization was modified: %q", received.Get("Authorization"))
+	}
+}
+
+func TestAbbreviatedRequestIdHeaderIsRejected(t *testing.T) {
+	for _, header := range []string{"X-Request-Id", "Request-Id"} {
+		audit := &testAuditRepo{}
+		handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+			&testConfigRepo{
+				system:  esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+				service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://example.com", Enabled: true},
+			}, audit)
+		request := requestFor("")
+		request.Header.Set("X-ESB-Request-Id", "")
+		request.Header.Set(header, "req-1")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("abbreviated header %s was accepted: %d", header, response.Code)
+		}
+		if !strings.Contains(response.Body.String(), "X-ESB-Request-Id") {
+			t.Errorf("error did not name the expected header: %s", response.Body.String())
+		}
+	}
+}
+
+func TestAbbreviatedSystemNameHeaderIsRejected(t *testing.T) {
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system:  esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://example.com", Enabled: true},
+		}, audit)
+	request := requestFor("")
+	request.Header.Set("X-ESB-System-Name", "")
+	request.Header.Set("X-System-Name", "A")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("abbreviated system header was accepted: %d", response.Code)
+	}
+	if !strings.Contains(response.Body.String(), "X-ESB-System-Name") {
+		t.Fatalf("error did not name the expected header: %s", response.Body.String())
+	}
+}
+
+func TestServiceIDHeaderStillAcceptsTheDocumentedSpelling(t *testing.T) {
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system:  esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://example.com", Enabled: true},
+		}, audit)
+	request := requestFor("")
+	request.Header.Set("Service-Id", "")
+	request.Header.Set("X-ESB-Service-Id", "SVC")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code == http.StatusBadRequest {
+		t.Fatalf("documented X-ESB-Service-Id spelling was rejected: %d body=%s",
+			response.Code, response.Body.String())
+	}
+}

@@ -34,6 +34,33 @@ func validateRequiredHeaders(header mapHeader) error {
 	return nil
 }
 
+// rejectAbbreviatedHeaders reports the use of a header spelling the bus
+// does not accept.
+//
+// The contract names three headers exactly: X-ESB-System-Name,
+// X-ESB-Request-Id and Service-Id. Shorter spellings are refused with an
+// explicit message so that a caller is told which header to use instead of
+// being left with a confusing "missing" complaint.
+func rejectAbbreviatedHeaders(header mapHeader) error {
+	abbreviations := []struct {
+		used   string
+		expect string
+	}{
+		{"X-Request-Id", "X-ESB-Request-Id"},
+		{"Request-Id", "X-ESB-Request-Id"},
+		{"X-System-Name", "X-ESB-System-Name"},
+		{"System-Name", "X-ESB-System-Name"},
+		{"X-Service-Id", "Service-Id"},
+	}
+	for _, abbreviation := range abbreviations {
+		if strings.TrimSpace(headerValue(header, abbreviation.used)) != "" {
+			return fmt.Errorf("header %s is not supported; use %s instead",
+				abbreviation.used, abbreviation.expect)
+		}
+	}
+	return nil
+}
+
 type mapHeader interface {
 	Get(string) string
 }

@@ -65,6 +65,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, r, &base, http.StatusMethodNotAllowed, "ESB_40001", base.ErrorMsg)
 		return
 	}
+	if err := rejectAbbreviatedHeaders(r.Header); err != nil {
+		base.ErrorMsg = err.Error()
+		h.reject(w, r, &base, http.StatusBadRequest, "ESB_40001", err.Error())
+		return
+	}
 	if err := validateRequiredHeaders(r.Header); err != nil {
 		base.ErrorMsg = err.Error()
 		h.reject(w, r, &base, http.StatusBadRequest, "ESB_40001", err.Error())
@@ -151,7 +156,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	callCtx, cancel := context.WithTimeout(r.Context(), serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
 	response, forwardErr := h.forward(callCtx, service.TargetURL, base.HTTPMethod, r, outboundBody,
-		system.SystemCode, serviceID, requestID, service.AllowPrivateTarget)
+		system.SystemCode, serviceID, requestID, service.AllowPrivateTarget, *service)
 	base.DurationMS = time.Since(started).Milliseconds()
 	if forwardErr != nil {
 		base.ESBStatus = "UPSTREAM_ERROR"
