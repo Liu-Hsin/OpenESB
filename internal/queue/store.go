@@ -93,6 +93,7 @@ func openPartition(cfg StoreConfig, id int32, isDLQ bool) (*partition, error) {
 		next:      next,
 		published: next,
 		pending:   make(map[int64]*contract.Message),
+		failed:    make(map[int64]struct{}),
 		ring:      NewRingBuffer(cfg.QueueCapacity, base),
 		isDLQ:     isDLQ,
 	}
@@ -203,6 +204,7 @@ func (s *QueueStore) enqueue(ctx context.Context, p *partition, msg *contract.Me
 	})
 	if err != nil {
 		p.releaseReservation(offset)
+		p.markFailed(offset)
 		p.mu.Lock()
 		if p.next == offset+1 {
 			p.next--
@@ -212,6 +214,7 @@ func (s *QueueStore) enqueue(ctx context.Context, p *partition, msg *contract.Me
 	}
 	if p.writer.failed() {
 		p.releaseReservation(offset)
+		p.markFailed(offset)
 		p.mu.Lock()
 		if p.next == offset+1 {
 			p.next--
@@ -225,6 +228,7 @@ func (s *QueueStore) enqueue(ctx context.Context, p *partition, msg *contract.Me
 
 	if err := <-done; err != nil {
 		p.releaseReservation(offset)
+		p.markFailed(offset)
 		return 0, fmt.Errorf("%w: %v", contract.ErrStorage, err)
 	}
 
@@ -274,6 +278,32 @@ func (p *partition) releaseReservation(offset int64) {
 	}
 	if p.ring.Len()+p.reserved < p.ring.capacity {
 		p.fullSince = time.Time{}
+	}
+	p.cond.Broadcast()
+	p.mu.Unlock()
+}
+
+func (p *partition) markFailed(offset int64) {
+	p.mu.Lock()
+	p.failed[offset] = struct{}{}
+	for {
+		if _, failed := p.failed[p.published]; failed {
+			delete(p.failed, p.published)
+			p.published++
+			p.cond.Broadcast()
+			continue
+		}
+		next, ok := p.pending[p.published]
+		if !ok {
+			break
+		}
+		if !p.ring.Push(next) {
+			p.publishErr = fmt.Errorf("partition %d ring rejected persisted offset %d", p.id, p.published)
+			p.cond.Broadcast()
+			break
+		}
+		delete(p.pending, p.published)
+		p.published++
 	}
 	p.cond.Broadcast()
 	p.mu.Unlock()

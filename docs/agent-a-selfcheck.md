@@ -6,6 +6,7 @@
 - `(*queue.QueueStore).Close() error`
 - `gateway.NewIngress(cfg gateway.IngressConfig, store contract.QueueStore) *gateway.Ingress`
 - `(*gateway.Ingress).Handler() http.Handler`
+- `cmd/forwardmq` 可执行入口，负责装配存储、接入、转发并监听 HTTP 服务
 
 `QueueStore` 还提供接入层使用的 `Stats`、`Ready` 与 `PartitionCount` 查询方法。
 
@@ -16,6 +17,7 @@
 - WAL 目录默认 `./data/wal`；checkpoint 与 WAL 文件均在该目录内。
 - 全局/租户限流默认 20,000 / 5,000 QPS；幂等记录默认保留 24 小时、最多 1,000,000 条。
 - 接入处理器只提供 `Handler`，不监听端口；监听地址由装配层使用 `IngressConfig.Addr`。
+- 完整进程入口支持 `-config` 与 `FMQ_*` 环境变量覆盖，支持优雅终止。
 - 消息 body 使用 Base64；目标地址拒绝本机、私网、链路本地与 `.local` 地址。
 
 ## 验证

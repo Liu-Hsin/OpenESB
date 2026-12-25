@@ -26,6 +26,7 @@ type partition struct {
 	published  int64
 	reserved   int
 	pending    map[int64]*contract.Message
+	failed     map[int64]struct{}
 	publishErr error
 	pendingWG  sync.WaitGroup
 	writer     *walWriter

@@ -4,6 +4,7 @@
 
 - `forwarder.NewForwarder(cfg, store) *Forwarder`
 - `(*Forwarder).Run(ctx) error`
+- `cmd/forwardmq` 统一装配入口与进程生命周期
 
 The implementation uses only the standard library and the frozen `contract.QueueStore`.
 It does not modify `cmd/`, `pkg/contract/`, `internal/gateway/`, or `internal/queue/`.
