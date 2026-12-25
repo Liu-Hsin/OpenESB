@@ -3,6 +3,7 @@ package configstore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +24,13 @@ type SQLiteStore struct {
 }
 
 var _ esb.ConfigRepo = (*SQLiteStore)(nil)
+
+const systemColumns = `id, system_code, description, enabled, created_at, updated_at`
+
+const serviceColumns = `id, system_id, service_id, service_name, description, target_url,
+	http_method, timeout_ms, transform_rule_json, pass_through_headers, auth_type,
+	auth_username, auth_header_name, auth_credential, enabled, allow_private_target,
+	created_at, updated_at`
 
 func NewSQLite(cfg SQLiteConfig) (*SQLiteStore, error) {
 	path := strings.TrimSpace(cfg.Path)
@@ -58,46 +66,136 @@ func (s *SQLiteStore) initialize(ctx context.Context) error {
 			return fmt.Errorf("configure SQLite (%s): %w", pragma, err)
 		}
 	}
-	const schema = `
+	if err := s.ensureSystemSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureServiceSchema(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureSystemSchema creates the system table and migrates legacy layouts.
+//
+// Legacy databases stored a NOT NULL UNIQUE system_name column that carried
+// the X-ESB-System-Name header value. The identifier is now system_code alone,
+// so system_name is folded into the free-form description and dropped.
+func (s *SQLiteStore) ensureSystemSchema(ctx context.Context) error {
+	const create = `
 CREATE TABLE IF NOT EXISTS sys_system (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	system_code TEXT NOT NULL UNIQUE,
-	system_name TEXT NOT NULL UNIQUE,
 	description TEXT NOT NULL DEFAULT '',
 	enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
-);
+);`
+	if _, err := s.db.ExecContext(ctx, create); err != nil {
+		return fmt.Errorf("initialize SQLite config schema: %w", err)
+	}
+	legacy, err := s.hasColumn(ctx, "sys_system", "system_name")
+	if err != nil {
+		return err
+	}
+	if !legacy {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		return fmt.Errorf("disable foreign keys for system migration: %w", err)
+	}
+	defer func() { _, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON") }()
+	statements := []string{
+		`CREATE TABLE sys_system_migrated (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			system_code TEXT NOT NULL UNIQUE,
+			description TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`INSERT INTO sys_system_migrated (id, system_code, description, enabled, created_at, updated_at)
+			SELECT id, system_code,
+				CASE WHEN TRIM(COALESCE(description, '')) <> '' THEN description ELSE system_name END,
+				enabled, created_at, updated_at FROM sys_system`,
+		`DROP TABLE sys_system`,
+		`ALTER TABLE sys_system_migrated RENAME TO sys_system`,
+	}
+	for _, statement := range statements {
+		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("migrate system config schema: %w", err)
+		}
+	}
+	return s.verifyForeignKeys(ctx)
+}
+
+// ensureServiceSchema creates the service table and adds columns that older
+// databases are missing. New columns are appended so existing rows keep
+// working with their defaults.
+func (s *SQLiteStore) ensureServiceSchema(ctx context.Context) error {
+	const create = `
 CREATE TABLE IF NOT EXISTS sys_service (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	system_id INTEGER NOT NULL REFERENCES sys_system(id) ON DELETE RESTRICT,
 	service_id TEXT NOT NULL,
 	service_name TEXT NOT NULL DEFAULT '',
+	description TEXT NOT NULL DEFAULT '',
 	target_url TEXT NOT NULL,
 	http_method TEXT NOT NULL DEFAULT 'POST',
 	timeout_ms INTEGER NOT NULL DEFAULT 10000 CHECK (timeout_ms > 0),
 	transform_rule_json TEXT NOT NULL DEFAULT '',
+	pass_through_headers TEXT NOT NULL DEFAULT '[]',
+	auth_type TEXT NOT NULL DEFAULT 'none',
+	auth_username TEXT NOT NULL DEFAULT '',
+	auth_header_name TEXT NOT NULL DEFAULT '',
+	auth_credential TEXT NOT NULL DEFAULT '',
 	enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
 	allow_private_target INTEGER NOT NULL DEFAULT 0 CHECK (allow_private_target IN (0, 1)),
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	UNIQUE (system_id, service_id)
 );
-CREATE INDEX IF NOT EXISTS idx_sys_service_system_id ON sys_service(system_id);
-`
-	if _, err := s.db.ExecContext(ctx, schema); err != nil {
-		return fmt.Errorf("initialize SQLite config schema: %w", err)
+CREATE INDEX IF NOT EXISTS idx_sys_service_system_id ON sys_service(system_id);`
+	for _, statement := range strings.Split(create, ";") {
+		trimmed := strings.TrimSpace(statement)
+		if trimmed == "" {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, trimmed); err != nil {
+			return fmt.Errorf("initialize SQLite service schema: %w", err)
+		}
 	}
-	if err := s.ensureServicePrivateTargetColumn(ctx); err != nil {
-		return err
+	additions := []struct {
+		column string
+		define string
+	}{
+		{"description", "TEXT NOT NULL DEFAULT ''"},
+		{"pass_through_headers", "TEXT NOT NULL DEFAULT '[]'"},
+		{"auth_type", "TEXT NOT NULL DEFAULT 'none'"},
+		{"auth_username", "TEXT NOT NULL DEFAULT ''"},
+		{"auth_header_name", "TEXT NOT NULL DEFAULT ''"},
+		{"auth_credential", "TEXT NOT NULL DEFAULT ''"},
+		{"allow_private_target", "INTEGER NOT NULL DEFAULT 0 CHECK (allow_private_target IN (0, 1))"},
+	}
+	for _, addition := range additions {
+		exists, err := s.hasColumn(ctx, "sys_service", addition.column)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		statement := "ALTER TABLE sys_service ADD COLUMN " + addition.column + " " + addition.define
+		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("add service column %s: %w", addition.column, err)
+		}
 	}
 	return nil
 }
 
-func (s *SQLiteStore) ensureServicePrivateTargetColumn(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, "PRAGMA table_info(sys_service)")
+func (s *SQLiteStore) hasColumn(ctx context.Context, table, column string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "PRAGMA table_info("+table+")")
 	if err != nil {
-		return fmt.Errorf("inspect service config schema: %w", err)
+		return false, fmt.Errorf("inspect %s schema: %w", table, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -105,59 +203,51 @@ func (s *SQLiteStore) ensureServicePrivateTargetColumn(ctx context.Context) erro
 		var name, columnType string
 		var defaultValue sql.NullString
 		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
-			return fmt.Errorf("scan service config schema: %w", err)
+			return false, fmt.Errorf("scan %s schema: %w", table, err)
 		}
-		if name == "allow_private_target" {
-			return rows.Err()
+		if name == column {
+			return true, rows.Err()
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate service config schema: %w", err)
+		return false, fmt.Errorf("iterate %s schema: %w", table, err)
 	}
-	if _, err := s.db.ExecContext(ctx, `ALTER TABLE sys_service
-		ADD COLUMN allow_private_target INTEGER NOT NULL DEFAULT 0
-		CHECK (allow_private_target IN (0, 1))`); err != nil {
-		return fmt.Errorf("add private target service setting: %w", err)
+	return false, nil
+}
+
+func (s *SQLiteStore) verifyForeignKeys(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("check foreign keys: %w", err)
 	}
-	return nil
+	defer rows.Close()
+	if rows.Next() {
+		return errors.New("foreign key check failed after schema migration")
+	}
+	return rows.Err()
 }
 
 func (s *SQLiteStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 func (s *SQLiteStore) Close() error                   { return s.db.Close() }
 
 func (s *SQLiteStore) GetSystemByCode(ctx context.Context, code string) (*esb.System, error) {
-	return s.getSystem(ctx, "system_code", code)
-}
-
-func (s *SQLiteStore) GetSystemByName(ctx context.Context, name string) (*esb.System, error) {
-	return s.getSystem(ctx, "system_name", name)
-}
-
-func (s *SQLiteStore) getSystem(ctx context.Context, column, value string) (*esb.System, error) {
-	if column != "system_code" && column != "system_name" {
-		return nil, errors.New("invalid system lookup")
-	}
-	var valueOut esb.System
+	var value esb.System
 	var enabled int
-	err := s.db.QueryRowContext(ctx, `SELECT id, system_code, system_name, description,
-		enabled, created_at, updated_at FROM sys_system WHERE `+column+` = ?`, value).
-		Scan(&valueOut.ID, &valueOut.SystemCode, &valueOut.SystemName, &valueOut.Description,
-			&enabled, &valueOut.CreatedAt, &valueOut.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT `+systemColumns+` FROM sys_system WHERE system_code = ?`, code).
+		Scan(&value.ID, &value.SystemCode, &value.Description, &enabled, &value.CreatedAt, &value.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, esb.ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read system: %w", err)
 	}
-	valueOut.Enabled = enabled != 0
-	return &valueOut, nil
+	value.Enabled = enabled != 0
+	return &value, nil
 }
 
 func (s *SQLiteStore) GetService(ctx context.Context, systemID int64, serviceID string) (*esb.Service, error) {
-	value, err := scanService(s.db.QueryRowContext(ctx, `SELECT id, system_id, service_id,
-		service_name, target_url, http_method, timeout_ms, transform_rule_json, enabled,
-		allow_private_target, created_at, updated_at FROM sys_service WHERE system_id = ? AND service_id = ?`,
-		systemID, serviceID))
+	query := `SELECT ` + serviceColumns + ` FROM sys_service WHERE system_id = ? AND service_id = ?`
+	value, err := scanService(s.db.QueryRowContext(ctx, query, systemID, serviceID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, esb.ErrNotFound
 	}
@@ -168,8 +258,7 @@ func (s *SQLiteStore) GetService(ctx context.Context, systemID int64, serviceID 
 }
 
 func (s *SQLiteStore) ListSystems(ctx context.Context) ([]esb.System, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, system_code, system_name, description,
-		enabled, created_at, updated_at FROM sys_system ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+systemColumns+` FROM sys_system ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list systems: %w", err)
 	}
@@ -178,7 +267,7 @@ func (s *SQLiteStore) ListSystems(ctx context.Context) ([]esb.System, error) {
 	for rows.Next() {
 		var item esb.System
 		var enabled int
-		if err := rows.Scan(&item.ID, &item.SystemCode, &item.SystemName, &item.Description,
+		if err := rows.Scan(&item.ID, &item.SystemCode, &item.Description,
 			&enabled, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan system: %w", err)
 		}
@@ -197,9 +286,8 @@ func (s *SQLiteStore) CreateSystem(ctx context.Context, item *esb.System) error 
 	}
 	now := time.Now().UnixMilli()
 	result, err := s.db.ExecContext(ctx, `INSERT INTO sys_system
-		(system_code, system_name, description, enabled, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)`, item.SystemCode, item.SystemName, item.Description,
-		boolInt(item.Enabled), now, now)
+		(system_code, description, enabled, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)`, item.SystemCode, item.Description, boolInt(item.Enabled), now, now)
 	if err != nil {
 		return mapSQLiteError("create system", err)
 	}
@@ -216,9 +304,9 @@ func (s *SQLiteStore) UpdateSystem(ctx context.Context, item *esb.System) error 
 		return errors.New("valid system is required")
 	}
 	now := time.Now().UnixMilli()
-	result, err := s.db.ExecContext(ctx, `UPDATE sys_system SET system_code = ?, system_name = ?,
-		description = ?, enabled = ?, updated_at = ? WHERE id = ?`,
-		item.SystemCode, item.SystemName, item.Description, boolInt(item.Enabled), now, item.ID)
+	result, err := s.db.ExecContext(ctx, `UPDATE sys_system SET system_code = ?, description = ?,
+		enabled = ?, updated_at = ? WHERE id = ?`,
+		item.SystemCode, item.Description, boolInt(item.Enabled), now, item.ID)
 	if err != nil {
 		return mapSQLiteError("update system", err)
 	}
@@ -241,8 +329,7 @@ func (s *SQLiteStore) DeleteSystem(ctx context.Context, id int64) error {
 }
 
 func (s *SQLiteStore) ListServices(ctx context.Context, systemID int64) ([]esb.Service, error) {
-	query := `SELECT id, system_id, service_id, service_name, target_url, http_method,
-		timeout_ms, transform_rule_json, enabled, allow_private_target, created_at, updated_at FROM sys_service`
+	query := `SELECT ` + serviceColumns + ` FROM sys_service`
 	args := make([]any, 0, 1)
 	if systemID > 0 {
 		query += " WHERE system_id = ?"
@@ -271,13 +358,19 @@ func (s *SQLiteStore) CreateService(ctx context.Context, item *esb.Service) erro
 	if item == nil {
 		return errors.New("service is required")
 	}
+	headers, err := encodeHeaderList(item.PassThroughHeaders)
+	if err != nil {
+		return fmt.Errorf("encode pass-through headers: %w", err)
+	}
 	now := time.Now().UnixMilli()
 	result, err := s.db.ExecContext(ctx, `INSERT INTO sys_service
-		(system_id, service_id, service_name, target_url, http_method, timeout_ms,
-		 transform_rule_json, enabled, allow_private_target, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, item.SystemID, item.ServiceID,
-		item.ServiceName, item.TargetURL, item.HTTPMethod, item.TimeoutMS,
-		item.TransformRuleJSON, boolInt(item.Enabled), boolInt(item.AllowPrivateTarget), now, now)
+		(system_id, service_id, service_name, description, target_url, http_method, timeout_ms,
+		 transform_rule_json, pass_through_headers, auth_type, auth_username, auth_header_name,
+		 auth_credential, enabled, allow_private_target, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, item.SystemID, item.ServiceID,
+		item.ServiceName, item.Description, item.TargetURL, item.HTTPMethod, item.TimeoutMS,
+		item.TransformRuleJSON, headers, item.AuthType, item.AuthUsername, item.AuthHeaderName,
+		item.AuthCredential, boolInt(item.Enabled), boolInt(item.AllowPrivateTarget), now, now)
 	if err != nil {
 		return mapSQLiteError("create service", err)
 	}
@@ -293,12 +386,20 @@ func (s *SQLiteStore) UpdateService(ctx context.Context, item *esb.Service) erro
 	if item == nil || item.ID < 1 {
 		return errors.New("valid service is required")
 	}
+	headers, err := encodeHeaderList(item.PassThroughHeaders)
+	if err != nil {
+		return fmt.Errorf("encode pass-through headers: %w", err)
+	}
 	now := time.Now().UnixMilli()
 	result, err := s.db.ExecContext(ctx, `UPDATE sys_service SET system_id = ?, service_id = ?,
-		service_name = ?, target_url = ?, http_method = ?, timeout_ms = ?,
-		transform_rule_json = ?, enabled = ?, allow_private_target = ?, updated_at = ? WHERE id = ?`,
-		item.SystemID, item.ServiceID, item.ServiceName, item.TargetURL, item.HTTPMethod,
-		item.TimeoutMS, item.TransformRuleJSON, boolInt(item.Enabled), boolInt(item.AllowPrivateTarget), now, item.ID)
+		service_name = ?, description = ?, target_url = ?, http_method = ?, timeout_ms = ?,
+		transform_rule_json = ?, pass_through_headers = ?, auth_type = ?, auth_username = ?,
+		auth_header_name = ?, auth_credential = ?, enabled = ?, allow_private_target = ?,
+		updated_at = ? WHERE id = ?`,
+		item.SystemID, item.ServiceID, item.ServiceName, item.Description, item.TargetURL,
+		item.HTTPMethod, item.TimeoutMS, item.TransformRuleJSON, headers, item.AuthType,
+		item.AuthUsername, item.AuthHeaderName, item.AuthCredential, boolInt(item.Enabled),
+		boolInt(item.AllowPrivateTarget), now, item.ID)
 	if err != nil {
 		return mapSQLiteError("update service", err)
 	}
@@ -324,15 +425,45 @@ type scanner interface {
 func scanService(row scanner) (*esb.Service, error) {
 	var item esb.Service
 	var enabled, allowPrivateTarget int
-	err := row.Scan(&item.ID, &item.SystemID, &item.ServiceID, &item.ServiceName,
-		&item.TargetURL, &item.HTTPMethod, &item.TimeoutMS, &item.TransformRuleJSON,
+	var headers string
+	err := row.Scan(&item.ID, &item.SystemID, &item.ServiceID, &item.ServiceName, &item.Description,
+		&item.TargetURL, &item.HTTPMethod, &item.TimeoutMS, &item.TransformRuleJSON, &headers,
+		&item.AuthType, &item.AuthUsername, &item.AuthHeaderName, &item.AuthCredential,
 		&enabled, &allowPrivateTarget, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	item.Enabled = enabled != 0
 	item.AllowPrivateTarget = allowPrivateTarget != 0
+	decoded, err := decodeHeaderList(headers)
+	if err != nil {
+		return nil, err
+	}
+	item.PassThroughHeaders = decoded
 	return &item, nil
+}
+
+func encodeHeaderList(values []string) (string, error) {
+	if len(values) == 0 {
+		return "[]", nil
+	}
+	data, err := json.Marshal(values)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func decodeHeaderList(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var values []string
+	if err := json.Unmarshal([]byte(trimmed), &values); err != nil {
+		return nil, fmt.Errorf("decode pass-through headers: %w", err)
+	}
+	return values, nil
 }
 
 func mapSQLiteError(action string, err error) error {
