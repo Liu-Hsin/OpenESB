@@ -8,13 +8,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/openesb/forwardmq/internal/admin"
+	"github.com/openesb/forwardmq/internal/auditstore"
+	"github.com/openesb/forwardmq/internal/configstore"
 	"github.com/openesb/forwardmq/internal/forwarder"
 	"github.com/openesb/forwardmq/internal/gateway"
 	"github.com/openesb/forwardmq/internal/queue"
+	"github.com/openesb/forwardmq/internal/syncproxy"
 )
 
 type appConfig struct {
@@ -26,6 +31,13 @@ type appConfig struct {
 	WALFlushIntervalMS int               `yaml:"fmq_wal_flush_interval_ms"`
 	APIAddr            string            `yaml:"fmq_api_addr"`
 	APIKeys            map[string]string `yaml:"fmq_api_keys"`
+	SQLitePath         string            `yaml:"-"`
+	MySQLDSN           string            `yaml:"-"`
+	WebDir             string            `yaml:"-"`
+	AdminToken         string            `yaml:"-"`
+	RequestTimeoutMS   int               `yaml:"-"`
+	MaxBodyBytes       int64             `yaml:"-"`
+	ESBStrictSSRF      bool              `yaml:"-"`
 	GlobalQPS          int               `yaml:"fmq_global_qps"`
 	TenantQPS          int               `yaml:"fmq_tenant_qps"`
 	Workers            int               `yaml:"fmq_workers"`
@@ -51,6 +63,20 @@ func run(parent context.Context) error {
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(cfg.MySQLDSN) == "" {
+		return errors.New("ESB_MYSQL_DSN is required")
+	}
+	configRepo, err := configstore.NewSQLite(configstore.SQLiteConfig{Path: cfg.SQLitePath})
+	if err != nil {
+		return fmt.Errorf("create SQLite config repository: %w", err)
+	}
+	defer closeRepository("SQLite config repository", configRepo.Close)
+	auditRepo, err := auditstore.NewMySQL(auditstore.MySQLConfig{DSN: cfg.MySQLDSN})
+	if err != nil {
+		return fmt.Errorf("create MySQL audit repository: %w", err)
+	}
+	defer closeRepository("MySQL audit repository", auditRepo.Close)
+
 	store, err := queue.NewQueueStore(queue.StoreConfig{
 		Partitions: cfg.Partitions, DataDir: cfg.WALDir,
 		QueueCapacity: cfg.QueueCapacity, WALSegmentBytes: int64(cfg.WALSegmentMB) << 20,
@@ -83,15 +109,27 @@ func run(parent context.Context) error {
 		TotalTimeout:          time.Duration(cfg.TotalTimeoutMS) * time.Millisecond,
 		ShutdownTimeout:       time.Duration(cfg.ShutdownTimeoutMS) * time.Millisecond,
 	}, store)
+	proxy := syncproxy.NewHandler(syncproxy.HandlerConfig{
+		StrictSSRF:            cfg.ESBStrictSSRF,
+		MaxBodyBytes:          cfg.MaxBodyBytes,
+		MaxTimeoutMS:          cfg.RequestTimeoutMS,
+		ConnectTimeout:        3 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}, configRepo, auditRepo)
+	adminHandler := admin.NewHandler(admin.AdminConfig{
+		WebDir: cfg.WebDir, APIToken: cfg.AdminToken,
+		StrictSSRF: cfg.ESBStrictSSRF, StrictSSRFSet: true,
+	}, configRepo, auditRepo, proxy)
+	legacyHandler := ingress.Handler()
 
 	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	server := &http.Server{
 		Addr:              cfg.APIAddr,
-		Handler:           ingress.Handler(),
+		Handler:           newHTTPHandler(proxy, adminHandler, legacyHandler),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      time.Duration(cfg.RequestTimeoutMS+5000) * time.Millisecond,
 		IdleTimeout:       90 * time.Second,
 	}
 	serverErrors := make(chan error, 1)
@@ -126,6 +164,18 @@ func run(parent context.Context) error {
 	}
 }
 
+func newHTTPHandler(proxy, adminHandler, legacyHandler http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/Esb/Service/", proxy)
+	mux.Handle("/api/", adminHandler)
+	mux.Handle("/healthz", adminHandler)
+	mux.Handle("/readyz", legacyHandler)
+	mux.Handle("/metrics", combinedMetricsHandler(legacyHandler))
+	mux.Handle("/v1/", legacyHandler)
+	mux.Handle("/", adminHandler)
+	return mux
+}
+
 func loadConfig(args []string) (appConfig, error) {
 	cfg := defaultConfig()
 	configPath := ""
@@ -144,13 +194,16 @@ func loadConfig(args []string) (appConfig, error) {
 			return appConfig{}, fmt.Errorf("parse YAML config %q: %w", configPath, err)
 		}
 	}
-	cfg.applyEnv()
+	if err := cfg.applyEnv(); err != nil {
+		return appConfig{}, err
+	}
 	cfg = cfg.withDefaults()
 	if cfg.APIAddr == "" || cfg.Partitions < 1 || cfg.QueueCapacity < 1 ||
 		cfg.WALSegmentMB < 1 || cfg.WALBatchSize < 1 || cfg.WALFlushIntervalMS < 1 ||
 		cfg.Workers < 1 || cfg.HostConcurrency < 1 || cfg.HostQPS < 1 ||
 		cfg.MaxAttempts < 1 || cfg.ConnectTimeoutMS < 1 ||
-		cfg.HeaderTimeoutMS < 1 || cfg.TotalTimeoutMS < 1 || cfg.ShutdownTimeoutMS < 1 {
+		cfg.HeaderTimeoutMS < 1 || cfg.TotalTimeoutMS < 1 || cfg.ShutdownTimeoutMS < 1 ||
+		cfg.RequestTimeoutMS < 1 || cfg.RequestTimeoutMS > 300000 || cfg.MaxBodyBytes < 1 {
 		return appConfig{}, errors.New("invalid forwardmq configuration")
 	}
 	return cfg, nil
@@ -161,6 +214,8 @@ func defaultConfig() appConfig {
 		Partitions: 16, QueueCapacity: 100000, WALDir: "./data/wal",
 		WALSegmentMB: 64, WALBatchSize: 128, WALFlushIntervalMS: 5,
 		APIAddr: ":8080", APIKeys: make(map[string]string),
+		SQLitePath: "./data/esb_config.db", WebDir: "./web/dist",
+		RequestTimeoutMS: 10000, MaxBodyBytes: 1 << 20, ESBStrictSSRF: true,
 		GlobalQPS: 20000, TenantQPS: 5000, Workers: 256,
 		HostConcurrency: 32, HostQPS: 100, MaxAttempts: 5,
 		StrictSSRF:       true,
@@ -191,6 +246,18 @@ func (c appConfig) withDefaults() appConfig {
 	}
 	if c.APIAddr == "" {
 		c.APIAddr = fallback.APIAddr
+	}
+	if c.SQLitePath == "" {
+		c.SQLitePath = fallback.SQLitePath
+	}
+	if c.WebDir == "" {
+		c.WebDir = fallback.WebDir
+	}
+	if c.RequestTimeoutMS == 0 {
+		c.RequestTimeoutMS = fallback.RequestTimeoutMS
+	}
+	if c.MaxBodyBytes == 0 {
+		c.MaxBodyBytes = fallback.MaxBodyBytes
 	}
 	if c.GlobalQPS == 0 {
 		c.GlobalQPS = fallback.GlobalQPS
@@ -225,7 +292,7 @@ func (c appConfig) withDefaults() appConfig {
 	return c
 }
 
-func (c *appConfig) applyEnv() {
+func (c *appConfig) applyEnv() error {
 	envInt("FMQ_PARTITIONS", &c.Partitions)
 	envInt("FMQ_QUEUE_CAPACITY", &c.QueueCapacity)
 	envString("FMQ_WAL_DIR", &c.WALDir)
@@ -233,6 +300,24 @@ func (c *appConfig) applyEnv() {
 	envInt("FMQ_WAL_BATCH_SIZE", &c.WALBatchSize)
 	envInt("FMQ_WAL_FLUSH_INTERVAL_MS", &c.WALFlushIntervalMS)
 	envString("FMQ_API_ADDR", &c.APIAddr)
+	envString("ESB_LISTEN_ADDR", &c.APIAddr)
+	envString("ESB_SQLITE_PATH", &c.SQLitePath)
+	envString("ESB_MYSQL_DSN", &c.MySQLDSN)
+	envString("ESB_WEB_DIR", &c.WebDir)
+	envString("ESB_ADMIN_TOKEN", &c.AdminToken)
+	if err := envIntStrict("ESB_REQUEST_TIMEOUT_MS", &c.RequestTimeoutMS); err != nil {
+		return err
+	}
+	if err := envInt64Strict("ESB_MAX_BODY_BYTES", &c.MaxBodyBytes); err != nil {
+		return err
+	}
+	if value, ok := os.LookupEnv("ESB_STRICT_SSRF"); ok {
+		parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+		if err != nil {
+			return fmt.Errorf("invalid ESB_STRICT_SSRF: %w", err)
+		}
+		c.ESBStrictSSRF = parsed
+	}
 	envInt("FMQ_GLOBAL_QPS", &c.GlobalQPS)
 	envInt("FMQ_TENANT_QPS", &c.TenantQPS)
 	envInt("FMQ_WORKERS", &c.Workers)
@@ -252,5 +337,12 @@ func (c *appConfig) applyEnv() {
 	}
 	if key := strings.TrimSpace(os.Getenv("FMQ_API_KEY")); key != "" {
 		c.APIKeys[key] = strings.TrimSpace(os.Getenv("FMQ_API_SECRET"))
+	}
+	return nil
+}
+
+func closeRepository(name string, closeFn func() error) {
+	if err := closeFn(); err != nil {
+		slog.Error("close "+name, "ts", time.Now().UnixMilli(), "trace_id", "", "error", err)
 	}
 }

@@ -29,6 +29,32 @@ func envInt32(name string, target *int32) {
 	}
 }
 
+func envIntStrict(name string, target *int) error {
+	value, ok := os.LookupEnv(name)
+	if !ok {
+		return nil
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", name, err)
+	}
+	*target = parsed
+	return nil
+}
+
+func envInt64Strict(name string, target *int64) error {
+	value, ok := os.LookupEnv(name)
+	if !ok {
+		return nil
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", name, err)
+	}
+	*target = parsed
+	return nil
+}
+
 func envBool(name string, target *bool) {
 	if value, ok := os.LookupEnv(name); ok {
 		if parsed, err := strconv.ParseBool(strings.TrimSpace(value)); err == nil {
