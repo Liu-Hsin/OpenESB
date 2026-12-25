@@ -31,3 +31,18 @@ type AuditRepo interface {
 	ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error)
 	Query(ctx context.Context, q LogQuery) ([]CallLog, int64, error)
 }
+
+// AccountRepo stores administrator accounts and their login sessions.
+type AccountRepo interface {
+	GetAccountByID(ctx context.Context, id int64) (*Account, error)
+	GetAccountByUsername(ctx context.Context, username string) (*Account, error)
+	ListAccounts(ctx context.Context) ([]Account, error)
+	CreateAccount(ctx context.Context, account *Account) error
+	UpdateAccount(ctx context.Context, account *Account) error
+	DeleteAccount(ctx context.Context, id int64) error
+	CreateSession(ctx context.Context, session *Session) error
+	GetSession(ctx context.Context, token string) (*Session, error)
+	DeleteSession(ctx context.Context, token string) error
+	DeleteSessionsForAccount(ctx context.Context, accountID int64) error
+	PurgeExpiredSessions(ctx context.Context, now int64) error
+}

@@ -1,0 +1,320 @@
+package admin
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+	"github.com/openesb/forwardmq/pkg/password"
+)
+
+// errInvalidAccount reports a payload that does not describe a usable
+// account.
+var errInvalidAccount = errors.New("invalid account")
+
+// loginRequest carries the credentials of a sign-in attempt.
+type loginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// sessionResponse describes the signed-in account.
+type sessionResponse struct {
+	Authenticated bool              `json:"authenticated"`
+	Username      string            `json:"username"`
+	DisplayName   string            `json:"display_name"`
+	Role          string            `json:"role"`
+	RoleLabel     string            `json:"role_label"`
+	Permissions   []string          `json:"permissions"`
+	Token         string            `json:"token,omitempty"`
+	ExpiresAt     int64             `json:"expires_at,omitempty"`
+	Roles         []roleDescription `json:"roles,omitempty"`
+}
+
+// roleDescription describes a built-in role and what it grants.
+type roleDescription struct {
+	Key         string   `json:"key"`
+	Label       string   `json:"label"`
+	Permissions []string `json:"permissions"`
+}
+
+// accountPayload is the administrative representation of an account.
+type accountPayload struct {
+	ID          int64  `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+	RoleLabel   string `json:"role_label"`
+	Enabled     bool   `json:"enabled"`
+	CreatedAt   int64  `json:"created_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+// accountInput is the administrative payload for creating or updating an
+// account.
+type accountInput struct {
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+	Enabled     bool   `json:"enabled"`
+	Password    string `json:"password"`
+}
+
+// handleLogin authenticates a user and issues a session.
+func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.accountRepo == nil {
+		writeError(w, http.StatusServiceUnavailable, "ACCOUNTS_UNAVAILABLE", "account repository unavailable")
+		return
+	}
+	var input loginRequest
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid credentials payload")
+		return
+	}
+	username := strings.TrimSpace(input.Username)
+	if username == "" || input.Password == "" {
+		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid username or password")
+		return
+	}
+	account, err := h.accountRepo.GetAccountByUsername(r.Context(), username)
+	if err != nil || account == nil || !account.Enabled ||
+		!password.Verify(account.PasswordHash, input.Password) {
+		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid username or password")
+		return
+	}
+	token, err := newSessionToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "could not issue session")
+		return
+	}
+	expiresAt := time.Now().Add(sessionTTL).UnixMilli()
+	session := &esb.Session{Token: token, AccountID: account.ID, ExpiresAt: expiresAt}
+	if err := h.accountRepo.CreateSession(r.Context(), session); err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "could not store session")
+		return
+	}
+	writeJSON(w, http.StatusOK, sessionResponse{
+		Authenticated: true,
+		Username:      account.Username,
+		DisplayName:   account.DisplayName,
+		Role:          string(account.Role),
+		RoleLabel:     esb.RoleLabel(account.Role),
+		Permissions:   permissionNames(account.Role),
+		Token:         token,
+		ExpiresAt:     expiresAt,
+	})
+}
+
+// handleLogout discards the caller's session.
+func (h *handler) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.accountRepo == nil {
+		writeError(w, http.StatusServiceUnavailable, "ACCOUNTS_UNAVAILABLE", "account repository unavailable")
+		return
+	}
+	if token := bearerToken(r); token != "" {
+		_ = h.accountRepo.DeleteSession(r.Context(), token)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleSession reports the signed-in account.
+func (h *handler) handleSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	caller, err := h.authenticate(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
+		return
+	}
+	response := sessionResponse{
+		Authenticated: true,
+		Username:      caller.username(),
+		Role:          string(caller.role()),
+		RoleLabel:     esb.RoleLabel(caller.role()),
+		Permissions:   permissionNames(caller.role()),
+	}
+	if caller.account != nil {
+		response.DisplayName = caller.account.DisplayName
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// handleRoles lists the built-in roles and their permissions.
+func (h *handler) handleRoles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	descriptions := make([]roleDescription, 0, len(esb.AllRoles))
+	for _, role := range esb.AllRoles {
+		descriptions = append(descriptions, roleDescription{
+			Key:         string(role),
+			Label:       esb.RoleLabel(role),
+			Permissions: permissionNames(role),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": descriptions})
+}
+
+// handleAccounts manages administrator accounts.
+func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
+	if h.accountRepo == nil {
+		writeError(w, http.StatusServiceUnavailable, "ACCOUNTS_UNAVAILABLE", "account repository unavailable")
+		return
+	}
+	id, isCollection := parseResourceID(r.URL.Path, "/api/accounts")
+	switch {
+	case r.Method == http.MethodGet && isCollection:
+		if _, allowed := h.requirePermission(w, r, esb.PermissionAccountRead); !allowed {
+			return
+		}
+		items, err := h.accountRepo.ListAccounts(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "INTERNAL", "could not list accounts")
+			return
+		}
+		payloads := make([]accountPayload, 0, len(items))
+		for _, item := range items {
+			payloads = append(payloads, newAccountPayload(item))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": payloads})
+	case r.Method == http.MethodPost && isCollection:
+		if _, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite); !allowed {
+			return
+		}
+		var input accountInput
+		if err := decodeJSON(r, &input); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid account payload")
+			return
+		}
+		account, err := h.buildAccount(&input, nil)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", err.Error())
+			return
+		}
+		if err := h.accountRepo.CreateAccount(r.Context(), account); err != nil {
+			mapRepoError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, newAccountPayload(*account))
+	case r.Method == http.MethodPut && !isCollection:
+		if _, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite); !allowed {
+			return
+		}
+		if id < 1 {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid account id")
+			return
+		}
+		existing, err := h.accountRepo.GetAccountByID(r.Context(), id)
+		if err != nil {
+			mapRepoError(w, err)
+			return
+		}
+		var input accountInput
+		if err := decodeJSON(r, &input); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid account payload")
+			return
+		}
+		account, buildErr := h.buildAccount(&input, existing)
+		if buildErr != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", buildErr.Error())
+			return
+		}
+		account.ID = id
+		if err := h.accountRepo.UpdateAccount(r.Context(), account); err != nil {
+			mapRepoError(w, err)
+			return
+		}
+		// A role change or a disabled account must not keep the old
+		// sessions alive.
+		_ = h.accountRepo.DeleteSessionsForAccount(r.Context(), id)
+		writeJSON(w, http.StatusOK, newAccountPayload(*account))
+	case r.Method == http.MethodDelete && !isCollection:
+		if _, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite); !allowed {
+			return
+		}
+		if id < 1 {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid account id")
+			return
+		}
+		if err := h.accountRepo.DeleteAccount(r.Context(), id); err != nil {
+			mapRepoError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+	}
+}
+
+// buildAccount converts an administrative payload into a persistable
+// account. An empty password keeps the stored hash untouched.
+func (h *handler) buildAccount(input *accountInput, existing *esb.Account) (*esb.Account, error) {
+	account := &esb.Account{
+		Username:    strings.TrimSpace(input.Username),
+		DisplayName: strings.TrimSpace(input.DisplayName),
+		Role:        esb.Role(strings.TrimSpace(strings.ToLower(input.Role))),
+		Enabled:     input.Enabled,
+	}
+	if existing != nil {
+		account.ID = existing.ID
+		account.CreatedAt = existing.CreatedAt
+		account.PasswordHash = existing.PasswordHash
+	}
+	if account.Username == "" || len(account.Username) > 64 {
+		return nil, errInvalidAccount
+	}
+	if len(account.DisplayName) > 128 {
+		return nil, errInvalidAccount
+	}
+	if !esb.ValidRole(account.Role) {
+		return nil, errInvalidAccount
+	}
+	if secret := input.Password; secret != "" {
+		hashed, err := password.Hash(secret)
+		if err != nil {
+			return nil, errInvalidAccount
+		}
+		account.PasswordHash = hashed
+	}
+	if account.PasswordHash == "" {
+		return nil, errInvalidAccount
+	}
+	return account, nil
+}
+
+// newAccountPayload renders an account for the management console.
+func newAccountPayload(account esb.Account) accountPayload {
+	return accountPayload{
+		ID:          account.ID,
+		Username:    account.Username,
+		DisplayName: account.DisplayName,
+		Role:        string(account.Role),
+		RoleLabel:   esb.RoleLabel(account.Role),
+		Enabled:     account.Enabled,
+		CreatedAt:   account.CreatedAt,
+		UpdatedAt:   account.UpdatedAt,
+	}
+}
+
+// permissionNames lists the permission keys granted by a role.
+func permissionNames(role esb.Role) []string {
+	permissions := esb.PermissionsFor(role)
+	names := make([]string, 0, len(permissions))
+	for _, permission := range permissions {
+		names = append(names, string(permission))
+	}
+	return names
+}

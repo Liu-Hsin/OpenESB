@@ -16,6 +16,7 @@ import (
 	"github.com/openesb/forwardmq/internal/auditstore"
 	"github.com/openesb/forwardmq/internal/configstore"
 	"github.com/openesb/forwardmq/pkg/esb"
+	"github.com/openesb/forwardmq/pkg/password"
 )
 
 type adminConfig struct {
@@ -26,6 +27,9 @@ type adminConfig struct {
 	ProxyURL      string
 	InternalToken string
 	StrictSSRF    bool
+	BootstrapUser string
+	BootstrapPass string
+	BootstrapName string
 }
 
 func envString(key, fallback string) string {
@@ -53,7 +57,52 @@ func loadConfig() adminConfig {
 		ProxyURL:      envString("ESB_PROXY_URL", "http://127.0.0.1:8080"),
 		InternalToken: os.Getenv("ESB_INTERNAL_TOKEN"),
 		StrictSSRF:    envBool("ESB_STRICT_SSRF", true),
+		BootstrapUser: strings.TrimSpace(os.Getenv("ESB_ADMIN_USERNAME")),
+		BootstrapPass: os.Getenv("ESB_ADMIN_PASSWORD"),
+		BootstrapName: strings.TrimSpace(os.Getenv("ESB_ADMIN_DISPLAY_NAME")),
 	}
+}
+
+// ensureBootstrapAccount creates the first administrator account when the
+// configuration database has none. Without it a fresh deployment would have
+// no way to sign in to the management console.
+//
+// The credentials are taken from the environment so that no default
+// password is ever baked into the binary.
+func ensureBootstrapAccount(ctx context.Context, repo esb.AccountRepo, logger *slog.Logger) error {
+	accounts, err := repo.ListAccounts(ctx)
+	if err != nil {
+		return err
+	}
+	if len(accounts) > 0 {
+		return nil
+	}
+	username := strings.TrimSpace(os.Getenv("ESB_ADMIN_USERNAME"))
+	secret := os.Getenv("ESB_ADMIN_PASSWORD")
+	if username == "" || secret == "" {
+		logger.Warn("no administrator account exists; set ESB_ADMIN_USERNAME and ESB_ADMIN_PASSWORD to create the first one")
+		return nil
+	}
+	displayName := strings.TrimSpace(os.Getenv("ESB_ADMIN_DISPLAY_NAME"))
+	if displayName == "" {
+		displayName = "Administrator"
+	}
+	hashed, err := password.Hash(secret)
+	if err != nil {
+		return err
+	}
+	account := &esb.Account{
+		Username:     username,
+		DisplayName:  displayName,
+		Role:         esb.RoleAdmin,
+		Enabled:      true,
+		PasswordHash: hashed,
+	}
+	if err := repo.CreateAccount(ctx, account); err != nil {
+		return err
+	}
+	logger.Info("created the initial administrator account", "username", username)
+	return nil
 }
 
 func main() {
@@ -77,9 +126,17 @@ func main() {
 		auditRepo = lazy
 	}
 
-	handler := admin.NewHandler(admin.AdminConfig{
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	handler := admin.NewHandlerWithAccounts(admin.AdminConfig{
 		APIToken: cfg.APIToken, StrictSSRF: cfg.StrictSSRF, StrictSSRFSet: true, DisableStatic: true,
-	}, cfgRepo, auditRepo, admin.NewHTTPRetryer(cfg.ProxyURL, cfg.InternalToken))
+	}, cfgRepo, auditRepo, cfgRepo, admin.NewHTTPRetryer(cfg.ProxyURL, cfg.InternalToken))
+
+	if err := ensureBootstrapAccount(ctx, cfgRepo, logger); err != nil {
+		logger.Error("esb-admin could not prepare the administrator account", "error", err)
+		os.Exit(1)
+	}
 
 	server := &http.Server{
 		Addr:              cfg.Addr,
@@ -88,8 +145,6 @@ func main() {
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)

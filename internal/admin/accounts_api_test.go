@@ -1,0 +1,462 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+	"github.com/openesb/forwardmq/pkg/password"
+)
+
+// memoryAccountRepo is an in-memory account repository for the tests.
+type memoryAccountRepo struct {
+	accounts []esb.Account
+	sessions map[string]esb.Session
+	nextID   int64
+}
+
+func newMemoryAccountRepo() *memoryAccountRepo {
+	return &memoryAccountRepo{sessions: map[string]esb.Session{}, nextID: 1}
+}
+
+func (m *memoryAccountRepo) GetAccountByID(_ context.Context, id int64) (*esb.Account, error) {
+	for _, item := range m.accounts {
+		if item.ID == id {
+			copied := item
+			return &copied, nil
+		}
+	}
+	return nil, esb.ErrNotFound
+}
+
+func (m *memoryAccountRepo) GetAccountByUsername(_ context.Context, username string) (*esb.Account, error) {
+	for _, item := range m.accounts {
+		if item.Username == username {
+			copied := item
+			return &copied, nil
+		}
+	}
+	return nil, esb.ErrNotFound
+}
+
+func (m *memoryAccountRepo) ListAccounts(context.Context) ([]esb.Account, error) {
+	return append([]esb.Account(nil), m.accounts...), nil
+}
+
+func (m *memoryAccountRepo) CreateAccount(_ context.Context, account *esb.Account) error {
+	for _, item := range m.accounts {
+		if item.Username == account.Username {
+			return esb.ErrDuplicate
+		}
+	}
+	account.ID = m.nextID
+	m.nextID++
+	m.accounts = append(m.accounts, *account)
+	return nil
+}
+
+func (m *memoryAccountRepo) UpdateAccount(_ context.Context, account *esb.Account) error {
+	for i, item := range m.accounts {
+		if item.ID == account.ID {
+			m.accounts[i] = *account
+			return nil
+		}
+	}
+	return esb.ErrNotFound
+}
+
+func (m *memoryAccountRepo) DeleteAccount(_ context.Context, id int64) error {
+	for i, item := range m.accounts {
+		if item.ID == id {
+			m.accounts = append(m.accounts[:i], m.accounts[i+1:]...)
+			return nil
+		}
+	}
+	return esb.ErrNotFound
+}
+
+func (m *memoryAccountRepo) CreateSession(_ context.Context, session *esb.Session) error {
+	m.sessions[session.Token] = *session
+	return nil
+}
+
+func (m *memoryAccountRepo) GetSession(_ context.Context, token string) (*esb.Session, error) {
+	session, ok := m.sessions[token]
+	if !ok {
+		return nil, esb.ErrNotFound
+	}
+	copied := session
+	return &copied, nil
+}
+
+func (m *memoryAccountRepo) DeleteSession(_ context.Context, token string) error {
+	delete(m.sessions, token)
+	return nil
+}
+
+func (m *memoryAccountRepo) DeleteSessionsForAccount(_ context.Context, accountID int64) error {
+	for token, session := range m.sessions {
+		if session.AccountID == accountID {
+			delete(m.sessions, token)
+		}
+	}
+	return nil
+}
+
+func (m *memoryAccountRepo) PurgeExpiredSessions(context.Context, int64) error { return nil }
+
+// seedAccount adds an account with the given role and password.
+func (m *memoryAccountRepo) seedAccount(t *testing.T, username, secret string, role esb.Role, enabled bool) *esb.Account {
+	t.Helper()
+	hashed, err := password.Hash(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := &esb.Account{
+		Username: username, DisplayName: username, Role: role,
+		Enabled: enabled, PasswordHash: hashed,
+	}
+	if err := m.CreateAccount(context.Background(), account); err != nil {
+		t.Fatal(err)
+	}
+	return account
+}
+
+// accountHandler builds a handler backed by the in-memory repository.
+func accountHandler(repo esb.AccountRepo) http.Handler {
+	return NewHandlerWithAccounts(AdminConfig{StrictSSRF: true},
+		&mockConfigRepo{}, &mockAuditRepo{}, repo, &mockRetryer{})
+}
+
+// login performs a sign-in and returns the session token.
+func login(t *testing.T, handler http.Handler, username, secret string) string {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"`+username+`","password":"`+secret+`"}`))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", response.Code, response.Body.String())
+	}
+	var payload sessionResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	return payload.Token
+}
+
+func TestLoginIssuesSessionAndReportsPermissions(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "alice", "secret-pw", esb.RoleOperator, true)
+	handler := accountHandler(repo)
+
+	token := login(t, handler, "alice", "secret-pw")
+	if token == "" {
+		t.Fatal("login returned an empty token")
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("session status=%d body=%s", response.Code, response.Body.String())
+	}
+	var payload sessionResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Username != "alice" || payload.Role != string(esb.RoleOperator) {
+		t.Fatalf("session = %+v", payload)
+	}
+	if !containsString(payload.Permissions, string(esb.PermissionServiceWrite)) {
+		t.Fatalf("operator permissions = %v", payload.Permissions)
+	}
+	if containsString(payload.Permissions, string(esb.PermissionAccountWrite)) {
+		t.Fatalf("operator received account management: %v", payload.Permissions)
+	}
+}
+
+func TestLoginRejectsBadCredentials(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "alice", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+
+	for _, payload := range []string{
+		`{"username":"alice","password":"wrong"}`,
+		`{"username":"nobody","password":"secret-pw"}`,
+		`{"username":"","password":""}`,
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(payload))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusUnauthorized {
+			t.Errorf("payload %s accepted: %d", payload, response.Code)
+		}
+	}
+}
+
+func TestLoginRejectsDisabledAccount(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "alice", "secret-pw", esb.RoleAdmin, false)
+	handler := accountHandler(repo)
+
+	request := httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"alice","password":"secret-pw"}`))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled account signed in: %d", response.Code)
+	}
+}
+
+func TestLogoutInvalidatesSession(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "alice", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+	token := login(t, handler, "alice", "secret-pw")
+
+	logout := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	logout.Header.Set("Authorization", "Bearer "+token)
+	logoutResponse := httptest.NewRecorder()
+	handler.ServeHTTP(logoutResponse, logout)
+	if logoutResponse.Code != http.StatusNoContent {
+		t.Fatalf("logout status=%d", logoutResponse.Code)
+	}
+
+	session := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	session.Header.Set("Authorization", "Bearer "+token)
+	sessionResponse := httptest.NewRecorder()
+	handler.ServeHTTP(sessionResponse, session)
+	if sessionResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("session survived logout: %d", sessionResponse.Code)
+	}
+}
+
+func TestPermissionsAreEnforcedPerRoute(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "viewer", "secret-pw", esb.RoleViewer, true)
+	handler := accountHandler(repo)
+	token := login(t, handler, "viewer", "secret-pw")
+
+	// A viewer may read systems.
+	read := httptest.NewRequest(http.MethodGet, "/api/systems", nil)
+	read.Header.Set("Authorization", "Bearer "+token)
+	readResponse := httptest.NewRecorder()
+	handler.ServeHTTP(readResponse, read)
+	if readResponse.Code != http.StatusOK {
+		t.Fatalf("viewer could not read systems: %d", readResponse.Code)
+	}
+
+	// A viewer may not write systems.
+	write := httptest.NewRequest(http.MethodPost, "/api/systems",
+		strings.NewReader(`{"system_code":"A","description":"x","enabled":true}`))
+	write.Header.Set("Authorization", "Bearer "+token)
+	writeResponse := httptest.NewRecorder()
+	handler.ServeHTTP(writeResponse, write)
+	if writeResponse.Code != http.StatusForbidden {
+		t.Fatalf("viewer could write systems: %d", writeResponse.Code)
+	}
+
+	// A viewer may not manage accounts.
+	accounts := httptest.NewRequest(http.MethodGet, "/api/accounts", nil)
+	accounts.Header.Set("Authorization", "Bearer "+token)
+	accountsResponse := httptest.NewRecorder()
+	handler.ServeHTTP(accountsResponse, accounts)
+	if accountsResponse.Code != http.StatusForbidden {
+		t.Fatalf("viewer could read accounts: %d", accountsResponse.Code)
+	}
+}
+
+func TestOperatorCannotManageAccounts(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "op", "secret-pw", esb.RoleOperator, true)
+	handler := accountHandler(repo)
+	token := login(t, handler, "op", "secret-pw")
+
+	request := httptest.NewRequest(http.MethodPost, "/api/accounts",
+		strings.NewReader(`{"username":"new","display_name":"new","role":"admin","enabled":true,"password":"pw"}`))
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("operator created an account: %d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestUnauthenticatedRequestIsRejected(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "alice", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+
+	request := httptest.NewRequest(http.MethodGet, "/api/systems", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated request accepted: %d", response.Code)
+	}
+}
+
+func TestAdminCanManageAccounts(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+	token := login(t, handler, "root", "secret-pw")
+
+	create := httptest.NewRequest(http.MethodPost, "/api/accounts",
+		strings.NewReader(`{"username":"bob","display_name":"Bob","role":"operator","enabled":true,"password":"bob-pw"}`))
+	create.Header.Set("Authorization", "Bearer "+token)
+	createResponse := httptest.NewRecorder()
+	handler.ServeHTTP(createResponse, create)
+	if createResponse.Code != http.StatusCreated {
+		t.Fatalf("create account status=%d body=%s", createResponse.Code, createResponse.Body.String())
+	}
+	if strings.Contains(createResponse.Body.String(), "bob-pw") {
+		t.Fatalf("password leaked: %s", createResponse.Body.String())
+	}
+
+	// The new account can sign in and inherits its role.
+	bobToken := login(t, handler, "bob", "bob-pw")
+	write := httptest.NewRequest(http.MethodPost, "/api/systems",
+		strings.NewReader(`{"system_code":"A","description":"x","enabled":true}`))
+	write.Header.Set("Authorization", "Bearer "+bobToken)
+	writeResponse := httptest.NewRecorder()
+	handler.ServeHTTP(writeResponse, write)
+	if writeResponse.Code != http.StatusCreated {
+		t.Fatalf("operator could not write systems: %d", writeResponse.Code)
+	}
+
+	list := httptest.NewRequest(http.MethodGet, "/api/accounts", nil)
+	list.Header.Set("Authorization", "Bearer "+token)
+	listResponse := httptest.NewRecorder()
+	handler.ServeHTTP(listResponse, list)
+	if listResponse.Code != http.StatusOK {
+		t.Fatalf("list accounts status=%d", listResponse.Code)
+	}
+	if !strings.Contains(listResponse.Body.String(), "bob") {
+		t.Fatalf("created account missing from list: %s", listResponse.Body.String())
+	}
+}
+
+func TestAccountUpdateRevokesExistingSessions(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "bob", "secret-pw", esb.RoleViewer, true)
+	handler := accountHandler(repo)
+	rootToken := login(t, handler, "root", "secret-pw")
+	bobToken := login(t, handler, "bob", "secret-pw")
+
+	update := httptest.NewRequest(http.MethodPut, "/api/accounts/2",
+		strings.NewReader(`{"username":"bob","display_name":"Bob","role":"admin","enabled":true}`))
+	update.Header.Set("Authorization", "Bearer "+rootToken)
+	updateResponse := httptest.NewRecorder()
+	handler.ServeHTTP(updateResponse, update)
+	if updateResponse.Code != http.StatusOK {
+		t.Fatalf("update status=%d body=%s", updateResponse.Code, updateResponse.Body.String())
+	}
+
+	session := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	session.Header.Set("Authorization", "Bearer "+bobToken)
+	sessionResponse := httptest.NewRecorder()
+	handler.ServeHTTP(sessionResponse, session)
+	if sessionResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("session survived a role change: %d", sessionResponse.Code)
+	}
+}
+
+func TestAccountUpdateKeepsPasswordWhenOmitted(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "bob", "secret-pw", esb.RoleViewer, true)
+	handler := accountHandler(repo)
+	rootToken := login(t, handler, "root", "secret-pw")
+
+	update := httptest.NewRequest(http.MethodPut, "/api/accounts/2",
+		strings.NewReader(`{"username":"bob","display_name":"Bob Two","role":"viewer","enabled":true}`))
+	update.Header.Set("Authorization", "Bearer "+rootToken)
+	updateResponse := httptest.NewRecorder()
+	handler.ServeHTTP(updateResponse, update)
+	if updateResponse.Code != http.StatusOK {
+		t.Fatalf("update status=%d body=%s", updateResponse.Code, updateResponse.Body.String())
+	}
+
+	// The original password still works.
+	request := httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"bob","password":"secret-pw"}`))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("password was lost during update: %d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestAccountCreationRejectsInvalidRoleAndMissingPassword(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+	token := login(t, handler, "root", "secret-pw")
+
+	for _, payload := range []string{
+		`{"username":"bob","role":"superuser","enabled":true,"password":"pw"}`,
+		`{"username":"","role":"admin","enabled":true,"password":"pw"}`,
+		`{"username":"bob","role":"admin","enabled":true}`,
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(payload))
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("payload %s accepted: %d", payload, response.Code)
+		}
+	}
+}
+
+func TestRolesEndpointListsBuiltInRoles(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+	token := login(t, handler, "root", "secret-pw")
+
+	request := httptest.NewRequest(http.MethodGet, "/api/auth/roles", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("roles status=%d", response.Code)
+	}
+	body := response.Body.String()
+	for _, role := range []string{"admin", "operator", "viewer"} {
+		if !strings.Contains(body, role) {
+			t.Errorf("role %s missing from %s", role, body)
+		}
+	}
+}
+
+func TestStaticTokenKeepsFullAccess(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "alice", "secret-pw", esb.RoleViewer, true)
+	handler := NewHandlerWithAccounts(AdminConfig{APIToken: "shared", StrictSSRF: true},
+		&mockConfigRepo{}, &mockAuditRepo{}, repo, &mockRetryer{})
+
+	request := httptest.NewRequest(http.MethodPost, "/api/systems",
+		strings.NewReader(`{"system_code":"A","description":"x","enabled":true}`))
+	request.Header.Set("X-Admin-Token", "shared")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("shared token lost access: %d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}

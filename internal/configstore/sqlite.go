@@ -24,6 +24,7 @@ type SQLiteStore struct {
 }
 
 var _ esb.ConfigRepo = (*SQLiteStore)(nil)
+var _ esb.AccountRepo = (*SQLiteStore)(nil)
 
 const systemColumns = `id, system_code, description, enabled, created_at, updated_at`
 
@@ -70,6 +71,9 @@ func (s *SQLiteStore) initialize(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureServiceSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureAccountSchema(ctx); err != nil {
 		return err
 	}
 	return nil
