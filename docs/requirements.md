@@ -138,7 +138,7 @@ B 系统
 |---|---|---|---|---|
 | `esb-proxy` | `cmd/esb-proxy` | `:8080` | SQLite 配置库 | MySQL 审计库（有界队列异步写，不可达时仅告警不阻断转发） |
 | `esb-admin` | `cmd/esb-admin` | `:8081` | SQLite 配置库 | MySQL 审计读库（懒连接）；proxy（手动重试经内部 HTTP 调用） |
-| `esb-web` | `cmd/esb-web` | `:8082` | `web/dist` 静态产物 | `VITE_API_BASE` 指向 `esb-admin` |
+| `esb-web` | `cmd/esb-web` | `:8082` | `web/dist` 静态产物 | 静态托管与 SPA 回退；同源反代 `/api/` 到 `esb-admin`（`ESB_ADMIN_UPSTREAM`，默认 `http://127.0.0.1:8081`） |
 
 SQLite 文件随服务部署，MySQL 独立部署；三个进程共享同一份 SQLite 配置（WAL 模式，配置热生效）。v1 异步基线保留在 `cmd/forwardmq` 独立入口，不再参与 v2 装配。
 
@@ -282,10 +282,10 @@ CREATE TABLE esb_call_log (
 | 类别 | 要求 |
 |---|---|
 | 性能 | 同步转发额外开销 ≤ 5ms（不含 B 响应耗时）；支持 ≥ 500 并发在途请求 |
-| 可靠性 | 配置热生效；SQLite WAL 模式；MySQL 连接池与断线重连；审计写失败告警但不阻塞响应 |
-| 安全 | 默认严格 SSRF 防护；服务配置可单独授权访问私有网段，localhost、链路本地与元数据地址仍拒绝；管理接口鉴权；敏感头脱敏配置；审计报文容量上限（默认 1MB） |
-| 可观测 | 结构化日志 + `request_id`；指标 `esb_forward_total`、`esb_forward_duration_seconds`、`esb_reject_total`、`esb_retry_total` |
-| 可运维 | Vue 静态资源由 Go 托管；双库连接配置全走环境变量；配置与审计库可独立迁移 |
+| 可靠性 | 配置热生效；SQLite WAL 模式；MySQL 断线重连；审计经有界队列异步批量落库，MySQL 不可达时静默丢弃计数、不阻断启动与转发；`esb-proxy` 仅强依赖 SQLite，`esb-admin` 懒连接 MySQL，三进程故障隔离 |
+| 安全 | 默认严格 SSRF 防护；服务配置可单独授权访问私有网段，localhost、链路本地与元数据地址仍拒绝；管理接口鉴权与 `/internal/retry` 共享密钥；敏感头脱敏配置；审计报文容量上限（默认 1MB） |
+| 可观测 | 结构化日志 + `request_id`；指标 `esb_forward_total`、`esb_forward_duration_seconds`、`esb_reject_total`、`esb_retry_total`、`esb_audit_error_total`；proxy `/healthz` 暴露 `audit_async` 队列统计 |
+| 可运维 | Vue 静态资源由 `cmd/esb-web` 独立托管；双库连接配置全走环境变量；配置与审计库可独立迁移 |
 
 ---
 
@@ -297,6 +297,7 @@ CREATE TABLE esb_call_log (
 | M2 同步闭环 | A 调 `/Esb/Service/A` 带头 → 校验 → 查表 → 转发本地 mock B → 响应回传 → 审计落库 | 端到端测试全绿 |
 | M3 管理面 | Vue 配置页、日志页、详情抽屉、手动重试联调 | 前端可完成新增配置→调用→查日志→点重试全流程 |
 | M4 验收 | 安全校验、失败语义、转换规则、性能与并发压测 | 按第 6、8 节逐项验收 |
+| M5 故障域拆分（v2.1） | 三进程独立装配、异步审计、跨进程内部重试端点 | MySQL 不可达与 admin 宕机下 proxy 仍可启动转发；`go test -race` 与 CI 全绿 |
 
 ---
 
@@ -304,10 +305,11 @@ CREATE TABLE esb_call_log (
 
 | 风险 | 缓解 |
 |---|---|
-| 双重库写入一致性 | 审计写失败异步告警并落本地错误日志，不阻塞同步响应 |
+| 双重库写入一致性 | 审计经有界队列异步批量落 MySQL，故障时静默丢弃并计数告警，不阻塞同步响应；防重放走本地 TTL 缓存 |
 | 大报文撑爆 MySQL | 请求/响应体上限 1MB，超限截断并标记 `truncated` |
-| 手动重试造成重复业务副作用 | 重试需运维确认，携带 `retry_of_request_id` 与 `attempt_no` 留痕 |
+| 手动重试造成重复业务副作用 | 重试需运维确认，携带 `retry_of_request_id` 与 `attempt_no` 留痕；admin 经内部 token 调用 proxy 重放 |
 | 目标地址被配置成内网探测 | 默认严格 SSRF 拦截；仅可在前端对指定服务显式授权私有网段访问，localhost、链路本地与元数据地址始终拒绝 |
+| 前端独立部署 API 基址 | `esb-web` 内置 `/api` 同源反代至 `esb-admin`（`ESB_ADMIN_UPSTREAM`，默认 `http://127.0.0.1:8081`，`off` 关闭），默认部署无需 CORS 或 `VITE_API_BASE`；仅外置静态托管时在构建期用 `VITE_API_BASE` 指向 `esb-admin` |
 
 **范围外（本版本不做）**：自动重试与死信队列、集群化与 Raft、多协议适配（gRPC/SOAP/AMQP）、复杂服务编排与 Saga、报文加解密。
 
@@ -333,9 +335,10 @@ CREATE TABLE esb_call_log (
 | `ESB_PROXY_ADDR` | esb-proxy | `:8080` | 转发监听地址（兼容原 `ESB_LISTEN_ADDR`） |
 | `ESB_ADMIN_ADDR` | esb-admin | `:8081` | 管理 API 监听地址 |
 | `ESB_WEB_ADDR` | esb-web | `:8082` | Vue 静态站监听地址 |
+| `ESB_ADMIN_UPSTREAM` | esb-web | `http://127.0.0.1:8081` | `/api/` 同源反代目标（仅 http/https 根地址）；`off` 关闭反代，仅托管静态资源 |
 | `ESB_PROXY_URL` | esb-admin | `http://127.0.0.1:8080` | 供手动重试调用的内部 proxy 地址 |
 | `ESB_INTERNAL_TOKEN` | proxy / admin | 空 | `/internal/retry` 共享密钥（`X-Internal-Token`） |
 | `ESB_AUDIT_QUEUE_SIZE` | esb-proxy | `8192` | 异步审计有界队列容量 |
 | `ESB_AUDIT_BATCH_SIZE` | esb-proxy | `64` | 审计批量写入条数 |
 | `ESB_AUDIT_FLUSH_MS` | esb-proxy | `200` | 审计刷盘间隔 |
-| `VITE_API_BASE` | web 构建期 | 空 | 前端 API 基址，独立端口部署时指向 esb-admin |
+| `VITE_API_BASE` | web 构建期 | 空 | 前端 API 基址；默认留空走 `esb-web` 同源 `/api` 反代，仅外置静态托管时指向 `esb-admin` |
