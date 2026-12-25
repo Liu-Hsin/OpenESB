@@ -28,6 +28,15 @@ func (m *mockConfigRepo) GetSystemByName(context.Context, string) (*esb.System, 
 func (m *mockConfigRepo) GetService(context.Context, int64, string) (*esb.Service, error) {
 	return nil, esb.ErrNotFound
 }
+func (m *mockConfigRepo) GetServiceByID(_ context.Context, id int64) (*esb.Service, error) {
+	for _, item := range m.services {
+		if item.ID == id {
+			copied := item
+			return &copied, nil
+		}
+	}
+	return nil, esb.ErrNotFound
+}
 func (m *mockConfigRepo) ListSystems(context.Context) ([]esb.System, error) {
 	return m.systems, nil
 }
@@ -50,8 +59,14 @@ func (m *mockConfigRepo) CreateService(_ context.Context, s *esb.Service) error 
 	m.services = append(m.services, *s)
 	return nil
 }
-func (m *mockConfigRepo) UpdateService(context.Context, *esb.Service) error {
-	return nil
+func (m *mockConfigRepo) UpdateService(_ context.Context, s *esb.Service) error {
+	for i, item := range m.services {
+		if item.ID == s.ID {
+			m.services[i] = *s
+			return nil
+		}
+	}
+	return esb.ErrNotFound
 }
 func (m *mockConfigRepo) DeleteService(context.Context, int64) error {
 	return nil

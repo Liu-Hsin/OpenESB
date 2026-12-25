@@ -14,6 +14,7 @@ var (
 type ConfigRepo interface {
 	GetSystemByCode(ctx context.Context, code string) (*System, error)
 	GetService(ctx context.Context, systemID int64, serviceID string) (*Service, error)
+	GetServiceByID(ctx context.Context, id int64) (*Service, error)
 	ListSystems(ctx context.Context) ([]System, error)
 	CreateSystem(ctx context.Context, s *System) error
 	UpdateSystem(ctx context.Context, s *System) error

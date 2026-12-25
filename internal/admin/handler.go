@@ -3,12 +3,14 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/openesb/forwardmq/pkg/esb"
+	"github.com/openesb/forwardmq/pkg/secretbox"
 )
 
 type Retryer interface {
@@ -20,10 +22,17 @@ type handler struct {
 	cfgRepo   esb.ConfigRepo
 	auditRepo esb.AuditRepo
 	retryer   Retryer
+	sealer    *secretbox.Box
 }
 
 func NewHandler(cfg AdminConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo, retryer Retryer) http.Handler {
 	h := &handler{cfg: cfg.withDefaults(), cfgRepo: cfgRepo, auditRepo: auditRepo, retryer: retryer}
+	sealer, err := secretbox.FromEnv()
+	if err != nil {
+		slog.Default().Error("credential encryption unavailable", "error", err)
+	} else {
+		h.sealer = sealer
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", h.handleAPI)
 	mux.HandleFunc("/healthz", h.handleHealth)

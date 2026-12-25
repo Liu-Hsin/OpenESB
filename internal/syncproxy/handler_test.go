@@ -36,6 +36,13 @@ func (m *testConfigRepo) GetService(_ context.Context, systemID int64, serviceID
 	service := m.service
 	return &service, nil
 }
+func (m *testConfigRepo) GetServiceByID(_ context.Context, id int64) (*esb.Service, error) {
+	if id != m.service.ID {
+		return nil, esb.ErrNotFound
+	}
+	service := m.service
+	return &service, nil
+}
 func (m *testConfigRepo) ListSystems(context.Context) ([]esb.System, error) { return nil, nil }
 func (m *testConfigRepo) CreateSystem(context.Context, *esb.System) error   { return nil }
 func (m *testConfigRepo) UpdateSystem(context.Context, *esb.System) error   { return nil }

@@ -257,6 +257,18 @@ func (s *SQLiteStore) GetService(ctx context.Context, systemID int64, serviceID 
 	return value, nil
 }
 
+func (s *SQLiteStore) GetServiceByID(ctx context.Context, id int64) (*esb.Service, error) {
+	query := `SELECT ` + serviceColumns + ` FROM sys_service WHERE id = ?`
+	value, err := scanService(s.db.QueryRowContext(ctx, query, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, esb.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read service: %w", err)
+	}
+	return value, nil
+}
+
 func (s *SQLiteStore) ListSystems(ctx context.Context) ([]esb.System, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+systemColumns+` FROM sys_system ORDER BY id`)
 	if err != nil {
