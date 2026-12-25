@@ -107,7 +107,7 @@ onMounted(load)
           <thead><tr><th>时间</th><th>Request ID</th><th>系统 / 服务</th><th>状态</th><th>耗时</th><th>HTTP</th></tr></thead>
           <tbody>
             <tr v-for="log in logs.slice(0, 6)" :key="log.id">
-              <td class="nowrap">{{ formatDate(log.created_at) }}</td><td><code class="request-code">{{ log.request_id }}</code></td><td><strong>{{ log.system_name }}</strong><small class="cell-sub">{{ log.service_id }}</small></td><td><span class="status-pill" :class="statusClass(log.esb_status)">{{ statusLabel(log.esb_status) }}</span></td><td>{{ log.duration_ms }} ms</td><td>{{ log.resp_status || '—' }}</td>
+              <td class="nowrap">{{ formatDate(log.created_at) }}</td><td><code class="request-code">{{ log.request_id }}</code></td><td><strong>{{ log.system_code }}</strong><small class="cell-sub">{{ log.service_id }}</small></td><td><span class="status-pill" :class="statusClass(log.esb_status)">{{ statusLabel(log.esb_status) }}</span></td><td>{{ log.duration_ms }} ms</td><td>{{ log.resp_status || '—' }}</td>
             </tr>
             <tr v-if="!loading && logs.length === 0"><td colspan="6"><div class="empty-state compact-empty"><strong>暂无近 24 小时调用记录</strong><span>有新调用后，统计数据会显示在这里。</span></div></td></tr>
             <tr v-if="loading && logs.length === 0"><td colspan="6"><div class="loading-panel"><span class="spinner"></span>正在加载运行统计…</div></td></tr>

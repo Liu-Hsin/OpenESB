@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -34,30 +35,51 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		views := make([]serviceView, 0, len(items))
+		for _, item := range items {
+			views = append(views, newServiceView(item))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": views})
 	case r.Method == http.MethodPost && isCollection:
-		var input esb.Service
-		if err := decodeJSON(r, &input); err != nil || !h.validService(input) {
+		var input serviceInput
+		if err := decodeJSON(r, &input); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid service")
 			return
 		}
-		if err := h.cfgRepo.CreateService(r.Context(), &input); err != nil {
+		input.normalize()
+		service, err := h.buildService(&input, nil)
+		if err != nil || !h.validService(*service) {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid service")
+			return
+		}
+		if err := h.cfgRepo.CreateService(r.Context(), service); err != nil {
 			mapRepoError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, input)
+		writeJSON(w, http.StatusCreated, newServiceView(*service))
 	case r.Method == http.MethodPut && !isCollection:
-		var input esb.Service
-		if err := decodeJSON(r, &input); err != nil || id < 1 || !h.validService(input) {
+		var input serviceInput
+		if err := decodeJSON(r, &input); err != nil || id < 1 {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid service")
 			return
 		}
-		input.ID = id
-		if err := h.cfgRepo.UpdateService(r.Context(), &input); err != nil {
+		input.normalize()
+		existing, err := h.cfgRepo.GetServiceByID(r.Context(), id)
+		if err != nil && !errors.Is(err, esb.ErrNotFound) {
 			mapRepoError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, input)
+		service, buildErr := h.buildService(&input, existing)
+		if buildErr != nil || !h.validService(*service) {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid service")
+			return
+		}
+		service.ID = id
+		if err := h.cfgRepo.UpdateService(r.Context(), service); err != nil {
+			mapRepoError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, newServiceView(*service))
 	case r.Method == http.MethodDelete && !isCollection:
 		if id < 1 {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid service id")
@@ -73,15 +95,60 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// buildService converts an administrative payload into a persistable
+// service. The upstream credential is encrypted before it reaches the
+// repository; an empty credential keeps the stored one untouched.
+func (h *handler) buildService(input *serviceInput, existing *esb.Service) (*esb.Service, error) {
+	service := &esb.Service{
+		SystemID:           input.SystemID,
+		ServiceID:          input.ServiceID,
+		ServiceName:        input.ServiceName,
+		Description:        input.Description,
+		TargetURL:          input.TargetURL,
+		HTTPMethod:         input.HTTPMethod,
+		TimeoutMS:          input.TimeoutMS,
+		TransformRuleJSON:  input.TransformRuleJSON,
+		PassThroughHeaders: input.PassThroughHeaders,
+		AuthType:           input.AuthType,
+		AuthUsername:       input.AuthUsername,
+		AuthHeaderName:     input.AuthHeaderName,
+		Enabled:            input.Enabled,
+		AllowPrivateTarget: input.AllowPrivateTarget,
+	}
+	if existing != nil {
+		service.ID = existing.ID
+		service.CreatedAt = existing.CreatedAt
+		service.AuthCredential = existing.AuthCredential
+	}
+	credential := strings.TrimSpace(input.AuthCredential)
+	if credential != "" {
+		sealed, err := h.sealer.Seal(credential)
+		if err != nil {
+			return nil, err
+		}
+		service.AuthCredential = sealed
+	}
+	return service, nil
+}
 func (h *handler) validService(service esb.Service) bool {
 	if service.SystemID < 1 || strings.TrimSpace(service.ServiceID) == "" ||
 		len(service.ServiceID) > 128 || len(service.ServiceName) > 255 ||
+		len(service.Description) > 4096 ||
 		service.TimeoutMS < 1 || service.TimeoutMS > 300000 {
 		return false
 	}
 	switch strings.ToUpper(service.HTTPMethod) {
 	case "GET", "POST", "PUT", "DELETE", "PATCH":
 	default:
+		return false
+	}
+	if !validAuthType(service.AuthType) {
+		return false
+	}
+	if !validPassThroughHeaders(service.PassThroughHeaders) {
+		return false
+	}
+	if !validAuthFields(service) {
 		return false
 	}
 	u, err := url.Parse(service.TargetURL)

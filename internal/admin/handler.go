@@ -3,12 +3,14 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/openesb/forwardmq/pkg/esb"
+	"github.com/openesb/forwardmq/pkg/secretbox"
 )
 
 type Retryer interface {
@@ -16,14 +18,37 @@ type Retryer interface {
 }
 
 type handler struct {
-	cfg       AdminConfig
-	cfgRepo   esb.ConfigRepo
-	auditRepo esb.AuditRepo
-	retryer   Retryer
+	cfg         AdminConfig
+	cfgRepo     esb.ConfigRepo
+	auditRepo   esb.AuditRepo
+	accountRepo esb.AccountRepo
+	retryer     Retryer
+	sealer      *secretbox.Box
 }
 
 func NewHandler(cfg AdminConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo, retryer Retryer) http.Handler {
-	h := &handler{cfg: cfg.withDefaults(), cfgRepo: cfgRepo, auditRepo: auditRepo, retryer: retryer}
+	return NewHandlerWithAccounts(cfg, cfgRepo, auditRepo, nil, retryer)
+}
+
+// NewHandlerWithAccounts builds a handler that also manages administrator
+// accounts and login sessions.
+func NewHandlerWithAccounts(
+	cfg AdminConfig,
+	cfgRepo esb.ConfigRepo,
+	auditRepo esb.AuditRepo,
+	accountRepo esb.AccountRepo,
+	retryer Retryer,
+) http.Handler {
+	h := &handler{
+		cfg: cfg.withDefaults(), cfgRepo: cfgRepo, auditRepo: auditRepo,
+		accountRepo: accountRepo, retryer: retryer,
+	}
+	sealer, err := secretbox.FromEnv()
+	if err != nil {
+		slog.Default().Error("credential encryption unavailable", "error", err)
+	} else {
+		h.sealer = sealer
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", h.handleAPI)
 	mux.HandleFunc("/healthz", h.handleHealth)
@@ -40,8 +65,30 @@ func NewHandler(cfg AdminConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 }
 
 func (h *handler) handleAPI(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(r) {
-		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "admin authentication required")
+	switch {
+	case r.URL.Path == "/api/auth/login":
+		h.handleLogin(w, r)
+		return
+	case r.URL.Path == "/api/auth/logout":
+		h.handleLogout(w, r)
+		return
+	case r.URL.Path == "/api/auth/session":
+		h.handleSession(w, r)
+		return
+	case r.URL.Path == "/api/auth/roles":
+		h.handleRoles(w, r)
+		return
+	case r.URL.Path == "/api/accounts" || strings.HasPrefix(r.URL.Path, "/api/accounts/"):
+		h.handleAccounts(w, r)
+		return
+	}
+
+	permission, ok := permissionForPath(r.URL.Path, r.Method)
+	if !ok {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "API route not found")
+		return
+	}
+	if _, allowed := h.requirePermission(w, r, permission); !allowed {
 		return
 	}
 	switch {
@@ -53,6 +100,33 @@ func (h *handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleLogs(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "API route not found")
+	}
+}
+
+// permissionForPath resolves the permission a request needs. It reports
+// false when the path is not a known administrative route.
+func permissionForPath(path, method string) (esb.Permission, bool) {
+	switch {
+	case path == "/api/systems" || strings.HasPrefix(path, "/api/systems/"):
+		if method == http.MethodGet {
+			return esb.PermissionSystemRead, true
+		}
+		return esb.PermissionSystemWrite, true
+	case path == "/api/services" || strings.HasPrefix(path, "/api/services/"):
+		if method == http.MethodGet {
+			return esb.PermissionServiceRead, true
+		}
+		return esb.PermissionServiceWrite, true
+	case path == "/api/logs" || strings.HasPrefix(path, "/api/logs/"):
+		if strings.HasSuffix(path, "/retry") {
+			return esb.PermissionLogRetry, true
+		}
+		if method == http.MethodGet {
+			return esb.PermissionLogRead, true
+		}
+		return esb.PermissionLogRead, true
+	default:
+		return "", false
 	}
 }
 

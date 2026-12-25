@@ -71,7 +71,7 @@ async function copyText(value: string): Promise<void> {
               <h3>基本信息</h3>
               <dl class="detail-grid">
                 <div><dt>Request ID</dt><dd class="mono">{{ detail.request_id || '—' }}</dd></div>
-                <div><dt>系统名称</dt><dd>{{ detail.system_name || '—' }}</dd></div>
+                <div><dt>系统名称</dt><dd>{{ detail.system_code || '—' }}</dd></div>
                 <div><dt>服务编号</dt><dd>{{ detail.service_id || '—' }}</dd></div>
                 <div><dt>请求路径</dt><dd class="mono wrap">{{ detail.src_path || '—' }}</dd></div>
                 <div class="full"><dt>目标地址</dt><dd class="mono wrap">{{ detail.target_url || '—' }}</dd></div>

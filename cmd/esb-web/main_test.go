@@ -165,10 +165,10 @@ func TestWebHandlerWithoutUpstreamServesStaticOnly(t *testing.T) {
 
 func TestParseAdminUpstream(t *testing.T) {
 	valid := map[string]string{
-		"http://127.0.0.1:8081":        "http://127.0.0.1:8081",
-		" http://127.0.0.1:8081/ ":     "http://127.0.0.1:8081",
-		"https://esb-admin.internal":   "https://esb-admin.internal",
-		"http://[::1]:8081":            "http://[::1]:8081",
+		"http://127.0.0.1:8081":      "http://127.0.0.1:8081",
+		" http://127.0.0.1:8081/ ":   "http://127.0.0.1:8081",
+		"https://esb-admin.internal": "https://esb-admin.internal",
+		"http://[::1]:8081":          "http://[::1]:8081",
 	}
 	for raw, want := range valid {
 		got, err := parseAdminUpstream(raw)

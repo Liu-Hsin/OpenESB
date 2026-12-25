@@ -29,15 +29,15 @@ func (m *testConfigRepo) GetSystemByCode(_ context.Context, code string) (*esb.S
 	system := m.system
 	return &system, nil
 }
-func (m *testConfigRepo) GetSystemByName(_ context.Context, name string) (*esb.System, error) {
-	if name != m.system.SystemName {
-		return nil, esb.ErrNotFound
-	}
-	system := m.system
-	return &system, nil
-}
 func (m *testConfigRepo) GetService(_ context.Context, systemID int64, serviceID string) (*esb.Service, error) {
 	if systemID != m.system.ID || serviceID != m.service.ServiceID {
+		return nil, esb.ErrNotFound
+	}
+	service := m.service
+	return &service, nil
+}
+func (m *testConfigRepo) GetServiceByID(_ context.Context, id int64) (*esb.Service, error) {
+	if id != m.service.ID {
 		return nil, esb.ErrNotFound
 	}
 	service := m.service
@@ -89,7 +89,7 @@ func (m *testAuditRepo) snapshot() []esb.CallLog {
 func newTestHandler(target string, audit *testAuditRepo) *Handler {
 	return NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
 		&testConfigRepo{
-			system: esb.System{ID: 11, SystemCode: "A", SystemName: "A-SYSTEM", Enabled: true},
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
 			service: esb.Service{
 				ID: 12, SystemID: 11, ServiceID: "SVC", TargetURL: target,
 				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
@@ -99,7 +99,7 @@ func newTestHandler(target string, audit *testAuditRepo) *Handler {
 
 func requestFor(target string) *http.Request {
 	request := httptest.NewRequest(http.MethodPost, "/Esb/Service/A?x=1&x=2", strings.NewReader(`{"hello":"world"}`))
-	request.Header.Set("X-ESB-System-Name", "A-SYSTEM")
+	request.Header.Set("X-ESB-System-Name", "A")
 	request.Header.Set("Service-Id", "SVC")
 	request.Header.Set("X-ESB-Request-Id", "req-1")
 	request.Header.Set("Authorization", "secret")
@@ -209,7 +209,7 @@ func TestStrictSSRFRejectsLoopbackTarget(t *testing.T) {
 	handler := NewHandler(HandlerConfig{
 		StrictSSRF: true, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	}, &testConfigRepo{
-		system:  esb.System{ID: 11, SystemCode: "A", SystemName: "A-SYSTEM", Enabled: true},
+		system:  esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
 		service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://127.0.0.1:8080", Enabled: true},
 	}, audit)
 	response := httptest.NewRecorder()
@@ -254,7 +254,7 @@ func TestServeHTTPHonorsRequestTimeout(t *testing.T) {
 	audit := &testAuditRepo{}
 	cfg := HandlerConfig{MaxTimeoutMS: 30, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
 	repo := &testConfigRepo{
-		system: esb.System{ID: 11, SystemCode: "A", SystemName: "A-SYSTEM", Enabled: true},
+		system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
 		service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL,
 			HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true},
 	}
@@ -301,7 +301,7 @@ func TestServeHTTPPathSystemMismatchIsForbidden(t *testing.T) {
 	audit := &testAuditRepo{}
 	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
 		&testConfigRepo{
-			system:  esb.System{ID: 11, SystemCode: "A", SystemName: "A-SYSTEM", Enabled: true},
+			system:  esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
 			service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://example.com", Enabled: true},
 		}, audit)
 	request := requestFor("")
@@ -310,6 +310,22 @@ func TestServeHTTPPathSystemMismatchIsForbidden(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden || len(audit.snapshot()) != 1 {
 		t.Fatalf("mismatch response=%d audit=%+v", response.Code, audit.snapshot())
+	}
+}
+
+func TestServeHTTPAcceptsSystemCodeHeaderMatchingPath(t *testing.T) {
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system:  esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://example.com", Enabled: true},
+		}, audit)
+	request := requestFor("")
+	request.Header.Set("X-ESB-System-Name", "A")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code == http.StatusForbidden {
+		t.Fatalf("matching system code was rejected: %d body=%s", response.Code, response.Body.String())
 	}
 }
 

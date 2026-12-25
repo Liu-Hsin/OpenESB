@@ -21,7 +21,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	if h.cfgRepo == nil || h.auditRepo == nil {
 		return nil, errors.New("configuration and audit repositories are required")
 	}
-	system, err := h.cfgRepo.GetSystemByName(ctx, old.SystemName)
+	system, err := h.cfgRepo.GetSystemByCode(ctx, old.SystemCode)
 	if err != nil || system == nil || !system.Enabled {
 		return nil, fmt.Errorf("retry system unavailable: %w", errOrNotFound(err))
 	}
@@ -38,7 +38,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 		target = old.TargetURL
 	}
 	call := &esb.CallLog{
-		RequestID: requestID, SystemName: system.SystemName, ServiceID: old.ServiceID,
+		RequestID: requestID, SystemCode: system.SystemCode, ServiceID: old.ServiceID,
 		SrcPath: old.SrcPath, TargetURL: target, HTTPMethod: strings.ToUpper(old.HTTPMethod),
 		ReqHeaders: cloneHeaders(old.ReqHeaders), ReqParams: cloneValues(old.ReqParams),
 		RetryOfRequestID: old.RequestID, AttemptNo: old.AttemptNo + 1,
@@ -81,7 +81,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 		headers.Set(name, value)
 	}
 	headers.Set("X-ESB-Request-Id", call.RequestID)
-	headers.Set("X-ESB-System-Name", system.SystemName)
+	headers.Set("X-ESB-System-Name", system.SystemCode)
 	headers.Set("Service-Id", old.ServiceID)
 	inbound := &http.Request{URL: inboundURL, Header: headers}
 	ruleJSON := service.TransformRuleJSON
@@ -90,7 +90,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	retryCtx, cancel := context.WithTimeout(ctx, serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
 	response, err := h.forward(retryCtx, target, call.HTTPMethod, inbound, forwardBody,
-		system.SystemName, old.ServiceID, call.RequestID, service.AllowPrivateTarget)
+		system.SystemCode, old.ServiceID, call.RequestID, service.AllowPrivateTarget, *service)
 	call.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
 		call.ErrorMsg = err.Error()
@@ -109,7 +109,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 			}
 		}
 		h.insertAudit(ctx, call)
-		recordForward(system.SystemName, old.ServiceID, call.ESBStatus, time.Since(started).Seconds())
+		recordForward(system.SystemCode, old.ServiceID, call.ESBStatus, time.Since(started).Seconds())
 		return call, err
 	}
 	defer response.Body.Close()
@@ -147,7 +147,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 		call.ErrorMsg = strings.TrimSpace(call.ErrorMsg + "; response body truncated at configured limit")
 	}
 	auditErr := h.insertAudit(ctx, call)
-	recordForward(system.SystemName, old.ServiceID, call.ESBStatus, time.Since(started).Seconds())
+	recordForward(system.SystemCode, old.ServiceID, call.ESBStatus, time.Since(started).Seconds())
 	if auditErr != nil {
 		return call, fmt.Errorf("write retry audit: %w", auditErr)
 	}

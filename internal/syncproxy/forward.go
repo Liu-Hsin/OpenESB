@@ -3,6 +3,7 @@ package syncproxy
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/openesb/forwardmq/pkg/esb"
 )
 
 type transportPool struct {
@@ -98,8 +101,9 @@ func (h *Handler) forward(
 	target, method string,
 	inbound *http.Request,
 	body []byte,
-	systemName, serviceID, requestID string,
+	systemCode, serviceID, requestID string,
 	allowPrivateTarget bool,
+	service esb.Service,
 ) (*http.Response, error) {
 	u, err := url.Parse(target)
 	if err != nil {
@@ -114,7 +118,7 @@ func (h *Handler) forward(
 	}
 	blocked := connectionHeaderNames(inbound.Header)
 	for name, values := range inbound.Header {
-		if blocked[http.CanonicalHeaderKey(name)] || !allowedOutboundHeader(name, h.cfg.PassThroughHeaders) {
+		if blocked[http.CanonicalHeaderKey(name)] || !allowedOutboundHeader(name, h.cfg.PassThroughHeaders, service.PassThroughHeaders) {
 			continue
 		}
 		for _, value := range values {
@@ -122,13 +126,24 @@ func (h *Handler) forward(
 		}
 	}
 	req.Header.Set("X-ESB-Request-Id", requestID)
-	req.Header.Set("X-ESB-System-Name", systemName)
+	req.Header.Set("X-ESB-System-Name", systemCode)
 	req.Header.Set("Service-Id", serviceID)
 	req.Header.Del("X-ESB-Service-Id")
+	if err := applyDownstreamAuth(req, service); err != nil {
+		return nil, err
+	}
 	return h.clients.client(u, allowPrivateTarget).Do(req)
 }
 
-func allowedOutboundHeader(name string, allowlist []string) bool {
+// allowedOutboundHeader decides whether an inbound header may travel
+// upstream.
+//
+// The process-wide allow list narrows the set of headers the bus forwards at
+// all. A service may narrow it further by naming the headers it wants
+// passed through, but it can never widen it beyond what the deployment
+// allows. Hop-by-hop headers and the X-ESB-* namespace are always refused
+// because they belong to the bus itself.
+func allowedOutboundHeader(name string, allowlist, serviceAllowlist []string) bool {
 	lower := strings.ToLower(name)
 	if lower == "host" || lower == "content-length" || lower == "connection" ||
 		lower == "proxy-connection" || lower == "proxy-authorization" ||
@@ -137,15 +152,70 @@ func allowedOutboundHeader(name string, allowlist []string) bool {
 		strings.HasPrefix(lower, "x-esb-") {
 		return false
 	}
+	if len(serviceAllowlist) > 0 {
+		return headerNameAllowed(name, serviceAllowlist)
+	}
 	if len(allowlist) == 0 {
 		return true
 	}
+	return headerNameAllowed(name, allowlist)
+}
+
+// headerNameAllowed reports whether a header name appears in an allow list.
+func headerNameAllowed(name string, allowlist []string) bool {
 	for _, permitted := range allowlist {
 		if strings.EqualFold(strings.TrimSpace(permitted), name) {
 			return true
 		}
 	}
 	return false
+}
+
+// applyDownstreamAuth attaches the credentials the bus uses to authenticate
+// itself against the upstream system.
+//
+// The credentials configured for the service always win over anything the
+// caller sent, so a caller cannot forge the downstream identity.
+func applyDownstreamAuth(req *http.Request, service esb.Service) error {
+	switch strings.ToLower(strings.TrimSpace(service.AuthType)) {
+	case "", "none":
+		return nil
+	case "bearer":
+		token, err := openCredential(service.AuthCredential)
+		if err != nil {
+			return err
+		}
+		if token == "" {
+			return errors.New("downstream bearer credential is not configured")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+	case "basic":
+		secret, err := openCredential(service.AuthCredential)
+		if err != nil {
+			return err
+		}
+		if secret == "" {
+			return errors.New("downstream basic credential is not configured")
+		}
+		pair := service.AuthUsername + ":" + secret
+		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(pair)))
+	case "api_key", "custom_header":
+		secret, err := openCredential(service.AuthCredential)
+		if err != nil {
+			return err
+		}
+		if secret == "" {
+			return errors.New("downstream credential is not configured")
+		}
+		name := strings.TrimSpace(service.AuthHeaderName)
+		if name == "" {
+			return errors.New("downstream credential header name is not configured")
+		}
+		req.Header.Set(name, secret)
+	default:
+		return fmt.Errorf("unsupported downstream auth type %q", service.AuthType)
+	}
+	return nil
 }
 
 func mergeQuery(targetQuery, requestQuery string) string {

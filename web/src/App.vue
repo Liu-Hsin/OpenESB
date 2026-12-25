@@ -1,16 +1,36 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
+import { can, currentUser, signOut } from './api/auth'
 import { toast } from './api/toast'
+import type { Permission } from './api/types'
 
 const route = useRoute()
 const title = computed(() => String(route.meta.title ?? '管理台'))
+const user = currentUser
+
 const navigation = [
-  { to: '/dashboard', label: '概览仪表盘', icon: '◫' },
-  { to: '/systems', label: '系统管理', icon: '▦' },
-  { to: '/services', label: '服务配置', icon: '⌘' },
-  { to: '/logs', label: '调用日志', icon: '≋' },
+  { to: '/dashboard', label: '概览仪表盘', icon: '◫', permission: 'dashboard:read' as Permission },
+  { to: '/systems', label: '系统管理', icon: '▦', permission: 'systems:read' as Permission },
+  { to: '/services', label: '服务配置', icon: '⌘', permission: 'services:read' as Permission },
+  { to: '/logs', label: '调用日志', icon: '≋', permission: 'logs:read' as Permission },
+  { to: '/accounts', label: '账号与权限', icon: '◍', permission: 'accounts:read' as Permission },
 ]
+
+const visibleNavigation = computed(() => navigation.filter((item) => can(item.permission)))
+
+const avatarText = computed(() => {
+  const name = user.value?.display_name || user.value?.username || ''
+  return name ? name.slice(0, 2).toUpperCase() : '—'
+})
+
+async function handleSignOut(): Promise<void> {
+  try {
+    await signOut()
+  } catch {
+    // The global API toast reports the backend error.
+  }
+}
 </script>
 
 <template>
@@ -22,7 +42,7 @@ const navigation = [
       </RouterLink>
       <div class="nav-caption">工作空间</div>
       <nav class="navigation" aria-label="主导航">
-        <RouterLink v-for="item in navigation" :key="item.to" :to="item.to" class="nav-item">
+        <RouterLink v-for="item in visibleNavigation" :key="item.to" :to="item.to" class="nav-item">
           <span class="nav-icon">{{ item.icon }}</span>
           <span>{{ item.label }}</span>
         </RouterLink>
@@ -36,7 +56,12 @@ const navigation = [
     <main class="main-area">
       <header class="topbar">
         <div class="breadcrumb">OpenESB <span>/</span> <strong>{{ title }}</strong></div>
-        <div class="topbar-right"><span class="avatar">ES</span><span>运维管理</span></div>
+        <div class="topbar-right">
+          <span class="user-role">{{ user?.role_label || '未登录' }}</span>
+          <span class="avatar">{{ avatarText }}</span>
+          <span>{{ user?.display_name || user?.username || '运维管理' }}</span>
+          <button class="text-button topbar-signout" @click="handleSignOut">退出</button>
+        </div>
       </header>
       <div class="view-container"><RouterView /></div>
     </main>
@@ -49,3 +74,18 @@ const navigation = [
     </div>
   </div>
 </template>
+
+<style scoped>
+.user-role {
+  padding: 2px 8px;
+  border-radius: 10px;
+  color: #3f5cc4;
+  background: #eef2ff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.topbar-signout {
+  margin-left: 4px;
+}
+</style>
