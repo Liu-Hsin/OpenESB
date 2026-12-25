@@ -27,6 +27,12 @@ func NewHandler(cfg AdminConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", h.handleAPI)
 	mux.HandleFunc("/healthz", h.handleHealth)
+	mux.HandleFunc("/Esb", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/Esb/", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
 	mux.HandleFunc("/", h.handleStatic)
 	return mux
 }

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,10 +20,14 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 	id, isCollection := parseResourceID(r.URL.Path, "/api/services")
 	switch {
 	case r.Method == http.MethodGet && isCollection:
-		systemID, err := strconv.ParseInt(r.URL.Query().Get("system_id"), 10, 64)
-		if err != nil || systemID < 1 {
-			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "system_id is required")
-			return
+		var systemID int64
+		if raw := r.URL.Query().Get("system_id"); raw != "" {
+			parsed, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || parsed < 1 {
+				writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid system_id")
+				return
+			}
+			systemID = parsed
 		}
 		items, err := h.cfgRepo.ListServices(r.Context(), systemID)
 		if err != nil {
@@ -54,6 +59,10 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, input)
 	case r.Method == http.MethodDelete && !isCollection:
+		if id < 1 {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid service id")
+			return
+		}
 		if err := h.cfgRepo.DeleteService(r.Context(), id); err != nil {
 			mapRepoError(w, err)
 			return
@@ -66,6 +75,7 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) validService(service esb.Service) bool {
 	if service.SystemID < 1 || strings.TrimSpace(service.ServiceID) == "" ||
+		len(service.ServiceID) > 128 || len(service.ServiceName) > 255 ||
 		service.TimeoutMS < 1 || service.TimeoutMS > 300000 {
 		return false
 	}
@@ -82,20 +92,39 @@ func (h *handler) validService(service esb.Service) bool {
 	if h.cfg.StrictSSRF {
 		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 		if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-			strings.HasSuffix(host, ".local") {
+			strings.HasSuffix(host, ".local") || host == "metadata" ||
+			host == "metadata.google.internal" {
 			return false
 		}
 		if ip := net.ParseIP(host); ip != nil {
 			ip4 := ip.To4()
-			if (ip4 != nil && (ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast())) ||
-				(ip4 == nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())) {
+			if (ip4 != nil && (ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast() ||
+				ip4.IsUnspecified() || ip4.IsMulticast())) ||
+				(ip4 == nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+					ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())) {
 				return false
 			}
 		}
 	}
 	if strings.TrimSpace(service.TransformRuleJSON) != "" {
-		var value any
-		if err := json.Unmarshal([]byte(service.TransformRuleJSON), &value); err != nil {
+		var value struct {
+			RequestMap  map[string]string `json:"request_map"`
+			ResponseMap map[string]string `json:"response_map"`
+		}
+		decoder := json.NewDecoder(strings.NewReader(service.TransformRuleJSON))
+		decoder.DisallowUnknownFields()
+		err := decoder.Decode(&value)
+		var extra any
+		if err == nil {
+			if trailingErr := decoder.Decode(&extra); trailingErr != io.EOF {
+				err = trailingErr
+				if err == nil {
+					err = strconv.ErrSyntax
+				}
+			}
+		}
+		if err != nil ||
+			(len(value.RequestMap) == 0 && len(value.ResponseMap) == 0) {
 			return false
 		}
 	}

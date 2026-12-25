@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/openesb/forwardmq/pkg/esb"
 )
@@ -31,6 +32,7 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid system")
 			return
 		}
+		input.ID = 0
 		if err := h.cfgRepo.CreateSystem(r.Context(), &input); err != nil {
 			mapRepoError(w, err)
 			return
@@ -53,6 +55,10 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, input)
 	case r.Method == http.MethodDelete && !isCollection:
+		if id < 1 {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid system id")
+			return
+		}
 		if err := h.cfgRepo.DeleteSystem(r.Context(), id); err != nil {
 			mapRepoError(w, err)
 			return
@@ -64,7 +70,18 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 }
 
 func validSystem(s esb.System) bool {
-	return strings.TrimSpace(s.SystemCode) != "" && strings.TrimSpace(s.SystemName) != ""
+	code, name := strings.TrimSpace(s.SystemCode), strings.TrimSpace(s.SystemName)
+	if code == "" || len(code) > 128 || name == "" || len(name) > 128 ||
+		len(s.Description) > 4096 || !utf8.ValidString(code) || !utf8.ValidString(name) {
+		return false
+	}
+	for _, char := range code {
+		if !((char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
+			(char >= '0' && char <= '9') || char == '-' || char == '_' || char == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func parseResourceID(path, prefix string) (int64, bool) {
@@ -84,9 +101,20 @@ func parseResourceID(path, prefix string) (int64, bool) {
 }
 
 func decodeJSON(r *http.Request, target any) error {
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 2<<20+1))
+	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
+	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	return decoder.Decode(target)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request contains multiple JSON values")
+		}
+		return err
+	}
+	return nil
 }
 
 func mapRepoError(w http.ResponseWriter, err error) {

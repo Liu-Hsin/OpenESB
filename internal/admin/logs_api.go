@@ -15,15 +15,35 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	id, isCollection := parseResourceID(r.URL.Path, "/api/logs")
 	if r.Method == http.MethodGet && isCollection {
+		startTime, err := parseOptionalInt64(r.URL.Query().Get("start_time"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid start_time")
+			return
+		}
+		endTime, err := parseOptionalInt64(r.URL.Query().Get("end_time"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid end_time")
+			return
+		}
+		page, err := parseOptionalInt(r.URL.Query().Get("page"), 1)
+		if err != nil || page < 1 {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid page")
+			return
+		}
+		pageSize, err := parseOptionalInt(r.URL.Query().Get("page_size"), 20)
+		if err != nil || pageSize < 1 || pageSize > 100 {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid page_size")
+			return
+		}
 		query := esb.LogQuery{
-			StartTime:  parseInt64(r.URL.Query().Get("start_time")),
-			EndTime:    parseInt64(r.URL.Query().Get("end_time")),
+			StartTime:  startTime,
+			EndTime:    endTime,
 			SystemName: r.URL.Query().Get("system_name"),
 			ServiceID:  r.URL.Query().Get("service_id"),
 			RequestID:  r.URL.Query().Get("request_id"),
 			ESBStatus:  r.URL.Query().Get("esb_status"),
-			Page:       parseInt(r.URL.Query().Get("page"), 1),
-			PageSize:   parseInt(r.URL.Query().Get("page_size"), 20),
+			Page:       page,
+			PageSize:   pageSize,
 		}
 		items, total, err := h.auditRepo.Query(r.Context(), query)
 		if err != nil {
@@ -34,6 +54,10 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet && !isCollection {
+		if id < 1 {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid log id")
+			return
+		}
 		log, err := h.auditRepo.GetByID(r.Context(), id)
 		if err != nil {
 			mapRepoError(w, err)
@@ -42,7 +66,7 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, log)
 		return
 	}
-	if r.Method == http.MethodPost && !isCollection && strings.HasSuffix(r.URL.Path, "/retry") {
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/retry") {
 		baseID, _ := parseResourceID(strings.TrimSuffix(r.URL.Path, "/retry"), "/api/logs")
 		if baseID < 1 {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid log id")
@@ -57,6 +81,10 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		if log.ESBStatus == "OK" {
+			writeError(w, http.StatusConflict, "RETRY_NOT_ALLOWED", "successful calls cannot be retried")
+			return
+		}
 		retried, err := h.retryer.Retry(r.Context(), log)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "RETRY_FAILED", err.Error())
@@ -68,15 +96,20 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
 }
 
-func parseInt64(value string) int64 {
-	parsed, _ := strconv.ParseInt(value, 10, 64)
-	return parsed
+func parseOptionalInt64(value string) (int64, error) {
+	if value == "" {
+		return 0, nil
+	}
+	return strconv.ParseInt(value, 10, 64)
 }
 
-func parseInt(value string, fallback int) int {
+func parseOptionalInt(value string, fallback int) (int, error) {
+	if value == "" {
+		return fallback, nil
+	}
 	parsed, err := strconv.Atoi(value)
 	if err != nil {
-		return fallback
+		return 0, err
 	}
-	return parsed
+	return parsed, nil
 }

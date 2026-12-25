@@ -158,6 +158,14 @@ func TestStaticAndSPAFallback(t *testing.T) {
 	if traversal.Code == http.StatusOK {
 		t.Fatal("directory traversal unexpectedly served")
 	}
+
+	for _, path := range []string{"/Esb", "/Esb/Service/A"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusNotFound {
+			t.Errorf("%s returned %d, want 404 instead of SPA", path, response.Code)
+		}
+	}
 }
 
 func TestServiceValidation(t *testing.T) {
@@ -179,8 +187,63 @@ func TestServiceValidation(t *testing.T) {
 		}
 	}
 	valid.TargetURL = "https://api.example.com/v1"
-	valid.TransformRuleJSON = "{bad"
+	valid.TransformRuleJSON = `{"request_map":{"source":"target"}}`
+	if !h.validService(valid) {
+		t.Fatal("valid transform rule rejected")
+	}
+	valid.TransformRuleJSON = `{"request_map":"not-a-map"}`
 	if h.validService(valid) {
-		t.Fatal("invalid transform JSON accepted")
+		t.Fatal("invalid transform rule accepted")
+	}
+}
+
+func TestServicesListCanReturnAllServices(t *testing.T) {
+	repo := &mockConfigRepo{services: []esb.Service{{ID: 1, ServiceID: "SVC"}}}
+	handler := NewHandler(AdminConfig{}, repo, &mockAuditRepo{}, nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/services", nil))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"SVC"`) {
+		t.Fatalf("services status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestLogRetryRejectsSuccessfulCallAndInvalidFilters(t *testing.T) {
+	audit := &mockAuditRepo{log: esb.CallLog{ID: 7, RequestID: "req-1", ESBStatus: "OK"}}
+	handler := NewHandler(AdminConfig{}, &mockConfigRepo{}, audit, &mockRetryer{})
+
+	retry := httptest.NewRecorder()
+	handler.ServeHTTP(retry, httptest.NewRequest(http.MethodPost, "/api/logs/7/retry", nil))
+	if retry.Code != http.StatusConflict {
+		t.Fatalf("retry status=%d body=%s", retry.Code, retry.Body.String())
+	}
+
+	for _, path := range []string{
+		"/api/logs?page=NaN",
+		"/api/logs?page_size=101",
+		"/api/logs?start_time=not-a-time",
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("%s status=%d, want 400", path, response.Code)
+		}
+	}
+}
+
+func TestJSONBodyLimitAndTrailingValues(t *testing.T) {
+	handler := NewHandler(AdminConfig{}, &mockConfigRepo{}, &mockAuditRepo{}, nil)
+	body := `{"system_code":"A","system_name":"A-SYSTEM","enabled":true,"extra":"` +
+		strings.Repeat("x", (1<<20)+1) + `"}`
+	large := httptest.NewRecorder()
+	handler.ServeHTTP(large, httptest.NewRequest(http.MethodPost, "/api/systems", strings.NewReader(body)))
+	if large.Code != http.StatusBadRequest {
+		t.Fatalf("large JSON status=%d, want 400", large.Code)
+	}
+
+	trailing := httptest.NewRecorder()
+	handler.ServeHTTP(trailing, httptest.NewRequest(http.MethodPost, "/api/systems",
+		strings.NewReader(`{"system_code":"A","system_name":"A-SYSTEM"} {}`)))
+	if trailing.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status=%d, want 400", trailing.Code)
 	}
 }
