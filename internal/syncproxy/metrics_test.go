@@ -1,0 +1,43 @@
+package syncproxy
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+func TestWritePrometheusEmitsDeterministicEscapedMetrics(t *testing.T) {
+	recordForward("system\\name\"\nline", "service", "OK", 1.25)
+	recordReject("bad\"\\\ncode")
+	recordAuditError()
+	recordRetry()
+
+	var first, second bytes.Buffer
+	if err := WritePrometheus(&first); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePrometheus(&second); err != nil {
+		t.Fatal(err)
+	}
+	if first.String() != second.String() {
+		t.Fatal("metrics output is not deterministic")
+	}
+	output := first.String()
+	for _, expected := range []string{
+		`# TYPE esb_forward_total counter`,
+		`esb_forward_total{system="system\\name\"\nline",service="service",status="OK"} 1`,
+		`# TYPE esb_forward_duration_seconds summary`,
+		`esb_forward_duration_seconds_sum{system="system\\name\"\nline",service="service"} 1.25`,
+		`esb_forward_duration_seconds_count{system="system\\name\"\nline",service="service"} 1`,
+		`# TYPE esb_reject_total counter`,
+		`esb_reject_total{code="bad\"\\\ncode"} 1`,
+		`# TYPE esb_audit_error_total counter`,
+		`esb_audit_error_total `,
+		`# TYPE esb_retry_total counter`,
+		`esb_retry_total `,
+	} {
+		if !strings.Contains(output, expected) {
+			t.Errorf("metrics output missing %q:\n%s", expected, output)
+		}
+	}
+}
