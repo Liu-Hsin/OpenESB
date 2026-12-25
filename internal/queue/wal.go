@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,8 +20,9 @@ const (
 )
 
 type walEntry struct {
-	Message *messageEnvelope `json:"message"`
-	Reason  string           `json:"reason,omitempty"`
+	Message         *messageEnvelope `json:"message"`
+	Reason          string           `json:"reason,omitempty"`
+	SourcePartition int32            `json:"source_partition,omitempty"`
 }
 
 type messageEnvelope struct {
@@ -76,6 +78,7 @@ type walWriter struct {
 	failure   error
 	closeErr  error
 	closeOnce sync.Once
+	lastFsync atomic.Uint64
 }
 
 func newWALWriter(dir string, partition int32, segmentBytes int64, batchSize int, flush time.Duration, segments []walSegment) (*walWriter, error) {
@@ -109,9 +112,14 @@ func newWALWriter(dir string, partition int32, segmentBytes int64, batchSize int
 }
 
 func (w *walWriter) append(offset int64, payload []byte) error {
+	done := w.submit(offset, payload)
+	return <-done
+}
+
+func (w *walWriter) submit(offset int64, payload []byte) <-chan error {
 	req := writeRequest{offset: offset, payload: payload, done: make(chan error, 1)}
 	w.pending <- req
-	return <-req.done
+	return req.done
 }
 
 func (w *walWriter) removeCommitted(committed int64) error {
@@ -134,6 +142,10 @@ func (w *walWriter) failed() bool {
 	w.errMu.RLock()
 	defer w.errMu.RUnlock()
 	return w.failure != nil
+}
+
+func (w *walWriter) fsyncDurationSeconds() float64 {
+	return float64(w.lastFsync.Load()) / float64(time.Second)
 }
 
 func (w *walWriter) run(segments []walSegment, current *os.File, currentSegment *walSegment) {
@@ -244,8 +256,10 @@ func (w *walWriter) writeBatch(batch []writeRequest, current *os.File, currentSe
 	}
 
 	synced := make(map[*os.File]struct{})
+	fsyncStarted := time.Now()
 	for f := range opened {
 		if err := f.Sync(); err != nil {
+			w.lastFsync.Store(uint64(time.Since(fsyncStarted)))
 			return current, currentSegment, known, err
 		}
 		synced[f] = struct{}{}
@@ -253,10 +267,12 @@ func (w *walWriter) writeBatch(batch []writeRequest, current *os.File, currentSe
 	if current != nil {
 		if _, ok := synced[current]; !ok {
 			if err := current.Sync(); err != nil {
+				w.lastFsync.Store(uint64(time.Since(fsyncStarted)))
 				return current, currentSegment, known, err
 			}
 		}
 	}
+	w.lastFsync.Store(uint64(time.Since(fsyncStarted)))
 
 	for f := range opened {
 		if f != current {

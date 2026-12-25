@@ -95,3 +95,31 @@ func TestWALSegmentRotationAndReclamation(t *testing.T) {
 		t.Fatalf("got %d WAL segments after reclamation, want 1", len(remaining))
 	}
 }
+
+func TestRecoveryKeepsOnlyNewestMessagesWithinCapacity(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := newWALWriter(dir, 1, 1<<20, 1, time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for offset := int64(0); offset < 5; offset++ {
+		payload, err := json.Marshal(walEntry{Message: &messageEnvelope{ID: "message"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.append(offset, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.close(); err != nil {
+		t.Fatal(err)
+	}
+	records, _, next, discarded, err := recoverWALLimited(dir, 1, -1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 2 || records[0].offset != 3 || records[1].offset != 4 ||
+		next != 5 || discarded != 3 {
+		t.Fatalf("recovered offsets=%v next=%d discarded=%d", records, next, discarded)
+	}
+}

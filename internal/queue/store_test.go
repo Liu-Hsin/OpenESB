@@ -3,6 +3,8 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/openesb/forwardmq/pkg/contract"
@@ -43,6 +45,12 @@ func TestStoreEnqueueFetchCommitAndRecovery(t *testing.T) {
 	if err := store.Commit(context.Background(), partition, 0); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.Commit(context.Background(), partition, 0); err != nil {
+		t.Fatalf("repeated commit failed: %v", err)
+	}
+	if err := store.Commit(context.Background(), partition, -1); !errors.Is(err, contract.ErrInvalidParam) {
+		t.Fatalf("negative commit error=%v, want invalid parameter", err)
+	}
 	if err := closeStore(store); err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +66,55 @@ func TestStoreEnqueueFetchCommitAndRecovery(t *testing.T) {
 	}
 	if len(messages) != 0 {
 		t.Fatalf("Fetch after committed recovery returned %d messages", len(messages))
+	}
+}
+
+func TestStoreConcurrentEnqueuePublishesOffsetsInOrder(t *testing.T) {
+	cfg := StoreConfig{
+		Partitions:         1,
+		DataDir:            t.TempDir(),
+		QueueCapacity:      16,
+		WALBatchSize:       8,
+		WALFlushIntervalMS: 5,
+	}
+	store, err := NewQueueStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStore(store)
+	const count = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, count)
+	for n := 0; n < count; n++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			msg := &contract.Message{
+				TargetURL: "https://parallel.example.test/hook",
+				Method:    "POST",
+				Headers:   map[string]string{"X-Sequence": fmt.Sprint(n)},
+			}
+			if _, err := store.Enqueue(context.Background(), msg); err != nil {
+				errs <- err
+			}
+		}(n)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	messages, err := store.Fetch(context.Background(), 0, 0, count)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != count {
+		t.Fatalf("Fetch returned %d messages, want %d", len(messages), count)
+	}
+	for offset, msg := range messages {
+		if msg.Offset != int64(offset) {
+			t.Fatalf("message at index %d has offset %d", offset, msg.Offset)
+		}
 	}
 }
 
@@ -83,6 +140,13 @@ func TestStoreQueueFullAndDLQ(t *testing.T) {
 	}
 	if err := store.PutDLQ(context.Background(), msg, "failed"); err != nil {
 		t.Fatal(err)
+	}
+	concrete, ok := store.(*QueueStore)
+	if !ok {
+		t.Fatal("NewQueueStore returned a non-queue implementation")
+	}
+	if stats := concrete.Stats(); len(stats) != 1 || stats[0].DLQCount != 1 {
+		t.Fatalf("DLQ stats = %#v, want one dead letter", stats)
 	}
 }
 
