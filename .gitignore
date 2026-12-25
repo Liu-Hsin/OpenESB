@@ -2,3 +2,5 @@
 /forwardmq
 /data/
 *.tmp
+./web/dist/
+./node_modules/
