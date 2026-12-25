@@ -1,0 +1,4 @@
+# Normalize text files to LF in the repository and in the working tree.
+# This overrides core.autocrlf=true on Windows checkouts so that tools such
+# as gofmt see consistent line endings regardless of the host platform.
+* text=auto eol=lf
