@@ -161,6 +161,7 @@ CREATE TABLE sys_service (
     timeout_ms          INTEGER NOT NULL DEFAULT 10000,
     transform_rule_json TEXT NOT NULL DEFAULT '',  -- 可选转换规则 JSON，空表示直通
     enabled             INTEGER NOT NULL DEFAULT 1,
+    allow_private_target INTEGER NOT NULL DEFAULT 0, -- 仅此服务可访问 RFC1918 / IPv6 ULA 私有网段
     created_at          INTEGER NOT NULL,
     updated_at          INTEGER NOT NULL,
     UNIQUE(system_id, service_id)
@@ -235,7 +236,7 @@ CREATE TABLE esb_call_log (
 | 编号 | 优先级 | 需求 | 验收标准 |
 |---|---|---|---|
 | FR-C1 | P0 | 系统管理页 | 新增/编辑/启停系统，展示系统简称与系统名称、自动生成入口示例 `/Esb/Service/{code}` |
-| FR-C2 | P0 | 服务配置页 | 按系统维护服务编号、服务名称、B 接口地址、超时、启用状态与可选转换规则 |
+| FR-C2 | P0 | 服务配置页 | 按系统维护服务编号、服务名称、B 接口地址、超时、启用状态、私有网段访问授权与可选转换规则 |
 | FR-C3 | P0 | 调用日志列表 | 按时间、系统名、服务编号、状态、request_id 筛选与分页 |
 | FR-C4 | P0 | 调用详情抽屉 | 分栏展示请求头 JSON、请求参数 JSON、请求报文、响应头 JSON、响应报文、耗时与错误 |
 | FR-C5 | P0 | 手动重试按钮 | 失败记录可点击重试，展示重试结果并关联原记录 |
@@ -274,7 +275,7 @@ CREATE TABLE esb_call_log (
 |---|---|
 | 性能 | 同步转发额外开销 ≤ 5ms（不含 B 响应耗时）；支持 ≥ 500 并发在途请求 |
 | 可靠性 | 配置热生效；SQLite WAL 模式；MySQL 连接池与断线重连；审计写失败告警但不阻塞响应 |
-| 安全 | SSRF 防护（目标地址白名单/禁内网可选）；管理接口鉴权；敏感头脱敏配置；审计报文容量上限（默认 1MB） |
+| 安全 | 默认严格 SSRF 防护；服务配置可单独授权访问私有网段，localhost、链路本地与元数据地址仍拒绝；管理接口鉴权；敏感头脱敏配置；审计报文容量上限（默认 1MB） |
 | 可观测 | 结构化日志 + `request_id`；指标 `esb_forward_total`、`esb_forward_duration_seconds`、`esb_reject_total`、`esb_retry_total` |
 | 可运维 | Vue 静态资源由 Go 托管；双库连接配置全走环境变量；配置与审计库可独立迁移 |
 
@@ -298,7 +299,7 @@ CREATE TABLE esb_call_log (
 | 双重库写入一致性 | 审计写失败异步告警并落本地错误日志，不阻塞同步响应 |
 | 大报文撑爆 MySQL | 请求/响应体上限 1MB，超限截断并标记 `truncated` |
 | 手动重试造成重复业务副作用 | 重试需运维确认，携带 `retry_of_request_id` 与 `attempt_no` 留痕 |
-| 目标地址被配置成内网探测 | 管理 API 校验 `target_url`，可选开启严格 SSRF 拦截 |
+| 目标地址被配置成内网探测 | 默认严格 SSRF 拦截；仅可在前端对指定服务显式授权私有网段访问，localhost、链路本地与元数据地址始终拒绝 |
 
 **范围外（本版本不做）**：自动重试与死信队列、集群化与 Raft、多协议适配（gRPC/SOAP/AMQP）、复杂服务编排与 Saga、报文加解密。
 
@@ -315,5 +316,4 @@ CREATE TABLE esb_call_log (
 | `ESB_ADMIN_TOKEN` | 未设置 | 可选管理 API 密钥；设置后需通过 `X-Admin-Token` 或 Bearer Token 鉴权 |
 | `ESB_REQUEST_TIMEOUT_MS` | 10000 | 同步转发默认超时 |
 | `ESB_MAX_BODY_BYTES` | 1048576 | 审计报文记录上限 |
-| `ESB_STRICT_SSRF` | `true` | 是否拦截私有/链路本地目标地址 |
-| `ESB_SSRF_ALLOWLIST` | 空 | 严格 SSRF 模式下允许的精确私有 IP:端口，逗号分隔；仅支持 RFC1918 地址，例如 `10.32.6.17:8000`，其他目标仍按严格策略拦截 |
+| `ESB_STRICT_SSRF` | `true` | 是否启用严格 SSRF 防护；开启时私有网段默认拒绝，可在服务配置中单独授权 |

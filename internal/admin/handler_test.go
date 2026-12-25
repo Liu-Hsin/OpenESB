@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/openesb/forwardmq/internal/ssrf"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -178,7 +178,6 @@ func TestServiceValidation(t *testing.T) {
 	}
 	for _, target := range []string{
 		"http://127.0.0.1/hook",
-		"http://10.0.0.1/hook",
 		"http://localhost/hook",
 		"https://[::1]/hook",
 	} {
@@ -198,26 +197,35 @@ func TestServiceValidation(t *testing.T) {
 	}
 }
 
-func TestServiceValidationAllowsOnlyConfiguredPrivateIPAndPort(t *testing.T) {
-	allowlist, err := ssrf.ParseAllowlist("10.32.6.17:8000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &handler{cfg: AdminConfig{StrictSSRF: true, SSRFAllowlist: allowlist}.withDefaults()}
+func TestServiceValidationRequiresServicePermissionForPrivateTargets(t *testing.T) {
+	h := &handler{cfg: AdminConfig{StrictSSRF: true}.withDefaults()}
+	privateTarget := "http://" + net.JoinHostPort(net.IPv4(10, 20, 30, 40).String(), "8000") + "/resource"
 	service := esb.Service{
 		SystemID: 1, ServiceID: "SVC", HTTPMethod: "POST",
-		TargetURL: "http://10.32.6.17:8000/sap/bc/zhttp_direct?sap-client=300", TimeoutMS: 10000,
+		TargetURL: privateTarget, TimeoutMS: 10000,
 	}
+	if h.validService(service) {
+		t.Fatal("private service without explicit permission accepted")
+	}
+	service.AllowPrivateTarget = true
 	if !h.validService(service) {
-		t.Fatal("explicitly allowlisted private service rejected")
+		t.Fatal("private service with explicit permission rejected")
 	}
-	service.TargetURL = "http://10.32.6.17:8001/sap"
-	if h.validService(service) {
-		t.Fatal("private service on non-allowlisted port accepted")
+	service.TargetURL = "http://[fd00::1]:8000/resource"
+	if !h.validService(service) {
+		t.Fatal("IPv6 ULA service with explicit permission rejected")
 	}
-	service.TargetURL = "http://10.32.6.18:8000/sap"
-	if h.validService(service) {
-		t.Fatal("non-allowlisted private IP accepted")
+	for _, target := range []string{
+		"http://127.0.0.1:8000/resource",
+		"http://169.254.1.1:8000/resource",
+		"http://[::1]:8000/resource",
+		"http://[fe80::1]:8000/resource",
+		"http://metadata/resource",
+	} {
+		service.TargetURL = target
+		if h.validService(service) {
+			t.Errorf("always-blocked target accepted with private permission: %s", target)
+		}
 	}
 }
 

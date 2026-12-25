@@ -25,6 +25,7 @@ export interface Service {
   timeout_ms: number
   transform_rule_json: string
   enabled: boolean
+  allow_private_target: boolean
   created_at: number
   updated_at: number
 }

@@ -123,7 +123,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, r, &base, http.StatusConflict, "ESB_40901", base.ErrorMsg)
 		return
 	}
-	if err := validateTarget(service.TargetURL, h.cfg.StrictSSRF, h.cfg.SSRFAllowlist); err != nil {
+	if err := validateTarget(service.TargetURL, h.cfg.StrictSSRF, service.AllowPrivateTarget); err != nil {
 		base.ErrorMsg = err.Error()
 		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "service target is invalid")
 		return
@@ -150,7 +150,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	base.ReqBody = encodeBody(outboundBody)
 	callCtx, cancel := context.WithTimeout(r.Context(), serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
-	response, forwardErr := h.forward(callCtx, service.TargetURL, base.HTTPMethod, r, outboundBody, system.SystemName, serviceID, requestID)
+	response, forwardErr := h.forward(callCtx, service.TargetURL, base.HTTPMethod, r, outboundBody,
+		system.SystemName, serviceID, requestID, service.AllowPrivateTarget)
 	base.DurationMS = time.Since(started).Milliseconds()
 	if forwardErr != nil {
 		base.ESBStatus = "UPSTREAM_ERROR"

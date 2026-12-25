@@ -59,6 +59,7 @@ async function toggle(service: Service): Promise<void> {
       system_id: service.system_id, service_id: service.service_id, service_name: service.service_name,
       target_url: service.target_url, http_method: service.http_method, timeout_ms: service.timeout_ms,
       transform_rule_json: service.transform_rule_json, enabled: !service.enabled,
+      allow_private_target: service.allow_private_target,
     })
     toast.success(service.enabled ? '服务已停用' : '服务已启用')
     await load()

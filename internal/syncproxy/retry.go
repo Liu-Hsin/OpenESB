@@ -59,7 +59,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 		h.insertAudit(ctx, call)
 		return call, errors.New(call.ErrorMsg)
 	}
-	if err := validateTarget(target, h.cfg.StrictSSRF, h.cfg.SSRFAllowlist); err != nil {
+	if err := validateTarget(target, h.cfg.StrictSSRF, service.AllowPrivateTarget); err != nil {
 		call.ErrorMsg = err.Error()
 		h.insertAudit(ctx, call)
 		return call, err
@@ -90,7 +90,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	retryCtx, cancel := context.WithTimeout(ctx, serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
 	response, err := h.forward(retryCtx, target, call.HTTPMethod, inbound, forwardBody,
-		system.SystemName, old.ServiceID, call.RequestID)
+		system.SystemName, old.ServiceID, call.RequestID, service.AllowPrivateTarget)
 	call.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
 		call.ErrorMsg = err.Error()

@@ -1,13 +1,10 @@
 package admin
 
-import "github.com/openesb/forwardmq/internal/ssrf"
-
 type AdminConfig struct {
 	WebDir        string
 	APIToken      string
 	StrictSSRF    bool
 	StrictSSRFSet bool
-	SSRFAllowlist ssrf.Allowlist
 }
 
 func (c AdminConfig) withDefaults() AdminConfig {

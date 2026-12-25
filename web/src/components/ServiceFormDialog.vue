@@ -11,7 +11,7 @@ const jsonError = ref('')
 const timeoutError = ref('')
 const form = reactive<ServiceInput>({
   system_id: 0, service_id: '', service_name: '', target_url: '', http_method: 'POST',
-  timeout_ms: 10000, transform_rule_json: '', enabled: true,
+  timeout_ms: 10000, transform_rule_json: '', enabled: true, allow_private_target: false,
 })
 const curlExample = computed(() => {
   const system = props.systems.find((item) => item.id === form.system_id)
@@ -26,10 +26,12 @@ watch(() => [props.modelValue, props.service, props.systems] as const, ([open, s
         system_id: service.system_id, service_id: service.service_id, service_name: service.service_name,
         target_url: service.target_url, http_method: service.http_method, timeout_ms: service.timeout_ms,
         transform_rule_json: service.transform_rule_json, enabled: service.enabled,
+        allow_private_target: service.allow_private_target,
       }
     : {
         system_id: systems[0]?.id ?? 0, service_id: '', service_name: '', target_url: '',
         http_method: 'POST', timeout_ms: 10000, transform_rule_json: '', enabled: true,
+        allow_private_target: false,
       })
   busy.value = false
   urlError.value = ''
@@ -48,8 +50,12 @@ function validate(): boolean {
       urlError.value = '目标地址不能包含用户名或密码'
     } else {
       const host = url.hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '')
-      if (isBlockedTargetHost(host)) {
-        ssrfWarning.value = '目标地址属于 localhost、私有或链路本地范围，严格 SSRF 默认会拒绝；仅可通过服务端精确 IP:端口白名单放行。'
+      if (isPrivateTargetHost(host)) {
+        ssrfWarning.value = form.allow_private_target
+          ? '此服务已获准访问私有网段；localhost、链路本地、元数据及其他非公网目标仍会被拒绝。'
+          : '严格 SSRF 防护默认拒绝私有网段目标。确认授权后，可启用下方仅对此服务生效的访问选项。'
+      } else if (isBlockedTargetHost(host)) {
+        ssrfWarning.value = '目标地址属于 localhost、链路本地、元数据或其他非公网范围，严格 SSRF 防护会拒绝。'
       }
     }
   } catch {
@@ -112,6 +118,16 @@ function isBlockedTargetHost(host: string): boolean {
     /^ff[0-9a-f]{0,2}:/i.test(ipv6)
 }
 
+function isPrivateTargetHost(host: string): boolean {
+  const octets = host.split('.').map(Number)
+  if (octets.length === 4 && octets.every((octet) => Number.isInteger(octet) && octet >= 0 && octet <= 255)) {
+    const [first, second] = octets
+    return first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 168)
+  }
+  return /^(fc|fd)[0-9a-f]{0,2}:/i.test(host)
+}
+
 function submit(): void {
   if (busy.value || !validate()) return
   busy.value = true
@@ -140,6 +156,8 @@ defineExpose({ resetBusy })
         <label class="field field-span"><span>目标接口地址 <b>*</b></span><input v-model.trim="form.target_url" type="url" required placeholder="https://api.example.com/orders" @blur="validate" /><small v-if="urlError" class="field-error">{{ urlError }}</small><small v-else-if="ssrfWarning" class="field-warning">{{ ssrfWarning }}</small></label>
         <label class="field"><span>超时（毫秒） <b>*</b></span><input v-model.number="form.timeout_ms" type="number" min="1" max="300000" required /><small v-if="timeoutError" class="field-error">{{ timeoutError }}</small></label>
         <label class="switch-row align-end"><input v-model="form.enabled" type="checkbox" /><span class="switch"></span><span>启用此服务</span></label>
+        <label class="switch-row field-span"><input v-model="form.allow_private_target" type="checkbox" @change="validate" /><span class="switch"></span><span>允许此服务访问私有网段</span></label>
+        <small class="field-warning field-span">仅放行 RFC1918 / IPv6 ULA 私有网段；localhost、链路本地、元数据及其他非公网目标仍会被拒绝。</small>
         <label class="field field-span"><span>转换规则 JSON <small>留空表示原样透传；仅支持 request_map / response_map 字符串映射</small></span><textarea v-model="form.transform_rule_json" rows="4" placeholder='{"request_map":{"source":"target"}}' @blur="validate" /><small v-if="jsonError" class="field-error">{{ jsonError }}</small></label>
       </div>
       <div class="example-box"><div class="section-label">调用示例</div><pre><code>{{ curlExample }}</code></pre></div>

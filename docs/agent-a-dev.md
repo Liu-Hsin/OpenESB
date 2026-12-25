@@ -111,7 +111,7 @@ internal/syncproxy/            # Agent A 负责
 - 单次请求超时：`min(service.TimeoutMS, cfg.MaxTimeoutMS)`，默认 10s，通过 `context.WithTimeout(r.Context(), ...)` 控制
 - **严格单次调用**：转发失败（超时、连接拒绝、非 2xx）直接返回，不得 for 循环重试
 - 响应体读取上限 `cfg.MaxBodyBytes`（默认 1MB），超限截断并标记 `truncated`
-- **SSRF 防护**：`StrictSSRF` 开启时拒绝 `target_url` 指向私网、localhost、链路本地与元数据地址
+- **SSRF 防护**：`StrictSSRF` 开启时拒绝非公网目标；仅当服务配置 `AllowPrivateTarget` 为 true 时允许 RFC1918 / IPv6 ULA 私有网段，localhost、链路本地与元数据地址始终拒绝
 - 目标返回非 2xx：透传 B 的状态码、响应头、响应体给 A，审计标记 `ESBStatus = "UPSTREAM_ERROR"`
 
 ### 4.4 头部与参数记录（`audit.go`）

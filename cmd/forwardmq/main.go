@@ -19,7 +19,6 @@ import (
 	"github.com/openesb/forwardmq/internal/forwarder"
 	"github.com/openesb/forwardmq/internal/gateway"
 	"github.com/openesb/forwardmq/internal/queue"
-	"github.com/openesb/forwardmq/internal/ssrf"
 	"github.com/openesb/forwardmq/internal/syncproxy"
 )
 
@@ -39,7 +38,6 @@ type appConfig struct {
 	RequestTimeoutMS   int               `yaml:"-"`
 	MaxBodyBytes       int64             `yaml:"-"`
 	ESBStrictSSRF      bool              `yaml:"-"`
-	ESBSSRFAllowlist   ssrf.Allowlist    `yaml:"-"`
 	GlobalQPS          int               `yaml:"fmq_global_qps"`
 	TenantQPS          int               `yaml:"fmq_tenant_qps"`
 	Workers            int               `yaml:"fmq_workers"`
@@ -113,7 +111,6 @@ func run(parent context.Context) error {
 	}, store)
 	proxy := syncproxy.NewHandler(syncproxy.HandlerConfig{
 		StrictSSRF:            cfg.ESBStrictSSRF,
-		SSRFAllowlist:         cfg.ESBSSRFAllowlist,
 		MaxBodyBytes:          cfg.MaxBodyBytes,
 		MaxTimeoutMS:          cfg.RequestTimeoutMS,
 		ConnectTimeout:        3 * time.Second,
@@ -121,7 +118,7 @@ func run(parent context.Context) error {
 	}, configRepo, auditRepo)
 	adminHandler := admin.NewHandler(admin.AdminConfig{
 		WebDir: cfg.WebDir, APIToken: cfg.AdminToken,
-		StrictSSRF: cfg.ESBStrictSSRF, StrictSSRFSet: true, SSRFAllowlist: cfg.ESBSSRFAllowlist,
+		StrictSSRF: cfg.ESBStrictSSRF, StrictSSRFSet: true,
 	}, configRepo, auditRepo, proxy)
 	legacyHandler := ingress.Handler()
 
@@ -320,13 +317,6 @@ func (c *appConfig) applyEnv() error {
 			return fmt.Errorf("invalid ESB_STRICT_SSRF: %w", err)
 		}
 		c.ESBStrictSSRF = parsed
-	}
-	if value, ok := os.LookupEnv("ESB_SSRF_ALLOWLIST"); ok {
-		allowlist, err := ssrf.ParseAllowlist(value)
-		if err != nil {
-			return fmt.Errorf("invalid ESB_SSRF_ALLOWLIST: %w", err)
-		}
-		c.ESBSSRFAllowlist = allowlist
 	}
 	envInt("FMQ_GLOBAL_QPS", &c.GlobalQPS)
 	envInt("FMQ_TENANT_QPS", &c.TenantQPS)

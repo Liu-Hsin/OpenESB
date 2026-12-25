@@ -58,14 +58,14 @@ $env:ESB_ADMIN_TOKEN = "change-me-admin-token"   # 可选，设置后管理 API 
 | `ESB_ADMIN_TOKEN` | 空 | 非空时管理 API 要求 `X-Admin-Token` 或 Bearer Token |
 | `ESB_REQUEST_TIMEOUT_MS` | `10000` | 同步转发默认超时（上限 300000） |
 | `ESB_MAX_BODY_BYTES` | `1048576` | 审计报文记录上限 |
-| `ESB_STRICT_SSRF` | `true` | 是否拦截私网/链路本地目标地址 |
+| `ESB_STRICT_SSRF` | `true` | 是否启用严格 SSRF 防护；开启时私网默认拒绝，可在服务配置中勾选「允许此服务访问私有网段」单独放行 RFC1918 / IPv6 ULA，localhost、链路本地与元数据地址始终拒绝 |
 
 亦支持 `-config config.yaml` 加载旧版 YAML 配置，环境变量优先级更高。完整配置见 `docs/requirements.md` 第 11 节。
 
 ## 快速上手
 
 1. 打开管理界面 → **系统管理**：新增系统，填系统简称 `A` 与系统名称 `A-SYSTEM`，界面自动生成入口 `/Esb/Service/A`
-2. **服务配置**：为该系统新增服务，填服务编号 `SVC_ORDER_CREATE` 与 B 系统接口地址 `https://b.example.com/api/order`
+2. **服务配置**：为该系统新增服务，填服务编号 `SVC_ORDER_CREATE` 与 B 系统接口地址 `https://b.example.com/api/order`。若 B 系统在内网（RFC1918 / IPv6 ULA 私有网段），需勾选「允许此服务访问私有网段」；`localhost`、链路本地与元数据地址无论是否勾选都会被严格 SSRF 拒绝
 3. A 系统带上三个请求头调用入口：
 
 ```bash
