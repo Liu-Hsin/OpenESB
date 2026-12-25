@@ -43,7 +43,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = r.Body.Close()
 	}
 	base := esb.CallLog{
-		RequestID: requestID, SystemName: systemName, ServiceID: serviceID,
+		RequestID: requestID, SystemCode: systemName, ServiceID: serviceID,
 		SrcPath: r.URL.RequestURI(), HTTPMethod: method,
 		ReqHeaders: auditHeaders(r.Header, h.cfg.SensitiveHeaders),
 		ReqParams:  cloneValues(r.URL.Query()),
@@ -91,14 +91,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
-	byName, err := h.cfgRepo.GetSystemByName(r.Context(), systemName)
-	if errors.Is(err, esb.ErrNotFound) || (err == nil && (byName == nil || byName.ID != system.ID)) {
-		base.ErrorMsg = "system name does not match path system"
+	byCode, err := h.cfgRepo.GetSystemByCode(r.Context(), systemName)
+	if errors.Is(err, esb.ErrNotFound) || (err == nil && (byCode == nil || byCode.ID != system.ID)) {
+		base.ErrorMsg = "system header does not match path system"
 		h.reject(w, r, &base, http.StatusForbidden, "ESB_40301", base.ErrorMsg)
 		return
 	}
 	if err != nil {
-		base.ErrorMsg = "load system name: " + err.Error()
+		base.ErrorMsg = "load system by code: " + err.Error()
 		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
@@ -151,7 +151,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	callCtx, cancel := context.WithTimeout(r.Context(), serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
 	response, forwardErr := h.forward(callCtx, service.TargetURL, base.HTTPMethod, r, outboundBody,
-		system.SystemName, serviceID, requestID, service.AllowPrivateTarget)
+		system.SystemCode, serviceID, requestID, service.AllowPrivateTarget)
 	base.DurationMS = time.Since(started).Milliseconds()
 	if forwardErr != nil {
 		base.ESBStatus = "UPSTREAM_ERROR"
@@ -175,7 +175,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.insertAudit(r.Context(), &base)
 		logFields := h.logFields(&base)
 		h.cfg.Logger.Error("upstream request failed", append(logFields, "error", forwardErr)...)
-		recordForward(system.SystemName, serviceID, base.ESBStatus, time.Since(started).Seconds())
+		recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream request failed", requestID)
 		return
 	}
@@ -195,7 +195,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		base.ErrorMsg += "read upstream response: " + bodyErr.Error()
 		h.insertAudit(r.Context(), &base)
 		h.cfg.Logger.Error("upstream response read failed", append(h.logFields(&base), "error", bodyErr)...)
-		recordForward(system.SystemName, serviceID, base.ESBStatus, time.Since(started).Seconds())
+		recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream response could not be read", requestID)
 		return
 	}
@@ -212,7 +212,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			base.ErrorMsg = "transform response: " + err.Error()
 			h.insertAudit(r.Context(), &base)
 			h.cfg.Logger.Error("response transformation failed", append(h.logFields(&base), "error", err)...)
-			recordForward(system.SystemName, serviceID, base.ESBStatus, time.Since(started).Seconds())
+			recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 			writeErrorResponse(w, http.StatusInternalServerError, "ESB_50001", "response transformation failed", requestID)
 			return
 		}
@@ -234,7 +234,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	base.DurationMS = time.Since(started).Milliseconds()
 	h.insertAudit(r.Context(), &base)
-	recordForward(system.SystemName, serviceID, base.ESBStatus, time.Since(started).Seconds())
+	recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 	copyResponse(w, response.Header, response.StatusCode, responseBody, requestID)
 }
 
@@ -270,7 +270,7 @@ func (h *Handler) insertAudit(ctx context.Context, call *esb.CallLog) error {
 }
 
 func (h *Handler) logFields(call *esb.CallLog) []any {
-	return []any{"request_id", call.RequestID, "system_name", call.SystemName, "service_id", call.ServiceID}
+	return []any{"request_id", call.RequestID, "system_code", call.SystemCode, "service_id", call.ServiceID}
 }
 
 func writeErrorResponse(w http.ResponseWriter, status int, code, message, requestID string) {

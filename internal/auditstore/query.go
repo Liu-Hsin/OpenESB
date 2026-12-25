@@ -89,9 +89,9 @@ func buildLogWhere(query esb.LogQuery) (string, []any) {
 		conditions = append(conditions, "created_at <= ?")
 		args = append(args, time.UnixMilli(query.EndTime).UTC())
 	}
-	if query.SystemName != "" {
+	if query.SystemCode != "" {
 		conditions = append(conditions, "system_name = ?")
-		args = append(args, query.SystemName)
+		args = append(args, query.SystemCode)
 	}
 	if query.ServiceID != "" {
 		conditions = append(conditions, "service_id = ?")
@@ -121,7 +121,7 @@ func scanCallLog(row rowScanner) (*esb.CallLog, error) {
 	var reqBody, respBody, errorMsg, retryOf sql.NullString
 	var respStatus sql.NullInt64
 	err := row.Scan(
-		&call.ID, &call.RequestID, &call.SystemName, &call.ServiceID, &call.SrcPath,
+		&call.ID, &call.RequestID, &call.SystemCode, &call.ServiceID, &call.SrcPath,
 		&call.TargetURL, &call.HTTPMethod, &reqHeaders, &reqParams, &reqBody,
 		&respHeaders, &respBody, &respStatus, &call.ESBStatus, &call.DurationMS,
 		&errorMsg, &retryOf, &call.AttemptNo, &call.CreatedAt,

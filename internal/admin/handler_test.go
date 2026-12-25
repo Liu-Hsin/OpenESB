@@ -102,7 +102,7 @@ func TestSystemsCRUDAndAuth(t *testing.T) {
 	}
 
 	request := httptest.NewRequest(http.MethodPost, "/api/systems",
-		strings.NewReader(`{"system_code":"A","system_name":"A-SYSTEM","description":"test","enabled":true}`))
+		strings.NewReader(`{"system_code":"A","description":"test","enabled":true}`))
 	request.Header.Set("X-Admin-Token", "secret")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -264,7 +264,7 @@ func TestLogRetryRejectsSuccessfulCallAndInvalidFilters(t *testing.T) {
 
 func TestJSONBodyLimitAndTrailingValues(t *testing.T) {
 	handler := NewHandler(AdminConfig{}, &mockConfigRepo{}, &mockAuditRepo{}, nil)
-	body := `{"system_code":"A","system_name":"A-SYSTEM","enabled":true,"extra":"` +
+	body := `{"system_code":"A","enabled":true,"extra":"` +
 		strings.Repeat("x", (1<<20)+1) + `"}`
 	large := httptest.NewRecorder()
 	handler.ServeHTTP(large, httptest.NewRequest(http.MethodPost, "/api/systems", strings.NewReader(body)))
@@ -274,7 +274,7 @@ func TestJSONBodyLimitAndTrailingValues(t *testing.T) {
 
 	trailing := httptest.NewRecorder()
 	handler.ServeHTTP(trailing, httptest.NewRequest(http.MethodPost, "/api/systems",
-		strings.NewReader(`{"system_code":"A","system_name":"A-SYSTEM"} {}`)))
+		strings.NewReader(`{"system_code":"A"} {}`)))
 	if trailing.Code != http.StatusBadRequest {
 		t.Fatalf("trailing JSON status=%d, want 400", trailing.Code)
 	}

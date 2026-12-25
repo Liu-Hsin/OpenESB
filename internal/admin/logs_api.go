@@ -38,7 +38,7 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		query := esb.LogQuery{
 			StartTime:  startTime,
 			EndTime:    endTime,
-			SystemName: r.URL.Query().Get("system_name"),
+			SystemCode: r.URL.Query().Get("system_code"),
 			ServiceID:  r.URL.Query().Get("service_id"),
 			RequestID:  r.URL.Query().Get("request_id"),
 			ESBStatus:  r.URL.Query().Get("esb_status"),
