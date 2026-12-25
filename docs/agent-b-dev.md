@@ -1,12 +1,12 @@
-# Agent B 开发文档 · 消费转发与可靠性治理（Go）
+# Agent B 开发文档 · 双库存储与管理 API（Go）
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
-| 目标读者 | Agent B（独立开发，无需等待 Agent A） |
+| 文档版本 | v2.0（取代 v1.0 消费转发与可靠性文档） |
+| 目标读者 | Agent B |
 | 开发语言 | Go 1.22+ |
-| 需求依据 | `docs/requirements.md`（第 4、5.2、6、7、11 节） |
-| 职责范围 | 分区调度、有序位点提交、Worker 池、按 host 连接池、目标隔离与背压、指数退避重试、延迟队列、DLQ、熔断、优雅关闭 |
+| 需求依据 | `docs/requirements.md`（第 5、6.2、7、8、11 节） |
+| 职责范围 | 冻结契约 `pkg/esb`、SQLite 配置库、MySQL 审计库、管理 REST API、手动重试路由、Vue 静态资源托管 |
 
 ---
 
@@ -14,23 +14,58 @@
 
 ### 1.1 你要交付什么
 
-一个可被 `cmd/forwardmq/main.go` 直接装配的消费转发包，仅依赖冻结契约 `contract.QueueStore` 工作，不关心消息如何接入或持久化。
+1. `pkg/esb` 共享契约（三个 Agent 的唯一协作依据，**M1 首先落地**）
+2. SQLite 配置 Repository 与 MySQL 审计 Repository
+3. 管理 REST API（系统/服务 CRUD、日志查询与详情、手动重试）
+4. Vue 构建产物静态托管（由 Go 单端口提供）
 
 ### 1.2 严格禁止（Do NOT）
 
-- 禁止实现 HTTP 接入 API、鉴权、WAL、分区哈希、幂等去重（Agent A 的职责）
-- 禁止修改 `pkg/contract/`（除非收到双方确认的契约变更指令）
-- 禁止写入 `internal/gateway/`、`internal/queue/` 与 `cmd/`
-- 禁止无界 goroutine、无界队列、每次转发新建 `http.Client`、无超时的 HTTP 请求
-- 禁止引入外部中间件依赖；尽量只用标准库
+- 禁止实现同步转发逻辑、头校验、HTTP 转发调用（Agent A 负责）
+- 禁止编写 Vue 前端源码（Agent C 负责）；你只需按 `web/dist` 约定托管构建产物
+- 禁止修改 v1.0 异步基线包（`internal/queue/`、`internal/gateway/`、`internal/forwarder/`、`internal/dispatcher/`、`internal/retry/`、`pkg/contract/`）
+- 禁止修改 `internal/syncproxy/` 与 `web/`
+- 禁止在管理 API 中直接 import Agent A 的包：通过 `admin.Retryer` 接口解耦
 
 ### 1.3 对外暴露的 API（必须严格一致）
 
 ```go
-package forwarder
+package esb  // 冻结契约，Agent B 落地，A/C 只读
 
-func NewForwarder(cfg ForwarderConfig, store contract.QueueStore) *Forwarder
-func (f *Forwarder) Run(ctx context.Context) error
+type ConfigRepo interface {
+    GetSystemByCode(ctx context.Context, code string) (*System, error)
+    GetSystemByName(ctx context.Context, name string) (*System, error)
+    GetService(ctx context.Context, systemID int64, serviceID string) (*Service, error)
+    ListSystems(ctx context.Context) ([]System, error)
+    CreateSystem(ctx context.Context, s *System) error
+    UpdateSystem(ctx context.Context, s *System) error
+    DeleteSystem(ctx context.Context, id int64) error
+    ListServices(ctx context.Context, systemID int64) ([]Service, error)
+    CreateService(ctx context.Context, s *Service) error
+    UpdateService(ctx context.Context, s *Service) error
+    DeleteService(ctx context.Context, id int64) error
+}
+
+type AuditRepo interface {
+    Insert(ctx context.Context, log *CallLog) (int64, error)
+    GetByID(ctx context.Context, id int64) (*CallLog, error)
+    ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error)
+    Query(ctx context.Context, q LogQuery) ([]CallLog, int64, error)
+}
+
+package configstore
+func NewSQLite(cfg SQLiteConfig) (*SQLiteStore, error)
+func (s *SQLiteStore) Close() error   // 实现 esb.ConfigRepo
+
+package auditstore
+func NewMySQL(cfg MySQLConfig) (*MySQLStore, error)
+func (s *MySQLStore) Close() error    // 实现 esb.AuditRepo
+
+package admin
+type Retryer interface {
+    Retry(ctx context.Context, log *esb.CallLog) (*esb.CallLog, error)
+}
+func NewHandler(cfg AdminConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo, retryer Retryer) http.Handler
 ```
 
 ---
@@ -38,235 +73,200 @@ func (f *Forwarder) Run(ctx context.Context) error
 ## 2. 工程结构与文件清单
 
 ```
-pkg/contract/                  # 只读
-  message.go / store.go / errors.go / metrics.go
+pkg/esb/                       # Agent B 落地，三 Agent 冻结
+  types.go                     # System / Service / CallLog / LogQuery
+  repositories.go              # ConfigRepo / AuditRepo
 
-internal/dispatcher/           # Agent B 负责
-  scheduler.go                 # 每分区调度协程，批量 Fetch
-  ordered_commit.go            # 有序位点提交器（防乱序丢消息）
-  config.go
+internal/configstore/          # Agent B
+  sqlite.go                    # SQLite 连接、PRAGMA、建表
+  systems.go                   # 系统 CRUD
+  services.go                  # 服务 CRUD
+  sqlite_test.go
 
-internal/forwarder/            # Agent B 负责
-  forwarder.go                 # Forwarder 结构、Run(ctx)、优雅关闭
-  worker_pool.go               # 固定 Worker 池
-  host_pool.go                 # 按 host 独立 http.Transport + 信号量 + 令牌桶
-  http_client.go               # 单次转发执行、超时三件套、响应体限流
-  config.go
+internal/auditstore/           # Agent B
+  mysql.go                     # MySQL 连接池、建表、健康检查
+  insert.go                    # 审计写入（JSON 头/参数）
+  query.go                     # 分页筛选与详情
+  mysql_test.go
 
-internal/retry/                # Agent B 负责
-  backoff.go                   # 指数退避 + 抖动
-  timing_wheel.go              # 时间轮延迟队列
-  dlq.go                       # 死信判定与 PutDLQ 投递
-  circuit_breaker.go           # 熔断状态机
-  config.go
-
-*_test.go                      # 各包单元测试
+internal/admin/                # Agent B
+  handler.go                   # 路由注册、SPA 静态托管回退
+  systems_api.go               # /api/systems
+  services_api.go              # /api/services
+  logs_api.go                  # /api/logs 与 /api/logs/{id}/retry
+  auth.go                      # 管理接口鉴权（P1）
+  config.go                    # AdminConfig
+  *_test.go
 ```
 
 ---
 
-## 3. 共享契约速查
+## 3. 冻结契约 `pkg/esb` 规格
 
-完整定义见 `docs/requirements.md` 第 4 节。你只调用三个方法：
+```go
+package esb
 
-- `Fetch(ctx, partition, offset, limit)`：从 `offset`（含）起最多 `limit` 条，**不阻塞**，无消息返回空切片
-- `Commit(ctx, partition, offset)`：提交已连续处理到的位点；必须按 offset 升序、连续调用，不得回退
-- `PutDLQ(ctx, msg, reason)`：写入死信分区，返回 DLQ offset
+type System struct {
+    ID          int64  `json:"id"`
+    SystemCode  string `json:"system_code"`
+    SystemName  string `json:"system_name"`
+    Description string `json:"description"`
+    Enabled     bool   `json:"enabled"`
+    CreatedAt   int64  `json:"created_at"`
+    UpdatedAt   int64  `json:"updated_at"`
+}
+
+type Service struct {
+    ID                int64  `json:"id"`
+    SystemID          int64  `json:"system_id"`
+    ServiceID         string `json:"service_id"`
+    ServiceName       string `json:"service_name"`
+    TargetURL         string `json:"target_url"`
+    HTTPMethod        string `json:"http_method"`
+    TimeoutMS         int    `json:"timeout_ms"`
+    TransformRuleJSON string `json:"transform_rule_json"`
+    Enabled           bool   `json:"enabled"`
+    CreatedAt         int64  `json:"created_at"`
+    UpdatedAt         int64  `json:"updated_at"`
+}
+
+type CallLog struct {
+    ID                int64               `json:"id"`
+    RequestID         string              `json:"request_id"`
+    SystemName        string              `json:"system_name"`
+    ServiceID         string              `json:"service_id"`
+    SrcPath           string              `json:"src_path"`
+    TargetURL         string              `json:"target_url"`
+    HTTPMethod        string              `json:"http_method"`
+    ReqHeaders        map[string]string   `json:"req_headers_json"`
+    ReqParams         map[string][]string `json:"req_params_json"`
+    ReqBody           string              `json:"req_body"`
+    RespHeaders       map[string]string   `json:"resp_headers_json"`
+    RespBody          string              `json:"resp_body"`
+    RespStatus        int                 `json:"resp_status"`
+    ESBStatus         string              `json:"esb_status"`
+    DurationMS        int64               `json:"duration_ms"`
+    ErrorMsg          string              `json:"error_msg"`
+    RetryOfRequestID  string              `json:"retry_of_request_id"`
+    AttemptNo         int                 `json:"attempt_no"`
+    CreatedAt         int64               `json:"created_at"`
+}
+
+type LogQuery struct {
+    StartTime  int64
+    EndTime    int64
+    SystemName string
+    ServiceID  string
+    RequestID  string
+    ESBStatus  string
+    Page       int
+    PageSize   int
+}
+```
+
+> 该契约在 M1 完成后冻结，Agent A、C 只读；任何变更须三方确认。
 
 ---
 
 ## 4. 详细设计
 
-### 4.1 有序位点提交（`ordered_commit.go`）—— 最关键的正确性保证
+### 4.1 SQLite 配置库（`configstore`）
 
-同分区的消息会被并发转发，完成顺序可能乱序。**绝不能让先完成的高 offset 消息直接 Commit**，否则中间未完成的消息在重启后会被跳过。
+- 驱动：`modernc.org/sqlite`（纯 Go，无需 CGO/GCC）
+- 连接参数：`PRAGMA journal_mode=WAL`、`PRAGMA busy_timeout=5000`、`PRAGMA foreign_keys=ON`
+- 启动自动执行 `CREATE TABLE IF NOT EXISTS`，DDL 见 `docs/requirements.md` 第 5.1 节
+- CRUD 要点：
+  - `CreateSystem` / `CreateService` 捕获唯一键冲突，返回 `ErrDuplicate`
+  - `GetService` 通过 `JOIN sys_system` 或先用 `systemID` 查询，确保服务归属正确
+  - 每次查询直读数据库，**配置热生效，不做进程内缓存**（或缓存带版本号并在写操作后立即失效）
+  - `DeleteSystem` 有服务引用时拒绝删除或级联策略需明确（建议：有启用服务时返回 409）
 
-实现每分区一个 `OrderedCommitter`：
+### 4.2 MySQL 审计库（`auditstore`）
 
-```go
-type OrderedCommitter struct {
-    store      contract.QueueStore
-    partition  int32
-    mu         sync.Mutex
-    next       int64            // 下一个可提交的 offset，初始为 Fetch 的首条 offset
-    pending    map[int64]bool   // 已处理完成但等待前序完成的 offset
-    inflight   int64            // 当前在途数量
-}
-```
+- 驱动：`github.com/go-sql-driver/mysql`（纯 Go）
+- 连接池：`SetMaxOpenConns(32)`、`SetMaxIdleConns(16)`、`SetConnMaxLifetime(30m)`；启动时 `Ping` 校验连通性
+- 启动自动执行 `CREATE TABLE IF NOT EXISTS esb_call_log`，DDL 见 `docs/requirements.md` 第 5.2 节
+- `Insert`：将 `ReqHeaders`、`RespHeaders`、`ReqParams` 用 `json.Marshal` 序列化后写入对应 JSON 列；`CreatedAt` 用 `time.Now()` 写入 `DATETIME(3)`
+- `ExistsSuccessfulRequest`：按 `request_id` 且 `esb_status = 'OK'` 查询，供 Agent A 做防重放
+- `Query`：动态拼接 WHERE 条件（全部参数化，禁止字符串拼接 SQL），`Page`/`PageSize` 默认值 1 / 20，上限 100；返回记录与总数
 
-算法：
-1. `Track(offset)`：调度器分发消息前调用，`inflight++`
-2. `Done(offset, success bool)`：
-   - 若 `success == false` 且消息已转入重试或 DLQ，仍视为「本轮处理完成」，可推进位点（因为消息已由延迟队列或 DLQ 另行保管）
-   - 加锁，将 `offset` 记入 `pending`
-   - `for pending[next] { delete(pending, next); next++; 需要提交的位点 = next - 1 }`
-   - 解锁后调用 `store.Commit(ctx, partition, 位点)`；提交失败需重试直至成功或上下文取消
-   - `inflight--`
-3. 位点提交失败时禁止跳过，需持续重试并告警
+### 4.3 管理 REST API（`admin`）
 
-### 4.2 分区调度器（`scheduler.go`）
+| 方法 | 路径 | 请求/响应 |
+|---|---|---|
+| GET | `/api/systems` | 返回 `{"items":[...]}` |
+| POST | `/api/systems` | body `System`（不含 id），返回新对象 `201`；唯一键冲突 409 |
+| PUT | `/api/systems/{id}` | body `System`，返回更新后对象 |
+| DELETE | `/api/systems/{id}` | 204；有服务引用返回 409 |
+| GET | `/api/services?system_id=` | 返回 `{"items":[...]}` |
+| POST | `/api/services` | body `Service`，校验 `target_url` 与 `transform_rule_json` 合法性，返回 201 |
+| PUT | `/api/services/{id}` | 更新服务 |
+| DELETE | `/api/services/{id}` | 204 |
+| GET | `/api/logs?start_time=&end_time=&system_name=&service_id=&request_id=&esb_status=&page=&page_size=` | 返回 `{"items":[...],"total":N}` |
+| GET | `/api/logs/{id}` | 返回完整 `CallLog`（含 JSON 头与报文） |
+| POST | `/api/logs/{id}/retry` | 查原记录 → 调用 `retryer.Retry(ctx, log)` → 返回新 `CallLog` `201` |
 
-- 每个分区启动 1 个 goroutine，维护 `cursor`（本分区下一个待拉取 offset）
-- 循环：`Fetch(ctx, partition, cursor, 100)` → 对每条消息调用 `committer.Track(offset)` → 投入 Worker 池（或延迟队列）→ `cursor += len(msgs)`
-- 无消息时 `time.Sleep(10ms)`（退避至 50ms 上限），收到 `ctx.Done()` 时退出
-- **防重复拉取**：`ctx` 取消时不再 Fetch；已 Fetch 的消息必须全部完成并推进位点后才算退出完成
-- 每分区在途上限（如 512），避免单分区塞满 Worker 池导致其他分区饥饿
+**校验**：`target_url` 必须 http/https 且 Host 非空；`StrictSSRF` 开启时拒绝私网/链路本地地址；`transform_rule_json` 非空时须为合法 JSON。
 
-### 4.3 Worker 池（`worker_pool.go`）
+### 4.4 Vue 静态托管（`handler.go`）
 
-- 固定 `Workers`（默认 256）个 goroutine，消费有界任务 channel（容量 = Workers × 2）
-- 任务结构：`type task struct { msg *contract.Message; committer *OrderedCommitter }`
-- `Submit` 在池满时阻塞（由调度器背压），**禁止动态扩容 goroutine**
-- 每个 Worker 执行 `http_client.go` 的转发，然后调用 `committer.Done(msg.Offset, ok)`
+- 静态根目录由 `AdminConfig.WebDir` 指定（默认 `./web/dist`）
+- 路由分发顺序：
+  1. `/api/...` → 管理 API
+  2. `/healthz` → 返回 SQLite/MySQL 连通状态（任一不可用 503）
+  3. `/Esb/Service/...` → 由主程序先路由给 Agent A，不进入 admin handler
+  4. 其余路径 → 先尝试 `WebDir` 下的静态文件（防目录穿越），不存在则回退 `index.html`（SPA 路由）
 
-### 4.4 按 host 连接池与隔离（`host_pool.go`）
+### 4.5 管理接口鉴权（P1）
 
-```go
-type hostClient struct {
-    transport  *http.Transport
-    semaphore  chan struct{}   // 容量 = HostConcurrency
-    limiter    *TokenBucket    // 速率 = HostQPS
-    breaker    *CircuitBreaker
-    lastUsed   atomic.Int64
-}
-```
-
-- 使用 `sync.RWMutex + map[string]*hostClient` 缓存，key 为 `url.Parse(target).Host`（含端口）
-- 每个 `http.Transport` 独立配置：
-  - `MaxIdleConnsPerHost = HostConcurrency`
-  - `MaxConnsPerHost = HostConcurrency`
-  - `IdleConnTimeout = 90s`
-  - `DialContext` 使用 `net.Dialer{Timeout: ConnectTimeout}`
-- 定时清理（每 5 分钟）超过 10 分钟未使用的 hostClient，调用 `CloseIdleConnections()`
-- 转发前顺序获取：`breaker.Allow()` → `limiter.Allow()`（阻塞等待或退避）→ `semaphore <- struct{}{}`；释放顺序相反，必须使用 `defer`
-- **隔离保证**：某 host 的 semaphore 或 breaker 耗尽，只阻塞该 host 的任务，不影响其他 host 的 Worker
-
-### 4.5 单次转发执行（`http_client.go`）
-
-1. 构造 `http.Request`，设置 `context.WithTimeout(ctx, TotalTimeout)`
-2. 透传 `Message.Headers` 白名单字段 + `X-Trace-Id` + `X-Message-Id` + `X-Attempt`
-3. 若 `Message.Body != nil` 使用 `bytes.NewReader(msg.Body)`
-4. 使用 `http.Client{Transport: hostClient.transport, Timeout: TotalTimeout}` 发起请求
-5. 响应头超时由 `Transport.ResponseHeaderTimeout` 控制
-6. 使用 `io.LimitReader(resp.Body, MaxResponseBytes+1)` 读取并立即 `Close()`，超限判定为失败
-7. 判定：
-   - `200 <= status < 300` → 成功
-   - `408`、`429`、`5xx`、网络/超时错误 → 可重试失败
-   - 其他 `4xx` → 不可重试失败（直接进 DLQ）
-
-### 4.6 指数退避与时间轮（`backoff.go` / `timing_wheel.go`）
-
-- 退避公式：`delay = min(BaseDelay << attempt, MaxDelay)`，再乘以 `1 + rand.Float64()*0.2` 抖动；`BaseDelay=1s`、`MaxDelay=60s`
-- 时间轮：60 个槽 × 1s 粒度，环形指针每秒推进一格；每个槽是 `[]*contract.Message` 切片
-- 到期消息重新提交给 Worker 池（不重新走调度器 Fetch，避免 offset 混乱），`Attempt` 已在投递前 +1
-- 时间轮使用单 goroutine 驱动，槽访问加锁；进程关闭时把未到期消息持久化回 `PutDLQ` 或打告警日志（本版本选择写入 DLQ，附 reason `shutdown_pending_retry`，避免重启丢失）
-
-### 4.7 死信判定与投递（`dlq.go`）
-
-满足任一条件调用 `store.PutDLQ(ctx, msg, reason)`：
-- `msg.Attempt >= msg.MaxAttempts`（`reason = "max_attempts_exceeded"`）
-- 不可重试的 4xx（`reason = "non_retryable_4xx"`）
-- 目标 URL 解析失败（`reason = "invalid_target_url"`）
-
-随后调用 `committer.Done(msg.Offset, true)` 推进位点，保证 DLQ 已落盘才提交原位点。
-
-### 4.8 熔断状态机（`circuit_breaker.go`）
-
-| 状态 | 行为 |
-|---|---|
-| Closed | 滑动窗口 10s 统计成功/失败；样本 ≥ 10 且错误率 > 50% → Open |
-| Open | 直接拒绝，冷却 30s；到期 → HalfOpen |
-| HalfOpen | 放行最多 3 个探测请求；全部成功 → Closed；任一失败 → Open 并重置冷却 |
-
-状态转换加锁保护，记录 `fmq_circuit_state{target}` 指标（可选）。
-
-### 4.9 Run(ctx) 与优雅关闭（`forwarder.go`）
-
-启动顺序：
-1. 初始化 store 依赖、hostPool、retry 时间轮、workerPool、各分区调度器
-2. 启动所有 goroutine，用 `errgroup` 或 `sync.WaitGroup` 管理
-3. 阻塞等待 `ctx.Done()`
-
-关闭顺序（严格按序）：
-1. 停止所有分区调度器，不再 `Fetch` 新消息
-2. 等待 Worker 池排空在途转发（超时 30s 后强制取消）
-3. 停止时间轮，未到期重试消息写入 DLQ（`shutdown_pending_retry`）
-4. 等待所有 `Commit` 完成
-5. 关闭 hostPool 空闲连接，返回
+- `AdminConfig.APIToken` 非空时，管理 API 要求 `X-Admin-Token` 或 `Authorization: Bearer <token>`，使用 `subtle.ConstantTimeCompare`
+- 转发入口 `/Esb/Service/...` 不受管理鉴权影响
 
 ---
 
 ## 5. 配置项
 
 ```go
-type ForwarderConfig struct {
-    Workers           int           // 256
-    FetchBatch        int           // 100
-    FetchIntervalMS   int           // 10
-    MaxFetchIntervalMS int          // 50
-    PartitionInflight int           // 512
-    HostConcurrency   int           // 32
-    HostQPS           int           // 100
-    ConnectTimeout    time.Duration // 3s
-    ResponseHeaderTimeout time.Duration // 5s
-    TotalTimeout      time.Duration // 10s
-    MaxResponseBytes  int64         // 1 << 20
-    BaseDelay         time.Duration // 1s
-    MaxDelay          time.Duration // 60s
-    CircuitWindow     time.Duration // 10s
-    CircuitErrorRate  float64       // 0.5
-    CircuitMinSamples int           // 10
-    CircuitCooldown   time.Duration // 30s
-    ShutdownTimeout   time.Duration // 30s
+type SQLiteConfig struct {
+    Path string // ./data/esb_config.db
+}
+
+type MySQLConfig struct {
+    DSN          string // 必填
+    MaxOpenConns int    // 32
+    MaxIdleConns int    // 16
+}
+
+type AdminConfig struct {
+    WebDir     string // ./web/dist
+    APIToken   string // 可选，非空时启用管理鉴权
+    StrictSSRF bool   // true
 }
 ```
 
 ---
 
-## 6. 可观测实现
-
-- 使用 `log/slog` 输出 JSON 日志，必含 `ts`、`level`、`msg`、`trace_id`（从 `Message.Headers["X-Trace-Id"]` 读取）
-- 必须上报共享指标：`fmq_forward_total{target,code}`、`fmq_forward_duration_seconds{target}`、`fmq_retry_total{target}`、`fmq_dlq_total{reason}`
-- `code` 标签取值：`2xx`、`4xx`、`5xx`、`timeout`、`circuit_open`
-
----
-
-## 7. 测试计划
-
-### 7.1 单元测试（必须全部通过）
+## 6. 测试计划
 
 | 测试文件 | 用例 |
 |---|---|
-| `ordered_commit_test.go` | 顺序完成、乱序完成不跳位点、重复 offset 幂等、Commit 失败重试 |
-| `backoff_test.go` | 退避上限、抖动范围、attempt 递增 |
-| `timing_wheel_test.go` | 到期触发、多槽轮转、关闭排空 |
-| `circuit_breaker_test.go` | Closed→Open→HalfOpen→Closed、探测失败续冻、并发安全 |
-| `host_pool_test.go` | 同 host 复用 Transport、不同 host 隔离、信号量限流、空闲清理 |
-| `http_client_test.go` | 2xx 成功、5xx 可重试、400 不可重试、超时、超大响应体 |
-| `forwarder_test.go` | 用 mock `QueueStore` 跑通完整链路、优雅关闭 |
+| `sqlite_test.go` | 建表、系统/服务 CRUD、唯一键冲突、启停、热生效、外键与删除保护 |
+| `mysql_test.go` | 建表、Insert 后 JSON 列可解析、ExistsSuccessfulRequest、Query 分页与多条件筛选、SQL 注入参数化 |
+| `systems_api_test.go` | 列表、新增、编辑、删除、409 冲突 |
+| `services_api_test.go` | 按系统筛选、URL 校验、转换规则 JSON 校验 |
+| `logs_api_test.go` | 分页筛选、详情、mock Retryer 验证重试路由 |
+| `handler_test.go` | 静态文件服务、SPA 回退、目录穿越防护、管理鉴权 |
 
-### 7.2 故障注入测试（使用 `httptest.Server`）
-
-1. 下游返回 200：验证 `Commit` 位点正确推进
-2. 下游前 2 次 500、第 3 次 200：验证按退避重试后成功，消息不丢
-3. 下游持续 500：验证达到 `MaxAttempts` 后进入 DLQ 且原位点推进
-4. 下游 A 睡眠 5s、下游 B 立即 200：验证 B 不被 A 阻塞
-5. 下游持续 5xx 触发熔断：验证冷却期内直接拒绝，半开后恢复
-6. 关闭 `Forwarder.Run` 的 ctx：验证在途请求完成后才退出，无 goroutine 泄漏
-
-### 7.3 性能基线
-
-本地 `httptest` / 高性能 mock 下游下验证转发 ≥ 5,000 QPS、P99 ≤ 50ms，并用 `go test -race` 与 `pprof` 检查数据竞争与内存泄漏。
+> MySQL 相关测试可使用 `sqlmock` 或本地 MySQL 实例；无实例时以 `sqlmock` 保证单元测试可运行。
 
 ---
 
-## 8. 验收标准（Done 定义）
+## 7. 验收标准（Done 定义）
 
-- [ ] `pkg/contract` 未做任何修改
-- [ ] `NewForwarder` / `Run(ctx)` 签名完全一致，仅依赖 `contract.QueueStore`
-- [ ] `go test -race ./internal/dispatcher/... ./internal/forwarder/... ./internal/retry/...` 全绿
-- [ ] 有序位点提交、6 项故障注入测试全部通过
-- [ ] 性能基线达标，无 goroutine 泄漏
-- [ ] 提供一份简短自检报告：暴露的符号、配置说明、已知限制
+- [ ] `pkg/esb` 在 M1 落地并保持冻结，三方无异议
+- [ ] `NewSQLite` / `NewMySQL` / `NewHandler` 签名完全一致
+- [ ] SQLite 与 MySQL 建表脚本可执行，Repository 接口全部实现
+- [ ] 管理 API 与静态托管测试全绿，`go test -race ./...`、`go vet ./...` 通过
+- [ ] 自检报告：暴露符号、DDL 说明、配置项、已知限制
 
-> 完成后不要修改 `cmd/`、`pkg/contract/` 或 Agent A 的目录；装配由集成阶段完成。
+> 完成后不要修改 `cmd/`、`internal/syncproxy/`、`web/` 或 v1.0 基线包；装配由集成阶段完成。

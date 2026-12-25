@@ -1,317 +1,282 @@
-# 接口转发型高并发消息队列 · 完整需求文档
+# OpenESB · 配置驱动同步服务总线 · 完整需求文档
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
-| 创建日期 | 2026-12-24 |
-| 状态 | 评审通过，可分发开发 |
-| 读者 | 项目负责人、Agent A、Agent B、测试与运维 |
-| 开发语言 | Go 1.22+ |
-| 关联文档 | `docs/agent-a-dev.md`、`docs/agent-b-dev.md` |
+| 文档版本 | v2.0（取代 v1.0 异步转发队列方案） |
+| 修订日期 | 2026-12-25 |
+| 状态 | 需求定稿，可分发开发 |
+| 读者 | 项目负责人、Agent A、Agent B、Agent C、测试与运维 |
+| 后端语言 | Go 1.22+ |
+| 前端框架 | Vue 3 + Vite，构建产物由 Go 服务托管 |
+| 关联文档 | `docs/agent-a-dev.md`、`docs/agent-b-dev.md`、`docs/agent-c-dev.md` |
 
 ---
 
 ## 1. 项目概述
 
-### 1.1 背景与产品定位
+### 1.1 定位
 
-本系统是一套**面向 HTTP 接口转发场景的高并发消息队列服务**。上游业务系统将需要投递到第三方或内部 HTTP 接口的请求作为消息写入队列，系统负责持久化、排队、受控并发转发、失败重试与死信兜底。
+OpenESB 是一套**配置驱动的企业级同步服务转发总线**。运维人员通过前端维护界面登记「系统简称、接口编号/服务名称、目标系统接口地址」，总线为调用方生成统一入口；调用方携带系统名与服务编号访问入口，总线完成归属校验、路由查表、可选报文转换后，同步调用目标系统并**将目标响应原样回传调用方**。
 
-它不同于通用消息中间件（Kafka / RabbitMQ）：通用中间件只保证「消息送到消费者」，而本系统**直接承担 HTTP 转发职责**，因此必须处理下游接口的慢响应、抖动、限流、不可用、SSRF 等实际问题。
+### 1.2 与 v1.0 的根本差异
 
-### 1.2 核心目标
+| 维度 | v1.0（旧） | v2.0（本版） |
+|---|---|---|
+| 转发语义 | 异步入队，返回 202，不回传下游响应 | **同步代理，B 的响应原路返回 A** |
+| 路由依据 | 按目标 host 哈希分区 | **前端配置台账 + 请求头校验** |
+| 配置来源 | 静态 YAML / 环境变量 | **SQLite 配置库 + 前端维护** |
+| 审计 | 无 | **MySQL 全量记录头、参数、报文、状态、耗时** |
+| 重试 | 指数退避自动重试 + DLQ | **系统不自动重试，运维手动点击重试** |
+| 队列 | 主链路核心 | **降级为可选异步模式与调用留痕** |
+| 前端 | 无 | **Vue 3 管理界面，由 Go 托管** |
 
-1. **高吞吐**：单机写入 ≥ 10,000 QPS，转发吞吐 ≥ 5,000 QPS（下游健康、本地回环测试基线）
-2. **不丢消息**：At-least-once 投递语义，进程重启后可从持久化位点恢复
-3. **不拖垮下游**：按目标域名隔离连接池与并发上限，配合限流、熔断、背压
-4. **可并行开发**：职责边界与共享契约冻结，两名开发者 / 两个 Agent 可独立开工并直接装配
+### 1.3 核心目标
 
-### 1.3 术语表
+1. **零代码接入**：新增 A→B 转发只需前端配置，无需改代码或重启
+2. **安全可控**：系统名与服务编号强校验，拒绝越权与错配调用
+3. **全程可追溯**：每一次调用的请求头、请求参数、请求报文、响应头、响应报文均落库
+4. **故障可恢复**：失败不自动重试，运维在界面上一键重放原始请求
+
+### 1.4 术语表
 
 | 术语 | 定义 |
 |---|---|
-| 消息（Message） | 一次待转发的 HTTP 请求描述，含目标 URL、方法、头、体、投递元数据 |
-| 分区（Partition） | 队列的逻辑分片，按目标 host 哈希分配；分区内有序、分区间并行 |
-| 位点（Offset） | 分区内单调递增的消息序号，从 0 开始 |
-| WAL | Write-Ahead Log，消息落盘前必须先顺序写入的日志 |
-| 组提交（Group Commit） | 将多个并发写请求合并为一次 fsync，降低磁盘 IOPS 消耗 |
-| DLQ | Dead Letter Queue，超过最大重试次数后的死信队列 |
-| 背压（Backpressure） | 队列水位过高时主动限制或拒绝生产，保护系统不 OOM |
+| 系统简称（`system_code`） | 生成入口路径的短名，如 `A`，对应 `/Esb/Service/A` |
+| 系统名称（`system_name`） | 请求头 `X-ESB-System-Name` 的值，与配置台账中的系统绑定 |
+| 服务编号（`service_id`） | 接口编号或接口服务名称，由请求头传递，作为路由主键之一 |
+| 请求标识（`request_id`） | 请求头 `X-ESB-Request-Id` 的值，全链路唯一标识与审计主键 |
+| 统一入口 | `/Esb/Service/{system_code}`，A 系统唯一需要知道的地址 |
+| 目标地址（`target_url`） | 配置台账中登记的 B 系统接口完整 URL |
+| 手动重试 | 运维在前端对失败记录点击「重试」，复用原始请求重放并生成新审计记录 |
 
 ---
 
-## 2. 业务范围与使用场景
+## 2. 业务流程
 
-### 2.1 典型场景
-
-- Webhook 事件推送（订单、支付、物流状态回调）
-- 第三方 API 异步调用（短信、邮件、风控、数据同步）
-- 内部微服务间的异步 HTTP 通知
-- 需要削峰填谷的接口调用（上游突发流量，下游能力有限）
-
-### 2.2 用户角色
-
-| 角色 | 操作 |
-|---|---|
-| 生产者服务 | 调用 `POST /v1/messages` 提交转发任务 |
-| 平台运维 | 查看健康检查、监控指标、队列水位、DLQ 告警 |
-| 开发者 | 按本文档契约接入或二次开发 |
-
-### 2.3 端到端流程
+### 2.1 端到端流程
 
 ```
-生产者 → [接入鉴权/限流/幂等] → [分区路由] → [WAL 顺序写] → [有界内存队列]
-                                                              ↓
-目标接口 ← [HTTP 连接池转发] ← [Worker 池] ← [调度器按分区拉取]
-              ↓ 失败
-        [指数退避延迟队列] → 重试；超限 → [DLQ]
-              ↓ 成功
-        [提交位点] → [WAL 分段回收]
+A 系统
+  │  POST /Esb/Service/A
+  │  X-ESB-System-Name: A-SYSTEM
+  │  X-ESB-Request-Id:  req-20261225-0001
+  │  Service-Id:        SVC_ORDER_CREATE
+  ▼
+OpenESB 同步引擎
+  1. 校验必填头，request_id 唯一性检查
+  2. 校验 X-ESB-System-Name + Service-Id 在台账中配对且归属正确
+  3. 校验路径 system_code 与该系统绑定关系
+  4. 查 target_url；若配置了转换规则则执行可选转换
+  5. 同步调用 B 系统，透传允许的头部与全部请求参数/报文
+  6. 记录完整请求/响应到 MySQL 审计表
+  7. 将 B 的响应状态码、响应头、响应体原路返回 A
+  ▼
+B 系统
 ```
+
+### 2.2 关键约束
+
+- **同步语义**：主链路不经过 WAL 队列，A 必须等待 B 的响应返回（受总超时约束）
+- **不自动重试**：B 返回错误、超时或网络失败时，OpenESB 直接把结果记录并回传 A，不发起二次调用
+- **手动重试**：运维在前端点击重试，系统读取原审计记录的请求头/参数/报文，生成新的 `X-ESB-Request-Id`，重新走同步链路，并以 `retry_of_request_id` 关联原记录、递增 `attempt_no`
 
 ---
 
-## 3. 总体架构
+## 3. 请求头契约与校验规则
 
-### 3.1 分层设计
+### 3.1 入站请求头
+
+| 头字段 | 必填 | 说明 |
+|---|---|---|
+| `X-ESB-System-Name` | 是 | 调用方系统名称；与配置台账 `sys_system.system_name` 匹配 |
+| `X-ESB-Request-Id` | 是 | 接口唯一标识，用于全链路追踪与审计主键 |
+| `Service-Id` | 是 | 接口编号或服务名称；亦兼容 `X-ESB-Service-Id` 头（二选一，同时存在且不一致时拒绝） |
+| `Content-Type` | 视请求体 | 原样透传至 B 系统 |
+| 其他自定义头 | 否 | 按白名单/黑名单策略透传，见 3.4 |
+
+### 3.2 校验规则（全部通过才允许转发）
+
+1. `X-ESB-System-Name`、`Service-Id`、`X-ESB-Request-Id` 非空
+2. 路径 `/Esb/Service/{system_code}` 中的 `system_code` 在 `sys_system` 中存在且启用
+3. `X-ESB-System-Name` 对应的系统与路径 `system_code` 指向同一系统（或存在明确的系统别名映射）
+4. `(system_id, service_id)` 在 `sys_service` 中存在、启用且 `target_url` 非空
+5. 若 `X-ESB-Request-Id` 已存在于审计表且状态为成功，拒绝重复提交（防重放；手动重试走独立入口不受此限）
+
+### 3.3 校验失败响应
+
+| 场景 | HTTP 状态码 | 错误码 |
+|---|---|---|
+| 缺少必填头 | 400 | `ESB_40001` |
+| 系统名与服务编号不匹配 / 不属于该系统 | 403 | `ESB_40301` |
+| 服务未配置或已停用 | 404 | `ESB_40401` |
+| 请求标识重复 | 409 | `ESB_40901` |
+| 目标地址不可达 / 超时 | 502 | `ESB_50201` |
+| 目标返回非 2xx | 透传 B 的状态码与响应体 | — |
+
+### 3.4 头部透传策略
+
+- 透传：业务自定义头、`Content-Type`、`Accept`、`Authorization`（可配置）
+- 不透传：`Host`、`Content-Length`、`Connection`、`Transfer-Encoding`、`X-ESB-*`（由总线重新生成）
+- 出站追加：`X-ESB-Request-Id`、`X-ESB-System-Name`、`Service-Id`
+
+---
+
+## 4. 总体架构
 
 | 层 | 归属 | 职责 |
 |---|---|---|
-| 接入层 | Agent A | HTTP API、鉴权签名、生产者限流、幂等去重、分区路由 |
-| 存储层 | Agent A | 有界环形队列、WAL 组提交、位点管理、分段回收、DLQ 存储 |
-| 调度层 | Agent B | 分区拉取调度、延迟队列、有序位点提交 |
-| 转发层 | Agent B | Worker 池、按 host 连接池、超时控制、目标隔离与背压 |
-| 可靠性层 | Agent B | 指数退避重试、DLQ 投递、熔断状态机 |
-| 可观测层 | 双方 | 结构化日志、traceID、Prometheus 指标、健康检查 |
+| 统一转发入口 | Agent A | `/Esb/Service/{system_code}` 路由、头校验、归属校验、查表 |
+| 同步转发引擎 | Agent A | 可选转换 Filter、HTTP 客户端池、同步调用 B、响应回传、审计写入 |
+| 配置与审计存储 | Agent B | SQLite 配置库、MySQL 审计库、Repository 接口、管理 REST API |
+| Vue 管理界面 | Agent C | 系统配置、服务配置、调用日志查询与详情、手动重试、仪表盘 |
+| 静态资源托管 | Agent B / 主程序 | Go 托管 Vue 构建产物，单端口提供 API 与前端 |
+| 可选异步与留痕 | 既有基线 | 保留现有 WAL 队列模块，作为可选异步模式与审计缓冲，不参与同步主链路 |
 
-### 3.2 部署形态与演进
-
-- **第一阶段（本版本）**：单机单进程，`cmd/forwardmq/main.go` 统一装配 Agent A 与 Agent B 的 `internal` 包，二者通过内存态 `QueueStore` 接口直连，不引入任何外部中间件
-- **第二阶段（预留）**：将 `QueueStore` 替换为 gRPC 实现，接入与转发独立部署
-- **第三阶段（预留）**：分区副本 + Raft 选主 + 消费者组 + Helm/K8s 部署
-
-### 3.3 并发模型
-
-| 角色 | 数量 | 职责 |
-|---|---|---|
-| 网络 I/O 线程（goroutine） | 每连接 1 个，由 net/http 管理 | 非阻塞读写请求，不执行阻塞转发 |
-| 持久化线程 | 每分区 1 个 writer | 顺序写 WAL + 组提交，杜绝并发写盘 |
-| 调度协程 | 每分区 1 个 | 按位点拉取批量消息并分发给 Worker |
-| 转发 Worker | 固定池（默认 256） | 执行 HTTP 转发，受每 host 信号量约束 |
-| 延迟队列协程 | 1 个 | 时间轮驱动重试消息到期重投 |
-
-**核心原则**：高并发靠非阻塞 I/O + 有限 Worker + 连接池复用，禁止无界 goroutine、无界队列、每次请求新建 `http.Client`。
+**部署形态**：Go 单进程同时提供转发入口、管理 API 与 Vue 静态页面；SQLite 文件随服务部署，MySQL 独立部署。
 
 ---
 
-## 4. 共享契约（冻结，双方共同维护）
+## 5. 数据模型
 
-> 本节为两个 Agent 的唯一协作依据，定义在 `pkg/contract/` 中。任何字段或接口变更必须双方确认，禁止单方面修改。
+### 5.1 SQLite · 配置库（`esb_config.db`）
 
-### 4.1 目录归属
+```sql
+CREATE TABLE sys_system (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    system_code   TEXT NOT NULL UNIQUE,      -- 系统简称，如 A，用于 /Esb/Service/A
+    system_name   TEXT NOT NULL UNIQUE,      -- X-ESB-System-Name
+    description   TEXT NOT NULL DEFAULT '',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER NOT NULL,          -- unix ms
+    updated_at    INTEGER NOT NULL
+);
 
-| 路径 | 归属 | 说明 |
-|---|---|---|
-| `pkg/contract/` | 共同 | 冻结契约：类型、接口、错误码、指标常量 |
-| `internal/gateway/` | Agent A | HTTP 接入、鉴权、限流、幂等 |
-| `internal/queue/` | Agent A | 分区、环形队列、WAL、位点、DLQ 存储 |
-| `internal/dispatcher/` | Agent B | 分区调度、有序位点提交 |
-| `internal/forwarder/` | Agent B | Worker 池、按 host 连接池、限流熔断 |
-| `internal/retry/` | Agent B | 指数退避、时间轮延迟队列、DLQ 投递 |
-| `cmd/forwardmq/` | 主程序装配 | 由项目负责人或双方在集成阶段完成 |
-
-### 4.2 核心数据结构
-
-```go
-package contract
-
-type Message struct {
-    ID             string            // 全局唯一，UUIDv7
-    IdempotencyKey string            // 幂等键，可为空
-    Partition      int32             // 分区号
-    Offset         int64             // 分区内单调递增，从 0 开始
-    TargetURL      string            // 目标接口地址
-    Method         string            // GET/POST/PUT/DELETE/PATCH
-    Headers        map[string]string // 白名单透传请求头
-    Body           []byte
-    CreatedAt      int64             // unix ms
-    Attempt        int32             // 已投递次数，首次入队为 0
-    NextRetryAt    int64             // 0 表示立即投递，否则为 unix ms
-    MaxAttempts    int32             // 最大投递次数，默认 5
-}
+CREATE TABLE sys_service (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    system_id           INTEGER NOT NULL REFERENCES sys_system(id),
+    service_id          TEXT NOT NULL,       -- 接口编号/服务名称
+    service_name        TEXT NOT NULL DEFAULT '',
+    target_url          TEXT NOT NULL,
+    http_method         TEXT NOT NULL DEFAULT 'POST',
+    timeout_ms          INTEGER NOT NULL DEFAULT 10000,
+    transform_rule_json TEXT NOT NULL DEFAULT '',  -- 可选转换规则 JSON，空表示直通
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    UNIQUE(system_id, service_id)
+);
 ```
 
-### 4.3 共享接口
+### 5.2 MySQL · 审计库（`esb_call_log`）
 
-```go
-package contract
-
-import "context"
-
-type QueueStore interface {
-    // Enqueue 持久化并入队一条消息，返回分区内 offset。
-    // 队列满返回 ErrQueueFull；WAL 写失败返回 ErrStorage。
-    Enqueue(ctx context.Context, msg *Message) (offset int64, err error)
-
-    // Fetch 从指定分区的 offset 开始拉取最多 limit 条消息（含该 offset）。
-    // 无消息时返回空切片且不阻塞。
-    Fetch(ctx context.Context, partition int32, offset int64, limit int) ([]*Message, error)
-
-    // Commit 提交指定分区已连续处理完成的位点（该 offset 本身已处理）。
-    // 必须持久化 checkpoint，并保证单调不回退。
-    Commit(ctx context.Context, partition int32, offset int64) error
-
-    // PutDLQ 将死信消息写入独立 DLQ 分区并返回 DLQ offset。
-    PutDLQ(ctx context.Context, msg *Message, reason string) error
-}
+```sql
+CREATE TABLE esb_call_log (
+    id                  BIGINT AUTO_INCREMENT PRIMARY KEY,
+    request_id          VARCHAR(128) NOT NULL,          -- X-ESB-Request-Id
+    system_name         VARCHAR(128) NOT NULL,
+    service_id          VARCHAR(128) NOT NULL,
+    src_path            VARCHAR(512) NOT NULL,
+    target_url          VARCHAR(2048) NOT NULL,
+    http_method         VARCHAR(16)  NOT NULL,
+    req_headers_json    JSON NOT NULL,                  -- 请求头转 JSON
+    req_params_json     JSON NOT NULL,                  -- 请求参数转 JSON
+    req_body            LONGTEXT,                       -- 请求报文（文本直存/二进制 base64）
+    resp_headers_json   JSON,                           -- 响应头转 JSON
+    resp_body           LONGTEXT,                       -- 响应报文
+    resp_status         INT,                            -- B 系统响应状态码
+    esb_status          VARCHAR(32) NOT NULL,           -- OK / REJECTED / UPSTREAM_ERROR / TIMEOUT
+    duration_ms         INT NOT NULL DEFAULT 0,
+    error_msg           TEXT,
+    retry_of_request_id VARCHAR(128) DEFAULT NULL,      -- 手动重试关联原 request_id
+    attempt_no          INT NOT NULL DEFAULT 1,
+    created_at          DATETIME(3) NOT NULL,
+    INDEX idx_request_id (request_id),
+    INDEX idx_created_at (created_at),
+    INDEX idx_system_service (system_name, service_id),
+    INDEX idx_retry_of (retry_of_request_id)
+);
 ```
 
-### 4.4 装配接口约定
-
-```go
-// Agent A 提供
-func NewQueueStore(cfg StoreConfig) (contract.QueueStore, error)
-func (s *QueueStore) Close() error
-func NewIngress(cfg IngressConfig, store contract.QueueStore) *Ingress
-func (i *Ingress) Handler() http.Handler
-
-// Agent B 提供
-func NewForwarder(cfg ForwarderConfig, store contract.QueueStore) *Forwarder
-func (f *Forwarder) Run(ctx context.Context) error
-```
-
-### 4.5 错误码
-
-| 错误码 | 常量名 | 含义 | HTTP 状态码 |
-|---|---|---|---|
-| `0` | `CodeOK` | 成功 | 200 / 202 |
-| `40001` | `CodeInvalidParam` | 参数非法 | 400 |
-| `40101` | `CodeUnauthorized` | 鉴权或签名失败 | 401 |
-| `42901` | `CodeRateLimited` | 生产者限流 | 429 |
-| `42902` | `CodeQueueFull` | 队列已满 | 429 |
-| `50001` | `CodeInternal` | 内部错误 | 500 |
-
-### 4.6 指标命名
-
-| 指标名 | 标签 | 含义 |
-|---|---|---|
-| `fmq_enqueue_total` | `partition,code` | 入队总数 |
-| `fmq_queue_depth` | `partition` | 队列当前深度（Gauge） |
-| `fmq_wal_fsync_duration_seconds` | `partition` | WAL fsync 耗时 |
-| `fmq_forward_total` | `target,code` | 转发总数及结果分类 |
-| `fmq_forward_duration_seconds` | `target` | 转发耗时 |
-| `fmq_retry_total` | `target` | 进入重试总数 |
-| `fmq_dlq_total` | `reason` | 进入 DLQ 总数 |
-
-### 4.7 日志与链路规范
-
-- 全部使用 JSON 结构化日志，必含字段：`ts`、`level`、`msg`、`trace_id`
-- 入队时生成 `trace_id`，存于 `Message.Headers["X-Trace-Id"]`，转发时透传，实现端到端串联
-- 禁止打印完整请求体、鉴权密钥与目标接口敏感头
+**约定**：`req_headers_json`、`resp_headers_json`、`req_params_json` 均以 JSON 对象字符串存储；`req_body` / `resp_body` 为 UTF-8 文本时原样保存，二进制内容按 base64 保存并附 `Content-Encoding` 标记。
 
 ---
 
-## 5. 功能需求清单
+## 6. 功能需求清单
 
-### 5.1 Agent A：接入与队列存储
+### 6.1 Agent A：同步转发引擎
 
 | 编号 | 优先级 | 需求 | 验收标准 |
 |---|---|---|---|
-| FR-A1 | P0 | 提供 `POST /v1/messages` 接收转发任务 | 校验 target_url 协议仅 http/https、method 白名单、body ≤ 1MB、headers 数量 ≤ 32；非法返回 `40001` |
-| FR-A2 | P0 | 鉴权与 HMAC-SHA256 签名校验 | 校验 `X-API-Key` 与 `X-Signature`，时间戳窗口 ±5min，使用 `hmac.Equal` 常量时间比较；失败返回 `40101` |
-| FR-A3 | P0 | 生产者限流 | 全局与单租户令牌桶，超限返回 `42901` 与 `Retry-After` 头 |
-| FR-A4 | P0 | 幂等去重 | 相同 `idempotency_key` 在 24h TTL 内重复提交返回首次 offset，不重复入队；LRU 容量上限 100 万 |
-| FR-A5 | P0 | 分区路由 | 按 `target_url` 的 host 做 FNV-1a 哈希取模，默认 16 分区；同 host 恒定落同一分区 |
-| FR-A6 | P0 | 有界环形队列 + WAL 组提交 | 每分区有界容量默认 10 万条；先顺序写 WAL 再返回 202；攒批 128 条或 5ms 定时 fsync；队列满返回 `42902` |
-| FR-A7 | P0 | 位点管理与分段回收 | 实现 `Fetch/Commit/PutDLQ`；位点持久化到 checkpoint 文件；WAL 按 64MB 分段，仅回收所有位点之前的分段 |
-| FR-A8 | P0 | 崩溃恢复 | 重启后加载 checkpoint 并重放其后 WAL 记录，CRC 校验失败截断损坏尾部，未提交消息仍可被拉取 |
-| FR-A9 | P1 | 队列状态查询 | `GET /v1/queues` 返回各分区深度、已提交位点、DLQ 数量 |
+| FR-A1 | P0 | 提供 `ANY /Esb/Service/{system_code}` 统一入口 | 支持 GET/POST/PUT/DELETE/PATCH；提取路径系统简称 |
+| FR-A2 | P0 | 必填头与格式校验 | 校验 `X-ESB-System-Name`、`Service-Id`、`X-ESB-Request-Id`；缺失返回 `400 / ESB_40001` |
+| FR-A3 | P0 | 归属校验 | 系统名与服务编号配对且归属路径系统简称；不匹配返回 `403 / ESB_40301` |
+| FR-A4 | P0 | 路由查表 | 从配置 Repository 读取 `target_url`、`timeout_ms`、`http_method`；未配置返回 `404 / ESB_40401` |
+| FR-A5 | P0 | 同步转发与响应回传 | 按目标地址调用 B，透传请求参数与报文，B 的响应状态码、响应头、响应体原路返回 A |
+| FR-A6 | P0 | 全量审计写入 | 请求头/响应头/请求参数转 JSON，请求响应报文、状态、耗时写入 MySQL；审计写失败不得吞掉 B 的响应，须告警 |
+| FR-A7 | P0 | 不自动重试 | 上游失败/超时仅记录并回传，绝不发起第二次自动调用 |
+| FR-A8 | P1 | 可选转换 Filter | 按 `transform_rule_json` 执行 JSON 字段映射/模板；未配置时零开销直通 |
+| FR-A9 | P1 | 手动重试执行接口 | 供管理 API 调用，读取原审计记录重放同步链路，写新记录并设 `retry_of_request_id`、`attempt_no` |
 
-### 5.2 Agent B：消费转发与可靠性
+### 6.2 Agent B：双库存储与管理 API
 
 | 编号 | 优先级 | 需求 | 验收标准 |
 |---|---|---|---|
-| FR-B1 | P0 | 分区调度器 | 每分区 1 个调度协程，批量 `Fetch` 100 条；分区内有序提交位点、分区间并行 |
-| FR-B2 | P0 | 固定 Worker 池 | 默认 256 个 goroutine，禁止无界创建；任务队列有界 |
-| FR-B3 | P0 | 按目标 host 独立连接池 | 每 host 独立 `http.Transport`；超时三件套：连接 3s / 响应头 5s / 整体 10s；读取响应体上限 1MB；2xx 判成功并 `Commit` |
-| FR-B4 | P0 | 目标隔离与并发背压 | 每 host 独立并发信号量（默认 32）+ 令牌桶限速（默认 100 QPS）；单 host 拥塞不阻塞其他 host |
-| FR-B5 | P0 | 指数退避重试 | 失败按 `min(1s × 2^attempt, 60s) + 随机抖动(0~20%)` 计算 `NextRetryAt`，写入延迟队列；到期后 `Attempt+1` 重投 |
-| FR-B6 | P0 | 死信队列 | `Attempt >= MaxAttempts` 或不可重试错误（4xx 除 408/429）时调用 `PutDLQ`，随后 `Commit` 原位点 |
-| FR-B7 | P0 | 熔断与半开恢复 | 滑动窗口 10s 内错误率 > 50% 且样本 ≥ 10 触发熔断；冷却 30s 后半开探测，成功恢复，失败续冻 |
-| FR-B8 | P0 | 有序位点提交 | 同分区消息允许并发转发完成，但必须按 offset 连续推进提交位点，防止高位先提交导致丢消息 |
-| FR-B9 | P0 | 优雅关闭与可观测 | 收到取消信号后停止拉取 → 排空在途转发 → 提交位点 → 退出（超时 30s 强制）；上报共享指标 |
+| FR-B1 | P0 | SQLite 配置 Repository | 建表、系统与服务 CRUD、按 `(system_name, service_id)` 联合查询、唯一键冲突处理、配置热生效（不重启） |
+| FR-B2 | P0 | MySQL 审计 Repository | 建表、写入调用记录、按时间/系统/服务/request_id/状态分页查询、按 ID 查详情 |
+| FR-B3 | P0 | 系统管理 API | `GET/POST/PUT/DELETE /api/systems`，启停系统 |
+| FR-B4 | P0 | 服务管理 API | `GET/POST/PUT/DELETE /api/services`，启停服务、配置 `target_url` 与可选转换规则 |
+| FR-B5 | P0 | 调用日志 API | `GET /api/logs` 分页筛选；`GET /api/logs/{id}` 返回完整 JSON 头、参数与报文 |
+| FR-B6 | P0 | 手动重试 API | `POST /api/logs/{id}/retry`，调用 Agent A 重试执行器，返回新审计记录 ID |
+| FR-B7 | P0 | Vue 静态资源托管 | Go 托管 `web/dist`，非 `/api`、`/Esb` 路径回退 `index.html` |
+| FR-B8 | P1 | 管理接口鉴权 | 管理员登录或 API-Key，防止未授权改配置与触发重试 |
+
+### 6.3 Agent C：Vue 管理界面
+
+| 编号 | 优先级 | 需求 | 验收标准 |
+|---|---|---|---|
+| FR-C1 | P0 | 系统管理页 | 新增/编辑/启停系统，展示系统简称与系统名称、自动生成入口示例 `/Esb/Service/{code}` |
+| FR-C2 | P0 | 服务配置页 | 按系统维护服务编号、服务名称、B 接口地址、超时、启用状态与可选转换规则 |
+| FR-C3 | P0 | 调用日志列表 | 按时间、系统名、服务编号、状态、request_id 筛选与分页 |
+| FR-C4 | P0 | 调用详情抽屉 | 分栏展示请求头 JSON、请求参数 JSON、请求报文、响应头 JSON、响应报文、耗时与错误 |
+| FR-C5 | P0 | 手动重试按钮 | 失败记录可点击重试，展示重试结果并关联原记录 |
+| FR-C6 | P1 | 概览仪表盘 | 调用总量、成功率、平均耗时、失败趋势 |
 
 ---
 
-## 6. 非功能需求
+## 7. HTTP 接口规范
 
-| 类别 | 指标 / 要求 |
+### 7.1 转发入口
+
+`ANY /Esb/Service/{system_code}`
+
+- 成功：直接返回 B 的响应状态码、响应头与响应体
+- 失败：按 3.3 返回 JSON 错误体 `{"code":"ESB_40301","message":"...","request_id":"..."}`
+- 响应头追加 `X-ESB-Request-Id`
+
+### 7.2 管理 API（`/api`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/api/systems` | 系统列表 / 新增系统 |
+| PUT/DELETE | `/api/systems/{id}` | 编辑 / 删除系统 |
+| GET/POST | `/api/services` | 服务列表（可按 system_id 筛选）/ 新增服务 |
+| PUT/DELETE | `/api/services/{id}` | 编辑 / 删除服务 |
+| GET | `/api/logs` | 调用日志分页查询 |
+| GET | `/api/logs/{id}` | 调用详情（含全量 JSON 头与报文） |
+| POST | `/api/logs/{id}/retry` | 手动重试 |
+| GET | `/healthz` | 健康检查（含 SQLite/MySQL 连通性） |
+
+---
+
+## 8. 非功能需求
+
+| 类别 | 要求 |
 |---|---|
-| 性能 | 写入 ≥ 10,000 QPS、入队 P99 ≤ 10ms；转发 ≥ 5,000 QPS、本地回环转发 P99 ≤ 50ms |
-| 可靠性 | At-least-once；WAL 写失败必须拒绝入队，不得静默丢消息；进程重启不丢已 202 的消息 |
-| 容量 | 单分区队列 10 万条，16 分区共 160 万条常驻内存上限；WAL 按段清理防止磁盘无限增长 |
-| 安全 | 目标 URL 白名单或禁内网网段校验（防 SSRF）；HMAC 签名；透传 Header 白名单；禁止输出密钥日志 |
-| 可观测 | 结构化日志 + traceID；7 项共享 Prometheus 指标；`/healthz`、`/readyz` |
-| 可运维 | 配置全部由 YAML + 环境变量覆盖；优雅关闭；无外部中间件依赖即可启动 |
-| 兼容性 | Go 1.22+；Linux / macOS；仅依赖标准库与必要轻依赖 |
-
----
-
-## 7. HTTP API 规范
-
-### 7.1 提交转发任务
-
-`POST /v1/messages`
-
-请求头：
-```
-Content-Type: application/json
-X-API-Key: <api-key>
-X-Timestamp: <unix-ms>
-X-Signature: <hex(HMAC-SHA256(secret, timestamp + "." + body))>
-```
-
-请求体：
-```json
-{
-  "target_url": "https://api.example.com/webhook",
-  "method": "POST",
-  "headers": {"Content-Type": "application/json", "X-Biz-Id": "12345"},
-  "body": "eyJldmVudCI6InBhaWRfdXNjY2VzcyJ9",
-  "idempotency_key": "order-20261224-0001",
-  "max_attempts": 5
-}
-```
-> `body` 采用 base64 编码，以支持任意二进制内容。
-
-成功响应 `202 Accepted`：
-```json
-{"code": 0, "message_id": "019a...", "partition": 3, "offset": 1042}
-```
-
-失败响应 `429 Too Many Requests`：
-```json
-{"code": 42902, "message": "queue full", "retry_after": 1}
-```
-
-### 7.2 健康检查
-
-- `GET /healthz`：进程存活，返回 200
-- `GET /readyz`：WAL 可写且队列未持续满载，返回 200，否则 503
-
-### 7.3 队列状态（P1）
-
-`GET /v1/queues` 返回各分区 `depth`、`committed_offset`、`dlq_count`。
-
----
-
-## 8. 数据持久化与恢复规范
-
-1. **WAL 记录格式**：`[magic:4B][length:4B][crc32:4B][timestamp:8B][payload:JSON]`，每条消息一条记录
-2. **写入顺序**：`Enqueue` 先追加 WAL 缓冲 → 组提交 fsync → 写入内存环形队列 → 返回 offset；fsync 失败立即返回 `50001` 且不入内存队列
-3. **位点持久化**：`Commit` 按分区写入 checkpoint 文件，采用临时文件 + rename 原子替换，避免半写
-4. **分段与回收**：单段 64MB，段名按起始 offset 命名；仅当某段的最大 offset 小于该分区已提交位点时，才可安全删除
-5. **恢复流程**：加载 checkpoint → 定位对应 WAL 段 → 顺序重放后续记录 → CRC 校验失败时截断损坏尾部并记录告警 → 重建内存队列（不超过容量上限的部分）
+| 性能 | 同步转发额外开销 ≤ 5ms（不含 B 响应耗时）；支持 ≥ 500 并发在途请求 |
+| 可靠性 | 配置热生效；SQLite WAL 模式；MySQL 连接池与断线重连；审计写失败告警但不阻塞响应 |
+| 安全 | SSRF 防护（目标地址白名单/禁内网可选）；管理接口鉴权；敏感头脱敏配置；审计报文容量上限（默认 1MB） |
+| 可观测 | 结构化日志 + `request_id`；指标 `esb_forward_total`、`esb_forward_duration_seconds`、`esb_reject_total`、`esb_retry_total` |
+| 可运维 | Vue 静态资源由 Go 托管；双库连接配置全走环境变量；配置与审计库可独立迁移 |
 
 ---
 
@@ -319,49 +284,34 @@ X-Signature: <hex(HMAC-SHA256(secret, timestamp + "." + body))>
 
 | 阶段 | 内容 | 验收方式 |
 |---|---|---|
-| M1 骨架联调 | 双方完成契约包与构造函数，`main.go` 装配成功并启动 | 进程启动、`/healthz` 返回 200 |
-| M2 单节点闭环 | 入队 → 转发 → 位点提交全链路打通 | 提交 1 条消息到 mock 接口，下游收到且位点推进到 1 |
-| M3 可靠性 | 重试、DLQ、幂等、崩溃恢复、限流熔断 | 故障注入测试（见各开发文档） |
-| M4 性能验收 | 压测与 pprof 调优 | 达到第 6 节性能指标，持续 10 分钟无内存泄漏 |
+| M1 契约与双库 | 三个 Agent 确定共享 DTO 与表结构，SQLite/MySQL 建表与 Repository 就绪 | 单测 + 建表脚本可执行 |
+| M2 同步闭环 | A 调 `/Esb/Service/A` 带头 → 校验 → 查表 → 转发本地 mock B → 响应回传 → 审计落库 | 端到端测试全绿 |
+| M3 管理面 | Vue 配置页、日志页、详情抽屉、手动重试联调 | 前端可完成新增配置→调用→查日志→点重试全流程 |
+| M4 验收 | 安全校验、失败语义、转换规则、性能与并发压测 | 按第 6、8 节逐项验收 |
 
 ---
 
-## 10. 风险、依赖与范围外
+## 10. 风险与范围外
 
-### 10.1 主要风险
-
-| 风险 | 缓解措施 |
+| 风险 | 缓解 |
 |---|---|
-| 下游接口长时间 5xx 引发积压 | 每 host 信号量 + 熔断 + 队列水位限流，宁可拒收不 OOM |
-| 同分区并发转发完成乱序导致位点误提交 | 有序位点提交机制（见 FR-B8） |
-| WAL 磁盘写放大 | 组提交 + 顺序写 + 64MB 分段回收 |
-| 转发服务被用作内网探测跳板 | 目标 URL 校验：禁止内网私网段、localhost、元数据地址 |
-| 双 Agent 契约漂移 | `pkg/contract` 冻结，变更需双方确认 |
+| 双重库写入一致性 | 审计写失败异步告警并落本地错误日志，不阻塞同步响应 |
+| 大报文撑爆 MySQL | 请求/响应体上限 1MB，超限截断并标记 `truncated` |
+| 手动重试造成重复业务副作用 | 重试需运维确认，携带 `retry_of_request_id` 与 `attempt_no` 留痕 |
+| 目标地址被配置成内网探测 | 管理 API 校验 `target_url`，可选开启严格 SSRF 拦截 |
 
-### 10.2 范围外（本版本不做）
-
-- 集群化、分区副本、Raft 选主、消费者组
-- 转发结果同步回传生产者、复杂路由规则与消息转换
-- 管理控制台 UI、多租户计费、权限中心对接
-- 精确一次（Exactly-once）端到端语义
+**范围外（本版本不做）**：自动重试与死信队列、集群化与 Raft、多协议适配（gRPC/SOAP/AMQP）、复杂服务编排与 Saga、报文加解密。
 
 ---
 
 ## 11. 配置参考
 
-| 配置项 | 默认值 | 说明 |
+| 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `FMQ_PARTITIONS` | 16 | 分区数 |
-| `FMQ_QUEUE_CAPACITY` | 100000 | 单分区有界队列容量 |
-| `FMQ_WAL_DIR` | `./data/wal` | WAL 目录 |
-| `FMQ_WAL_SEGMENT_MB` | 64 | 单段大小 |
-| `FMQ_WAL_BATCH_SIZE` | 128 | 组提交攒批条数 |
-| `FMQ_WAL_FLUSH_INTERVAL_MS` | 5 | 组提交最大等待时间 |
-| `FMQ_API_ADDR` | `:8080` | 接入监听地址 |
-| `FMQ_WORKERS` | 256 | 转发 Worker 数 |
-| `FMQ_HOST_CONCURRENCY` | 32 | 单目标域名最大并发 |
-| `FMQ_HOST_QPS` | 100 | 单目标域名限速 |
-| `FMQ_MAX_ATTEMPTS` | 5 | 最大投递次数 |
-| `FMQ_HTTP_CONNECT_TIMEOUT_MS` | 3000 | 连接超时 |
-| `FMQ_HTTP_HEADER_TIMEOUT_MS` | 5000 | 响应头超时 |
-| `FMQ_HTTP_TOTAL_TIMEOUT_MS` | 10000 | 整体超时 |
+| `ESB_LISTEN_ADDR` | `:8080` | HTTP 监听地址（转发 + 管理 API + Vue） |
+| `ESB_SQLITE_PATH` | `./data/esb_config.db` | SQLite 配置库路径 |
+| `ESB_MYSQL_DSN` | 必填 | MySQL 审计库 DSN |
+| `ESB_WEB_DIR` | `./web/dist` | Vue 构建产物目录 |
+| `ESB_REQUEST_TIMEOUT_MS` | 10000 | 同步转发默认超时 |
+| `ESB_MAX_BODY_BYTES` | 1048576 | 审计报文记录上限 |
+| `ESB_STRICT_SSRF` | `true` | 是否拦截私有/链路本地目标地址 |
