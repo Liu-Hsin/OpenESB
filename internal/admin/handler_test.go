@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/openesb/forwardmq/internal/ssrf"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -194,6 +195,29 @@ func TestServiceValidation(t *testing.T) {
 	valid.TransformRuleJSON = `{"request_map":"not-a-map"}`
 	if h.validService(valid) {
 		t.Fatal("invalid transform rule accepted")
+	}
+}
+
+func TestServiceValidationAllowsOnlyConfiguredPrivateIPAndPort(t *testing.T) {
+	allowlist, err := ssrf.ParseAllowlist("10.32.6.17:8000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &handler{cfg: AdminConfig{StrictSSRF: true, SSRFAllowlist: allowlist}.withDefaults()}
+	service := esb.Service{
+		SystemID: 1, ServiceID: "SVC", HTTPMethod: "POST",
+		TargetURL: "http://10.32.6.17:8000/sap/bc/zhttp_direct?sap-client=300", TimeoutMS: 10000,
+	}
+	if !h.validService(service) {
+		t.Fatal("explicitly allowlisted private service rejected")
+	}
+	service.TargetURL = "http://10.32.6.17:8001/sap"
+	if h.validService(service) {
+		t.Fatal("private service on non-allowlisted port accepted")
+	}
+	service.TargetURL = "http://10.32.6.18:8000/sap"
+	if h.validService(service) {
+		t.Fatal("non-allowlisted private IP accepted")
 	}
 }
 

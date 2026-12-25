@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/openesb/forwardmq/internal/ssrf"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -102,7 +103,9 @@ func (h *handler) validService(service esb.Service) bool {
 				ip4.IsUnspecified() || ip4.IsMulticast())) ||
 				(ip4 == nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 					ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())) {
-				return false
+				if !ssrf.AllowsPrivateURL(service.TargetURL, h.cfg.SSRFAllowlist) {
+					return false
+				}
 			}
 		}
 	}

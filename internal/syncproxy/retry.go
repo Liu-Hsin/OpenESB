@@ -59,7 +59,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 		h.insertAudit(ctx, call)
 		return call, errors.New(call.ErrorMsg)
 	}
-	if err := validateTarget(target, h.cfg.StrictSSRF); err != nil {
+	if err := validateTarget(target, h.cfg.StrictSSRF, h.cfg.SSRFAllowlist); err != nil {
 		call.ErrorMsg = err.Error()
 		h.insertAudit(ctx, call)
 		return call, err
