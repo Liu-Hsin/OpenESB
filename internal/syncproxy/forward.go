@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/openesb/forwardmq/internal/ssrf"
 )
 
 type transportPool struct {
@@ -52,7 +54,7 @@ func (p *transportPool) client(target *url.URL) *http.Client {
 			if err != nil {
 				return nil, err
 			}
-			if err := validatePublicHost(host); err != nil {
+			if err := validatePublicHost(host, port, p.cfg.SSRFAllowlist); err != nil {
 				return nil, err
 			}
 			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
@@ -63,7 +65,7 @@ func (p *transportPool) client(target *url.URL) *http.Client {
 				return nil, errors.New("SSRF blocked: target has no resolved addresses")
 			}
 			for _, addr := range ips {
-				if !isPublicIP(addr.IP) {
+				if !isPublicIP(addr.IP) && !ssrf.AllowsPrivateAddress(addr.IP.String(), port, p.cfg.SSRFAllowlist) {
 					return nil, fmt.Errorf("SSRF blocked: target resolved to non-public IP %s", addr.IP)
 				}
 			}

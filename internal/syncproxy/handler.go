@@ -123,7 +123,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, r, &base, http.StatusConflict, "ESB_40901", base.ErrorMsg)
 		return
 	}
-	if err := validateTarget(service.TargetURL, h.cfg.StrictSSRF); err != nil {
+	if err := validateTarget(service.TargetURL, h.cfg.StrictSSRF, h.cfg.SSRFAllowlist); err != nil {
 		base.ErrorMsg = err.Error()
 		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "service target is invalid")
 		return

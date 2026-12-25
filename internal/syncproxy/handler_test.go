@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openesb/forwardmq/internal/ssrf"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -215,6 +216,25 @@ func TestStrictSSRFRejectsLoopbackTarget(t *testing.T) {
 	handler.ServeHTTP(response, requestFor(""))
 	if response.Code != http.StatusNotFound || len(audit.snapshot()) != 1 {
 		t.Fatalf("SSRF response=%d audit=%+v", response.Code, audit.snapshot())
+	}
+}
+
+func TestStrictSSRFAcceptsOnlyAllowlistedPrivateTarget(t *testing.T) {
+	allowlist, err := ssrf.ParseAllowlist("10.32.6.17:8000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTarget("http://10.32.6.17:8000/sap", true, allowlist); err != nil {
+		t.Fatalf("allowlisted private target rejected: %v", err)
+	}
+	for _, target := range []string{
+		"http://10.32.6.17:8001/sap",
+		"http://10.32.6.18:8000/sap",
+		"http://127.0.0.1:8000/sap",
+	} {
+		if err := validateTarget(target, true, allowlist); err == nil {
+			t.Errorf("non-allowlisted target %q accepted", target)
+		}
 	}
 }
 

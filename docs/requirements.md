@@ -316,3 +316,4 @@ CREATE TABLE esb_call_log (
 | `ESB_REQUEST_TIMEOUT_MS` | 10000 | 同步转发默认超时 |
 | `ESB_MAX_BODY_BYTES` | 1048576 | 审计报文记录上限 |
 | `ESB_STRICT_SSRF` | `true` | 是否拦截私有/链路本地目标地址 |
+| `ESB_SSRF_ALLOWLIST` | 空 | 严格 SSRF 模式下允许的精确私有 IP:端口，逗号分隔；仅支持 RFC1918 地址，例如 `10.32.6.17:8000`，其他目标仍按严格策略拦截 |
