@@ -1,0 +1,33 @@
+package esb
+
+import (
+	"context"
+	"errors"
+)
+
+var (
+	ErrDuplicate         = errors.New("duplicate record")
+	ErrNotFound          = errors.New("record not found")
+	ErrSystemHasServices = errors.New("system has services")
+)
+
+type ConfigRepo interface {
+	GetSystemByCode(ctx context.Context, code string) (*System, error)
+	GetSystemByName(ctx context.Context, name string) (*System, error)
+	GetService(ctx context.Context, systemID int64, serviceID string) (*Service, error)
+	ListSystems(ctx context.Context) ([]System, error)
+	CreateSystem(ctx context.Context, s *System) error
+	UpdateSystem(ctx context.Context, s *System) error
+	DeleteSystem(ctx context.Context, id int64) error
+	ListServices(ctx context.Context, systemID int64) ([]Service, error)
+	CreateService(ctx context.Context, s *Service) error
+	UpdateService(ctx context.Context, s *Service) error
+	DeleteService(ctx context.Context, id int64) error
+}
+
+type AuditRepo interface {
+	Insert(ctx context.Context, log *CallLog) (int64, error)
+	GetByID(ctx context.Context, id int64) (*CallLog, error)
+	ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error)
+	Query(ctx context.Context, q LogQuery) ([]CallLog, int64, error)
+}

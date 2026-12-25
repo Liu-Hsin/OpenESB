@@ -1,12 +1,12 @@
-# Agent A 开发文档 · 接入与队列存储服务（Go）
+# Agent A 开发文档 · 同步转发引擎（Go）
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
-| 目标读者 | Agent A（独立开发，无需等待 Agent B） |
+| 文档版本 | v2.0（取代 v1.0 接入与队列存储文档） |
+| 目标读者 | Agent A |
 | 开发语言 | Go 1.22+ |
-| 需求依据 | `docs/requirements.md`（第 4、5.1、6、7、8、11 节） |
-| 职责范围 | HTTP 接入、鉴权签名、限流、幂等、分区路由、有界队列、WAL 组提交、位点与 DLQ 存储、崩溃恢复 |
+| 需求依据 | `docs/requirements.md`（第 2、3、6.1、7、8 节） |
+| 职责范围 | 统一入口、必填头与归属校验、配置查表、可选转换 Filter、同步转发与响应回传、全量审计写入、手动重试执行器 |
 
 ---
 
@@ -14,29 +14,27 @@
 
 ### 1.1 你要交付什么
 
-一个可被 `cmd/forwardmq/main.go` 直接装配的接入与存储包，实现冻结契约 `contract.QueueStore`，并暴露 HTTP 接入处理器。
+一个可被 `cmd/forwardmq/main.go` 装配的同步转发引擎：接收 `ANY /Esb/Service/{system_code}`，校验后同步调用 B 系统并把 B 的响应原路返回 A，同时把完整请求/响应写入 MySQL 审计库；另暴露 `Retry` 方法供运维手动重试。
 
 ### 1.2 严格禁止（Do NOT）
 
-- 禁止向目标接口发起任何 HTTP 请求（这是 Agent B 的职责）
-- 禁止实现重试退避、熔断、Worker 池、延迟队列
-- 禁止修改 `pkg/contract/`（除非收到双方确认的契约变更指令）
-- 禁止写入 `internal/dispatcher/`、`internal/forwarder/`、`internal/retry/` 与 `cmd/`
-- 禁止使用无界队列、无界 map 缓存、无超时的文件锁
-- 禁止引入 Kafka / etcd / Redis 等外部中间件依赖；尽量只用标准库
+- 禁止实现自动重试、延迟队列、死信队列、指数退避（本版系统不主动重试）
+- 禁止实现 SQLite/MySQL 的建表与驱动代码（Agent B 负责），只依赖 `pkg/esb` 的 Repository 接口
+- 禁止实现管理 API 与 Vue 前端（Agent B / Agent C 负责）
+- 禁止修改 `pkg/esb/`（冻结契约）、`internal/configstore/`、`internal/auditstore/`、`internal/admin/`、`web/`、`cmd/`
+- 禁止修改 v1.0 异步基线包（`internal/queue/`、`internal/dispatcher/`、`internal/forwarder/`、`internal/retry/`、`pkg/contract/`）
+- 禁止无超时的 HTTP 请求、每次请求新建 `http.Client`、无界请求体读取
 
 ### 1.3 对外暴露的 API（必须严格一致）
 
 ```go
-package gateway
+package syncproxy
 
-func NewIngress(cfg IngressConfig, store contract.QueueStore) *Ingress
-func (i *Ingress) Handler() http.Handler
+func NewHandler(cfg HandlerConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo) *Handler
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) // 处理 /Esb/Service/{code}
 
-package queue
-
-func NewQueueStore(cfg StoreConfig) (contract.QueueStore, error)
-func (s *QueueStore) Close() error
+// Retry 供 Agent B 管理 API 调用，replay 一条历史审计记录并写入新记录
+func (h *Handler) Retry(ctx context.Context, log *esb.CallLog) (*esb.CallLog, error)
 ```
 
 ---
@@ -44,246 +42,151 @@ func (s *QueueStore) Close() error
 ## 2. 工程结构与文件清单
 
 ```
-pkg/contract/                  # 只读，由项目负责人提供
-  message.go                   # Message 结构
-  store.go                     # QueueStore 接口
-  errors.go                    # 错误码与哨兵错误
-  metrics.go                   # 指标名常量
+pkg/esb/                       # 冻结契约，由 Agent B 在 M1 落地，其余 Agent 只读
+  types.go                     # System / Service / CallLog / LogQuery
+  repositories.go              # ConfigRepo / AuditRepo 接口
 
-internal/gateway/              # Agent A 负责
-  ingress.go                   # Ingress 结构、Handler()、路由注册
-  auth.go                      # API-Key 与 HMAC-SHA256 签名校验
-  ratelimit.go                 # 令牌桶（全局 + 单租户）
-  idempotency.go               # 幂等去重表（TTL + LRU）
-  validate.go                  # 请求参数校验、JSON/base64 解析、URL 白名单
-  handler_messages.go          # POST /v1/messages
-  handler_health.go            # GET /healthz、/readyz、/v1/queues
-  config.go                    # IngressConfig
-  *_test.go                    # 单元测试
-
-internal/queue/                # Agent A 负责
-  store.go                     # QueueStore 实现、Enqueue/Fetch/Commit/PutDLQ
-  partition.go                 # 分区路由（FNV-1a on host）、分区结构
-  ring.go                      # 有界环形队列
-  wal.go                       # WAL 追加、组提交、分段切分
-  wal_reader.go                # 恢复重放、CRC 校验、损坏尾部截断
-  checkpoint.go                # 位点持久化（原子 rename）
-  config.go                    # StoreConfig
-  *_test.go                    # 单元测试
+internal/syncproxy/            # Agent A 负责
+  handler.go                   # Handler 结构、ServeHTTP 主流程
+  validate.go                  # 必填头、路径系统简称、归属校验
+  forward.go                   # 按 host 复用 http.Transport、同步调用 B
+  transform.go                 # 可选转换 Filter（JSON 字段映射/模板）
+  audit.go                     # 请求/响应头与参数转 JSON、审计记录构造
+  retry.go                     # Retry(ctx, log) 手动重试执行器
+  config.go                    # HandlerConfig
+  metrics.go                   # esb_* 指标
+  *_test.go                    # 单元测试与端到端测试
 ```
 
 ---
 
 ## 3. 共享契约速查
 
-完整定义见 `docs/requirements.md` 第 4 节。实现时直接使用以下语义：
+完整定义见 `docs/requirements.md` 第 5 节，Go 类型由 `pkg/esb` 提供：
 
-- `Enqueue`：先持久化 WAL，再入内存队列，返回分区内 offset；WAL 失败返回 `contract.ErrStorage`，队列满返回 `contract.ErrQueueFull`
-- `Fetch(partition, offset, limit)`：返回从 `offset` 开始（含）最多 `limit` 条消息；无消息返回空切片，**不阻塞**
-- `Commit(partition, offset)`：提交已连续处理到的位点，必须持久化且单调不回退；小于当前位点直接幂等返回 nil
-- `PutDLQ(msg, reason)`：写入独立 DLQ 分区，返回 DLQ offset；reason 作为元数据记录
+- `ConfigRepo.GetSystemByCode(ctx, code)` / `GetSystemByName(ctx, name)` / `GetService(ctx, systemID, serviceID)`
+- `AuditRepo.Insert(ctx, *CallLog) (int64, error)` / `ExistsSuccessfulRequest(ctx, requestID) (bool, error)`
+- `CallLog` 中 `ReqHeaders`、`RespHeaders`、`ReqParams` 均为 `map[string]string` / `map[string][]string`，落库时序列化为 JSON 字符串
+
+> 依赖倒置原则：Agent A 只接受接口，不 import 任何 SQL 驱动。
 
 ---
 
 ## 4. 详细设计
 
-### 4.1 分区与路由（`partition.go`）
+### 4.1 主流程（`handler.go`）
 
-```go
-type Partition struct {
-    ID            int32
-    mu            sync.RWMutex
-    ring          *RingBuffer
-    committed     int64          // 已提交位点
-    nextOffset    int64          // 下一条可分配 offset，从 0 开始
-}
+```
+1. 解析路径 /Esb/Service/{system_code}，仅允许 GET/POST/PUT/DELETE/PATCH
+2. 读取必填头：X-ESB-System-Name、Service-Id（兼容 X-ESB-Service-Id）、X-ESB-Request-Id
+3. 校验头与路径 → 查 ConfigRepo.GetSystemByCode / GetSystemByName / GetService
+4. 检查 request_id 是否已成功调用过（防重放）
+5. 构造出站请求：透传头白名单 + 追加 X-ESB-* 头 + 查询参数 + 请求体
+6. 若 Service.TransformRuleJSON 非空，执行可选转换
+7. 同步调用 B（单次，绝不重试），记录耗时
+8. 构造 CallLog（全量头/参数/报文转 JSON），调用 AuditRepo.Insert
+9. 将 B 的响应状态码、响应头、响应体原路写回 A；响应头追加 X-ESB-Request-Id
 ```
 
-- 分区数由 `StoreConfig.Partitions` 决定（默认 16）
-- 路由算法：`h := fnv.New32a(); h.Write([]byte(host)); idx := int32(h.Sum32() % uint32(partitions))`
-- `host` 从 `url.Parse(targetURL).Hostname()` 提取，统一小写
-- 每个分区持有独立的 `writer`（WAL 组提交通道）与 `checkpoint` 文件
+**关键顺序**：审计写入应在响应返回前完成；若 `AuditRepo.Insert` 失败，**不得吞掉 B 的响应**，记录 ERROR 日志并上报 `esb_audit_error_total`，继续回传响应（见需求第 10 节）。
 
-### 4.2 有界环形队列（`ring.go`）
+### 4.2 校验规则（`validate.go`）
 
-```go
-type RingBuffer struct {
-    buf      []*contract.Message
-    head     int
-    count    int
-    capacity int
-    mu       sync.Mutex
-}
-```
-
-- `Push(m) bool`：满则立即返回 false，由上层映射为 `ErrQueueFull`
-- `Pop() (*contract.Message, bool)`：空则返回 false
-- `RangeFrom(offset, limit)`：按 offset 读取而不弹出（消息保留直到位点提交后由清理逻辑按位点回收）；实现上可直接用 `baseOffset + head` 计算索引并做边界检查
-- 重要：`Fetch` **不消费**消息，消费推进由 `Commit` 驱动；避免 Agent B 拉取后崩溃导致消息丢失
-
-### 4.3 WAL 与组提交（`wal.go`）
-
-**记录格式**（二进制帧）：
-```
-[magic:4B "FMQ1"][length:4B big-endian][crc32:4B IEEE][timestamp:8B unix-ms][payload:JSON]
-```
-`crc32` 覆盖 `timestamp + payload`。
-
-**组提交流程**：
-1. 每个分区启动 1 个 writer goroutine，拥有 `pending chan writeReq` 与 `timer`
-2. `Enqueue` 将消息编码后放入 `pending`，等待 `writeReq.done` channel
-3. writer 攒批：收到首条后启动 `FlushInterval`（默认 5ms）定时器；当批大小达到 `BatchSize`（默认 128）或定时器触发时，将整批追加到段文件并**只执行一次 `Sync()`**
-4. writer 将结果（offset 或 error）通过 `done` 回传给各等待者
-5. 只有 `Sync()` 成功后，才允许把消息写入内存环形队列并返回 offset
-
-**分段管理**：
-- 段文件命名：`wal-{partition:04d}-{startOffset:020d}.log`
-- 当前段大小超过 `SegmentMB`（默认 64）时切换新段
-- 回收：`Commit` 后检查最早段的最大 offset 是否 < 已提交位点，满足则关闭并删除
-
-### 4.4 位点持久化（`checkpoint.go`）
-
-- 每分区一个 `checkpoint-{partition:04d}.json`，内容 `{"committed": <int64>}`
-- 写入流程：写临时文件 `*.tmp` → `Sync()` → `os.Rename` 覆盖目标文件
-- `Commit` 频繁时可每 100 次或 100ms 刷一次，但进程退出（`Close`）时必须强制刷盘；**注意**：若允许异步刷盘，则重启后可能重复投递已处理消息（At-least-once 可接受），但绝不可回退提交位点
-
-### 4.5 崩溃恢复（`wal_reader.go`）
-
-`NewQueueStore` 启动时按分区执行：
-1. 读取 checkpoint，得到 `committed`
-2. 按 startOffset 升序列出 WAL 段文件，定位并跳过 `offset <= committed` 的记录
-3. 顺序解码剩余记录，校验 magic 与 crc32；遇到损坏记录时**截断该段至损坏位置之前**并打告警日志，保留之前的有效记录
-4. 将恢复出的消息按序填入内存环形队列，重建 `nextOffset`
-5. 若有效消息超过队列容量，仅保留最新 `capacity` 条并告警（磁盘 WAL 仍完整）
-
-### 4.6 鉴权与签名（`auth.go`）
-
-- 请求头：`X-API-Key`、`X-Timestamp`（unix ms）、`X-Signature`
-- 签名原文：`timestamp + "." + string(rawBody)`，算法 `HMAC-SHA256(secret, 原文)`，输出 hex
-- 校验：`abs(now - timestamp) <= 5min`，使用 `hmac.Equal` 做常量时间比较
-- 密钥映射由 `IngressConfig.APIKeys map[string]string` 提供（key → secret）
-- 失败统一返回 `40101`
-
-### 4.7 幂等去重（`idempotency.go`）
-
-- 结构：`map[string]idempotentEntry` + 双向链表实现 LRU，容量默认 100 万，TTL 24h
-- `GetOrReserve(key, newOffset)`：
-  - key 为空 → 直接放行
-  - 命中且未过期 → 返回已有 offset，不写入队列
-  - 未命中 → 占位并写入队列；若 WAL 写失败须撤销占位（rollback）
-- 并发安全：单把 `sync.Mutex` 保护；查询与占位必须原子完成，防止并发重复提交
-
-### 4.8 限流（`ratelimit.go`）
-
-- 令牌桶：`capacity`、`refillRate`（token/s）、`tokens`、`lastTime`，`sync.Mutex` 保护
-- 全局桶 + 每 `X-API-Key` 一个桶（懒创建，上限 10 万租户防止内存膨胀）
-- 超限返回 `42901` 与 `Retry-After` 头
-
-### 4.9 请求校验（`validate.go`）
-
-- `target_url`：必须 `url.Parse` 成功，Scheme 仅 http/https，Host 非空
-- **SSRF 防护**：拒绝 `localhost`、`.local`、IPv4 私网段（10/8、172.16/12、192.168/16、127/8、169.254/16）及 IPv6 回环/链路本地地址
-- `method`：仅 GET / POST / PUT / DELETE / PATCH
-- `headers`：数量 ≤ 32，禁止透传 `Host`、`Content-Length`、`Connection`、`X-API-Key`、`X-Signature`
-- `body`：base64 解码后 ≤ 1MB
-- `max_attempts`：默认 5，范围 1~20
-
-### 4.10 并发模型与锁粒度
-
-| 锁 | 保护对象 | 原则 |
+| 顺序 | 检查 | 失败响应 |
 |---|---|---|
-| `Partition.mu` | ring、committed、nextOffset | 只在内存操作期间持有，**绝不跨 fsync 持锁** |
-| `wal.writer` | 段文件写句柄 | 单分区单 writer goroutine，无锁 |
-| `idempotency.mu` | LRU 表 | 查+占位原子，WAL 失败回滚 |
-| `ratelimit.mu` | 令牌桶 | 单次 CAS 式更新，临界区极短 |
+| 1 | 三个必填头非空、长度合法（≤ 128） | `400 / ESB_40001` |
+| 2 | `Service-Id` 与 `X-ESB-Service-Id` 同时存在且不一致 | `400 / ESB_40001` |
+| 3 | 路径 `system_code` 在配置中存在且启用 | `404 / ESB_40401` |
+| 4 | `X-ESB-System-Name` 与路径系统的 `SystemName` 一致 | `403 / ESB_40301` |
+| 5 | `(system.ID, serviceID)` 存在、启用、`target_url` 有效 | `404 / ESB_40401` |
+| 6 | `request_id` 未成功调用过 | `409 / ESB_40901` |
 
-**Enqueue 时序**：鉴权 → 限流 → 校验 → 幂等占位 → 分区路由 → WAL 组提交（等待 fsync）→ 加内存队列 → 返回 202；任一步失败都回滚幂等占位。
+校验失败也要写审计记录（`ESBStatus = "REJECTED"`、`error_msg` 写明原因），保证「每一次调用都有据可查」。
+
+### 4.3 同步转发（`forward.go`）
+
+- 按 host 缓存 `*http.Transport`（`sync.RWMutex + map`），配置：
+  - `MaxIdleConnsPerHost = 64`、`IdleConnTimeout = 90s`、`MaxConnsPerHost = 128`
+  - `DialContext` 连接超时 3s、`ResponseHeaderTimeout` 5s、`TLSHandshakeTimeout` 5s
+- 单次请求超时：`min(service.TimeoutMS, cfg.MaxTimeoutMS)`，默认 10s，通过 `context.WithTimeout(r.Context(), ...)` 控制
+- **严格单次调用**：转发失败（超时、连接拒绝、非 2xx）直接返回，不得 for 循环重试
+- 响应体读取上限 `cfg.MaxBodyBytes`（默认 1MB），超限截断并标记 `truncated`
+- **SSRF 防护**：`StrictSSRF` 开启时拒绝 `target_url` 指向私网、localhost、链路本地与元数据地址
+- 目标返回非 2xx：透传 B 的状态码、响应头、响应体给 A，审计标记 `ESBStatus = "UPSTREAM_ERROR"`
+
+### 4.4 头部与参数记录（`audit.go`）
+
+- `ReqHeaders` / `RespHeaders`：将 `http.Header` 转为 `map[string]string`，多值用 `", "` 拼接；敏感头（如 `Authorization`、`Cookie`）按 `SensitiveHeaders` 配置脱敏为 `***`
+- `ReqParams`：将 `r.URL.Query()` 转为 `map[string][]string`
+- `ReqBody` / `RespBody`：UTF-8 文本直存；非文本按 base64 编码并加前缀 `base64:`
+- 请求体用 `io.LimitReader(r.Body, MaxBodyBytes+1)` 读取一次，再用 `bytes.NewReader` 转发出去
+
+### 4.5 可选转换（`transform.go`）
+
+- `Service.TransformRuleJSON` 为空时直接跳过，零开销直通
+- 规则结构（P1）：
+  ```json
+  {"request_map": {"src.field": "dst.field"}, "response_map": {"b.field": "a.field"}}
+  ```
+- 仅对 `Content-Type: application/json` 生效；转换失败返回 `500 / ESB_50001` 并写审计
+- 转换前原始报文与转换后报文以「最终转发出去/收到的报文」为准记入审计
+
+### 4.6 手动重试执行器（`retry.go`）
+
+```go
+func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, error)
+```
+
+1. 从 `old` 还原请求头（JSON 反序列化）、请求参数、请求报文
+2. 生成新的 `X-ESB-Request-Id`（UUIDv7），设置 `RetryOfRequestID = old.RequestID`、`AttemptNo = old.AttemptNo + 1`
+3. 复用 `forward.go` 同步调用 B 并写新审计记录
+4. 返回新 `*esb.CallLog` 给管理 API；失败时返回错误与已写入的审计记录（若已写入）
 
 ---
 
 ## 5. 配置项
 
 ```go
-type StoreConfig struct {
-    Partitions         int    // 16
-    DataDir            string // "./data"
-    QueueCapacity      int    // 100000
-    WALSegmentBytes    int64  // 64 << 20
-    WALBatchSize       int    // 128
-    WALFlushIntervalMS int    // 5
-}
-
-type IngressConfig struct {
-    Addr           string            // ":8080"（由 main 使用，Handler 不绑定端口）
-    APIKeys        map[string]string // api-key -> hmac-secret
-    GlobalQPS      int               // 20000
-    TenantQPS      int               // 5000
-    IdempotentTTL  time.Duration     // 24h
-    IdempotentCap  int               // 1000000
+type HandlerConfig struct {
+    StrictSSRF        bool          // true
+    MaxBodyBytes      int64         // 1 << 20
+    MaxTimeoutMS      int           // 30000
+    ConnectTimeout    time.Duration // 3s
+    ResponseHeaderTimeout time.Duration // 5s
+    SensitiveHeaders  []string      // {"Authorization", "Cookie", "X-Api-Key"}
+    PassThroughHeaders []string     // 透传头白名单，空表示透传除禁止列表外的全部头
 }
 ```
 
-环境变量覆盖规则见 `docs/requirements.md` 第 11 节。
+---
+
+## 6. 可观测与错误响应
+
+- 结构化日志：`log/slog` JSON，必含 `ts`、`level`、`msg`、`request_id`、`system_name`、`service_id`
+- 指标：`esb_forward_total{system,service,status}`、`esb_forward_duration_seconds{system,service}`、`esb_reject_total{code}`、`esb_audit_error_total`
+- 统一错误体：`{"code":"ESB_40301","message":"...","request_id":"..."}`
 
 ---
 
-## 6. HTTP 接口实现要求
-
-| 路径 | 方法 | 成功 | 失败 |
-|---|---|---|---|
-| `/v1/messages` | POST | `202` + `{"code":0,"message_id":...,"partition":...,"offset":...}` | 按错误码映射状态码，响应体 `{"code":...,"message":...}` |
-| `/healthz` | GET | `200 {"status":"ok"}` | — |
-| `/readyz` | GET | WAL 可写返回 200 | 不可写返回 503 |
-| `/v1/queues` | GET | `200` 返回各分区 depth / committed_offset / dlq_count | — |
-
-- 请求体读取必须限制最大字节（如 2MB），防止超大 body 打爆内存
-- 所有响应设置 `Content-Type: application/json; charset=utf-8`
-- 生成 `trace_id`（UUIDv7）并写入日志与 `Message.Headers["X-Trace-Id"]`
-
----
-
-## 7. 可观测实现
-
-- 使用 `log/slog` 输出 JSON 日志，必含 `ts`、`level`、`msg`、`trace_id`
-- 指标以轻量 atomic counter / gauge 暴露在 `/metrics`（Prometheus 文本格式，无需引入 client_golang 亦可；若引入则保持指标名一致）
-- 必须上报：`fmq_enqueue_total{partition,code}`、`fmq_queue_depth{partition}`、`fmq_wal_fsync_duration_seconds{partition}`
-
----
-
-## 8. 测试计划
-
-### 8.1 单元测试（必须全部通过）
+## 7. 测试计划
 
 | 测试文件 | 用例 |
 |---|---|
-| `ring_test.go` | 空弹出、满拒绝、环绕读写、并发 Push/Pop 无数据竞争（`go test -race`） |
-| `wal_test.go` | 单条写入、组提交批量、CRC 校验、损坏尾部截断、分段切换与旧段回收 |
-| `checkpoint_test.go` | 原子写入、位点单调不回退、重启恢复 |
-| `store_test.go` | Enqueue→Fetch→Commit 全流程、队列满返回 `ErrQueueFull`、PutDLQ |
-| `idempotency_test.go` | 重复 key 返回原 offset、TTL 过期、LRU 淘汰、并发占位仅一次成功 |
-| `auth_test.go` | 正确签名、错误签名、过期时间戳、重放窗口 |
-| `ratelimit_test.go` | 限速触发、令牌恢复、租户隔离 |
-| `validate_test.go` | 各类非法 URL（含内网地址）、非法方法、超大 body、危险 Header |
-
-### 8.2 故障注入测试
-
-1. 写入 1000 条后强制 `os.Exit(1)`（子进程方式），重启验证消息不丢、位点正确
-2. 手动破坏 WAL 尾部字节，重启验证截断后仍可恢复有效记录
-3. 填满队列验证返回 `42902` 且不 OOM
-
-### 8.3 性能基线
-
-使用 `go test -bench` 或自建压测脚本，单分区 + 16 分区两种配置，验证写入 ≥ 10,000 QPS、入队 P99 ≤ 10ms。
+| `validate_test.go` | 缺头、系统名与服务编号不匹配、路径与系统名不一致、无效服务、重复 request_id |
+| `forward_test.go` | `httptest.Server` 模拟 B：200 回传状态码/头/体、500 透传、超时、连接拒绝、严格 SSRF 拦截 |
+| `audit_test.go` | 头/参数转 JSON、多值头、敏感头脱敏、二进制 body base64、审计写失败不吞响应 |
+| `transform_test.go` | 未配置直通、请求/响应字段映射、非法规则报错 |
+| `retry_test.go` | 从历史 CallLog 重放、生成新 request_id、retry_of 关联、attempt_no 递增 |
+| `handler_e2e_test.go` | mock ConfigRepo/AuditRepo 跑通完整链路；`go test -race` 全绿 |
 
 ---
 
-## 9. 验收标准（Done 定义）
+## 8. 验收标准（Done 定义）
 
-- [ ] `pkg/contract` 未做任何修改
-- [ ] 所有列出的 API 与构造函数签名完全一致
-- [ ] `go test -race ./internal/gateway/... ./internal/queue/...` 全绿
-- [ ] 崩溃恢复、WAL 损坏、队列满三项故障测试通过
-- [ ] 性能基线达标，无 goroutine 泄漏（`pprof` 检查）
-- [ ] 提供一份简短自检报告：暴露的符号、配置说明、已知限制
+- [ ] `pkg/esb/` 未做任何修改，v1.0 基线包未动
+- [ ] `NewHandler` / `ServeHTTP` / `Retry` 签名完全一致
+- [ ] 归属校验、错误码、响应回传、全量审计、不自动重试全部通过测试
+- [ ] `go test -race ./internal/syncproxy/...` 全绿，`go vet ./...` 通过
+- [ ] 自检报告：暴露符号、配置项、已知限制
 
-> 完成后不要修改 `cmd/`、`pkg/contract/` 或 Agent B 的目录；装配由集成阶段完成。
+> 完成后不要修改 `cmd/`、`pkg/esb/` 或其他 Agent 的目录；装配由集成阶段完成。

@@ -1,0 +1,249 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+)
+
+type mockConfigRepo struct {
+	systems  []esb.System
+	services []esb.Service
+}
+
+func (m *mockConfigRepo) GetSystemByCode(context.Context, string) (*esb.System, error) {
+	return nil, esb.ErrNotFound
+}
+func (m *mockConfigRepo) GetSystemByName(context.Context, string) (*esb.System, error) {
+	return nil, esb.ErrNotFound
+}
+func (m *mockConfigRepo) GetService(context.Context, int64, string) (*esb.Service, error) {
+	return nil, esb.ErrNotFound
+}
+func (m *mockConfigRepo) ListSystems(context.Context) ([]esb.System, error) {
+	return m.systems, nil
+}
+func (m *mockConfigRepo) CreateSystem(_ context.Context, s *esb.System) error {
+	s.ID = 1
+	m.systems = append(m.systems, *s)
+	return nil
+}
+func (m *mockConfigRepo) UpdateSystem(context.Context, *esb.System) error {
+	return nil
+}
+func (m *mockConfigRepo) DeleteSystem(context.Context, int64) error {
+	return nil
+}
+func (m *mockConfigRepo) ListServices(context.Context, int64) ([]esb.Service, error) {
+	return m.services, nil
+}
+func (m *mockConfigRepo) CreateService(_ context.Context, s *esb.Service) error {
+	s.ID = 1
+	m.services = append(m.services, *s)
+	return nil
+}
+func (m *mockConfigRepo) UpdateService(context.Context, *esb.Service) error {
+	return nil
+}
+func (m *mockConfigRepo) DeleteService(context.Context, int64) error {
+	return nil
+}
+func (m *mockConfigRepo) Ping(context.Context) error {
+	return nil
+}
+
+type mockAuditRepo struct {
+	log esb.CallLog
+}
+
+func (m *mockAuditRepo) Insert(context.Context, *esb.CallLog) (int64, error) {
+	return 1, nil
+}
+func (m *mockAuditRepo) GetByID(context.Context, int64) (*esb.CallLog, error) {
+	copy := m.log
+	return &copy, nil
+}
+func (m *mockAuditRepo) ExistsSuccessfulRequest(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (m *mockAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64, error) {
+	return []esb.CallLog{m.log}, 1, nil
+}
+func (m *mockAuditRepo) Ping(context.Context) error {
+	return nil
+}
+
+type mockRetryer struct{}
+
+func (m *mockRetryer) Retry(_ context.Context, log *esb.CallLog) (*esb.CallLog, error) {
+	copy := *log
+	copy.ID = 99
+	copy.RequestID = "retry-request"
+	copy.AttemptNo++
+	return &copy, nil
+}
+
+func TestSystemsCRUDAndAuth(t *testing.T) {
+	cfgRepo := &mockConfigRepo{}
+	handler := NewHandler(AdminConfig{APIToken: "secret", StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
+
+	unauth := httptest.NewRecorder()
+	handler.ServeHTTP(unauth, httptest.NewRequest(http.MethodGet, "/api/systems", nil))
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status=%d", unauth.Code)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/api/systems",
+		strings.NewReader(`{"system_code":"A","system_name":"A-SYSTEM","description":"test","enabled":true}`))
+	request.Header.Set("X-Admin-Token", "secret")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", response.Code, response.Body.String())
+	}
+	var created esb.System
+	if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil || created.ID != 1 {
+		t.Fatalf("created=%+v err=%v", created, err)
+	}
+}
+
+func TestLogsRetryAndPagination(t *testing.T) {
+	audit := &mockAuditRepo{log: esb.CallLog{ID: 7, RequestID: "req-1", ESBStatus: "UPSTREAM_ERROR"}}
+	handler := NewHandler(AdminConfig{StrictSSRF: true}, &mockConfigRepo{}, audit, &mockRetryer{})
+
+	list := httptest.NewRecorder()
+	handler.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/api/logs?page=1&page_size=20", nil))
+	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"total":1`) {
+		t.Fatalf("list status=%d body=%s", list.Code, list.Body.String())
+	}
+
+	retry := httptest.NewRecorder()
+	handler.ServeHTTP(retry, httptest.NewRequest(http.MethodPost, "/api/logs/7/retry", nil))
+	if retry.Code != http.StatusCreated || !strings.Contains(retry.Body.String(), `"request_id":"retry-request"`) {
+		t.Fatalf("retry status=%d body=%s", retry.Code, retry.Body.String())
+	}
+}
+
+func TestStaticAndSPAFallback(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("<html>spa</html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "asset.txt"), []byte("asset"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandler(AdminConfig{WebDir: root}, &mockConfigRepo{}, &mockAuditRepo{}, nil)
+
+	asset := httptest.NewRecorder()
+	handler.ServeHTTP(asset, httptest.NewRequest(http.MethodGet, "/asset.txt", nil))
+	if asset.Code != http.StatusOK || asset.Body.String() != "asset" {
+		t.Fatalf("asset status=%d body=%q", asset.Code, asset.Body.String())
+	}
+
+	spa := httptest.NewRecorder()
+	handler.ServeHTTP(spa, httptest.NewRequest(http.MethodGet, "/logs/7", nil))
+	if spa.Code != http.StatusOK || !strings.Contains(spa.Body.String(), "spa") {
+		t.Fatalf("spa status=%d body=%q", spa.Code, spa.Body.String())
+	}
+
+	traversal := httptest.NewRecorder()
+	handler.ServeHTTP(traversal, httptest.NewRequest(http.MethodGet, "/../secret", nil))
+	if traversal.Code == http.StatusOK {
+		t.Fatal("directory traversal unexpectedly served")
+	}
+
+	for _, path := range []string{"/Esb", "/Esb/Service/A"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusNotFound {
+			t.Errorf("%s returned %d, want 404 instead of SPA", path, response.Code)
+		}
+	}
+}
+
+func TestServiceValidation(t *testing.T) {
+	h := &handler{cfg: AdminConfig{StrictSSRF: true}.withDefaults()}
+	valid := esb.Service{SystemID: 1, ServiceID: "SVC", HTTPMethod: "POST",
+		TargetURL: "https://api.example.com/v1", TimeoutMS: 10000}
+	if !h.validService(valid) {
+		t.Fatal("valid public service rejected")
+	}
+	for _, target := range []string{
+		"http://127.0.0.1/hook",
+		"http://10.0.0.1/hook",
+		"http://localhost/hook",
+		"https://[::1]/hook",
+	} {
+		valid.TargetURL = target
+		if h.validService(valid) {
+			t.Errorf("unsafe target accepted: %s", target)
+		}
+	}
+	valid.TargetURL = "https://api.example.com/v1"
+	valid.TransformRuleJSON = `{"request_map":{"source":"target"}}`
+	if !h.validService(valid) {
+		t.Fatal("valid transform rule rejected")
+	}
+	valid.TransformRuleJSON = `{"request_map":"not-a-map"}`
+	if h.validService(valid) {
+		t.Fatal("invalid transform rule accepted")
+	}
+}
+
+func TestServicesListCanReturnAllServices(t *testing.T) {
+	repo := &mockConfigRepo{services: []esb.Service{{ID: 1, ServiceID: "SVC"}}}
+	handler := NewHandler(AdminConfig{}, repo, &mockAuditRepo{}, nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/services", nil))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"SVC"`) {
+		t.Fatalf("services status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestLogRetryRejectsSuccessfulCallAndInvalidFilters(t *testing.T) {
+	audit := &mockAuditRepo{log: esb.CallLog{ID: 7, RequestID: "req-1", ESBStatus: "OK"}}
+	handler := NewHandler(AdminConfig{}, &mockConfigRepo{}, audit, &mockRetryer{})
+
+	retry := httptest.NewRecorder()
+	handler.ServeHTTP(retry, httptest.NewRequest(http.MethodPost, "/api/logs/7/retry", nil))
+	if retry.Code != http.StatusConflict {
+		t.Fatalf("retry status=%d body=%s", retry.Code, retry.Body.String())
+	}
+
+	for _, path := range []string{
+		"/api/logs?page=NaN",
+		"/api/logs?page_size=101",
+		"/api/logs?start_time=not-a-time",
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("%s status=%d, want 400", path, response.Code)
+		}
+	}
+}
+
+func TestJSONBodyLimitAndTrailingValues(t *testing.T) {
+	handler := NewHandler(AdminConfig{}, &mockConfigRepo{}, &mockAuditRepo{}, nil)
+	body := `{"system_code":"A","system_name":"A-SYSTEM","enabled":true,"extra":"` +
+		strings.Repeat("x", (1<<20)+1) + `"}`
+	large := httptest.NewRecorder()
+	handler.ServeHTTP(large, httptest.NewRequest(http.MethodPost, "/api/systems", strings.NewReader(body)))
+	if large.Code != http.StatusBadRequest {
+		t.Fatalf("large JSON status=%d, want 400", large.Code)
+	}
+
+	trailing := httptest.NewRecorder()
+	handler.ServeHTTP(trailing, httptest.NewRequest(http.MethodPost, "/api/systems",
+		strings.NewReader(`{"system_code":"A","system_name":"A-SYSTEM"} {}`)))
+	if trailing.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status=%d, want 400", trailing.Code)
+	}
+}

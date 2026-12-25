@@ -1,0 +1,118 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+)
+
+type Retryer interface {
+	Retry(ctx context.Context, log *esb.CallLog) (*esb.CallLog, error)
+}
+
+type handler struct {
+	cfg       AdminConfig
+	cfgRepo   esb.ConfigRepo
+	auditRepo esb.AuditRepo
+	retryer   Retryer
+}
+
+func NewHandler(cfg AdminConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo, retryer Retryer) http.Handler {
+	h := &handler{cfg: cfg.withDefaults(), cfgRepo: cfgRepo, auditRepo: auditRepo, retryer: retryer}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/", h.handleAPI)
+	mux.HandleFunc("/healthz", h.handleHealth)
+	mux.HandleFunc("/Esb", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/Esb/", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/", h.handleStatic)
+	return mux
+}
+
+func (h *handler) handleAPI(w http.ResponseWriter, r *http.Request) {
+	if !h.authorize(r) {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "admin authentication required")
+		return
+	}
+	switch {
+	case r.URL.Path == "/api/systems" || strings.HasPrefix(r.URL.Path, "/api/systems/"):
+		h.handleSystems(w, r)
+	case r.URL.Path == "/api/services" || strings.HasPrefix(r.URL.Path, "/api/services/"):
+		h.handleServices(w, r)
+	case r.URL.Path == "/api/logs" || strings.HasPrefix(r.URL.Path, "/api/logs/"):
+		h.handleLogs(w, r)
+	default:
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "API route not found")
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]string{"code": code, "message": message})
+}
+
+func (h *handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	sqliteOK := repoHealthy(h.cfgRepo, r.Context())
+	mysqlOK := repoHealthy(h.auditRepo, r.Context())
+	status := http.StatusOK
+	if !sqliteOK || !mysqlOK {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, map[string]any{"status": map[bool]string{true: "ok", false: "error"}[sqliteOK && mysqlOK], "sqlite": sqliteOK, "mysql": mysqlOK})
+}
+
+func repoHealthy(repo any, ctx context.Context) bool {
+	if repo == nil {
+		return false
+	}
+	if pinger, ok := repo.(interface{ Ping(context.Context) error }); ok {
+		return pinger.Ping(ctx) == nil
+	}
+	return true
+}
+
+func (h *handler) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	root, err := filepath.Abs(h.cfg.WebDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "static root unavailable")
+		return
+	}
+	requestPath := strings.TrimPrefix(r.URL.Path, "/")
+	cleaned := filepath.Clean(filepath.FromSlash(requestPath))
+	if cleaned == "." {
+		cleaned = "index.html"
+	}
+	full := filepath.Join(root, cleaned)
+	relative, err := filepath.Rel(root, full)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
+		writeError(w, http.StatusBadRequest, "INVALID_PATH", "invalid path")
+		return
+	}
+	info, err := os.Stat(full)
+	if err == nil && !info.IsDir() {
+		http.ServeFile(w, r, full)
+		return
+	}
+	http.ServeFile(w, r, filepath.Join(root, "index.html"))
+}

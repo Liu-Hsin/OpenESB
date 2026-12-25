@@ -1,0 +1,202 @@
+package syncproxy
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+type transportPool struct {
+	mu      sync.RWMutex
+	clients map[string]*http.Client
+	cfg     HandlerConfig
+}
+
+func newTransportPool(cfg HandlerConfig) *transportPool {
+	return &transportPool{clients: make(map[string]*http.Client), cfg: cfg}
+}
+
+func (p *transportPool) client(target *url.URL) *http.Client {
+	key := strings.ToLower(target.Scheme + "://" + target.Host)
+	p.mu.RLock()
+	client := p.clients[key]
+	p.mu.RUnlock()
+	if client != nil {
+		return client
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if client = p.clients[key]; client != nil {
+		return client
+	}
+	dialer := &net.Dialer{Timeout: p.cfg.ConnectTimeout, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       128,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: p.cfg.ResponseHeaderTimeout,
+		TLSHandshakeTimeout:   5 * time.Second,
+	}
+	if p.cfg.StrictSSRF {
+		transport.Proxy = nil
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if err := validatePublicHost(host); err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("resolve target host: %w", err)
+			}
+			if len(ips) == 0 {
+				return nil, errors.New("SSRF blocked: target has no resolved addresses")
+			}
+			for _, addr := range ips {
+				if !isPublicIP(addr.IP) {
+					return nil, fmt.Errorf("SSRF blocked: target resolved to non-public IP %s", addr.IP)
+				}
+			}
+			var lastErr error
+			for _, addr := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.IP.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
+		}
+	} else {
+		transport.DialContext = dialer.DialContext
+	}
+	client = &http.Client{
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	p.clients[key] = client
+	return client
+}
+
+func (h *Handler) forward(
+	ctx context.Context,
+	target, method string,
+	inbound *http.Request,
+	body []byte,
+	systemName, serviceID, requestID string,
+) (*http.Response, error) {
+	u, err := url.Parse(target)
+	if err != nil {
+		return nil, fmt.Errorf("parse target URL: %w", err)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	outboundURL := *u
+	outboundURL.RawQuery = mergeQuery(u.RawQuery, inbound.URL.RawQuery)
+	req, err := http.NewRequestWithContext(ctx, method, outboundURL.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("create upstream request: %w", err)
+	}
+	blocked := connectionHeaderNames(inbound.Header)
+	for name, values := range inbound.Header {
+		if blocked[http.CanonicalHeaderKey(name)] || !allowedOutboundHeader(name, h.cfg.PassThroughHeaders) {
+			continue
+		}
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
+	req.Header.Set("X-ESB-Request-Id", requestID)
+	req.Header.Set("X-ESB-System-Name", systemName)
+	req.Header.Set("Service-Id", serviceID)
+	req.Header.Del("X-ESB-Service-Id")
+	return h.clients.client(u).Do(req)
+}
+
+func allowedOutboundHeader(name string, allowlist []string) bool {
+	lower := strings.ToLower(name)
+	if lower == "host" || lower == "content-length" || lower == "connection" ||
+		lower == "proxy-connection" || lower == "proxy-authorization" ||
+		lower == "proxy-authenticate" || lower == "keep-alive" || lower == "transfer-encoding" ||
+		lower == "upgrade" || lower == "te" || lower == "trailer" ||
+		strings.HasPrefix(lower, "x-esb-") {
+		return false
+	}
+	if len(allowlist) == 0 {
+		return true
+	}
+	for _, permitted := range allowlist {
+		if strings.EqualFold(strings.TrimSpace(permitted), name) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeQuery(targetQuery, requestQuery string) string {
+	if targetQuery == "" {
+		return requestQuery
+	}
+	if requestQuery == "" {
+		return targetQuery
+	}
+	return targetQuery + "&" + requestQuery
+}
+
+func copyResponse(w http.ResponseWriter, source http.Header, status int, body []byte, requestID string) {
+	blocked := connectionHeaderNames(source)
+	for name, values := range source {
+		if blocked[http.CanonicalHeaderKey(name)] || isHopByHop(name) ||
+			strings.EqualFold(name, "Content-Length") {
+			continue
+		}
+		for _, value := range values {
+			w.Header().Add(name, value)
+		}
+	}
+	w.Header().Set("X-ESB-Request-Id", requestID)
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func connectionHeaderNames(header http.Header) map[string]bool {
+	blocked := make(map[string]bool)
+	for _, value := range header.Values("Connection") {
+		for _, name := range strings.Split(value, ",") {
+			name = http.CanonicalHeaderKey(strings.TrimSpace(name))
+			if name != "" {
+				blocked[name] = true
+			}
+		}
+	}
+	return blocked
+}
+
+func isHopByHop(name string) bool {
+	switch strings.ToLower(name) {
+	case "connection", "proxy-connection", "keep-alive", "proxy-authenticate",
+		"proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
