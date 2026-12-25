@@ -16,7 +16,7 @@ import (
 const callLogSelect = `SELECT id, request_id, system_name, service_id, src_path, target_url,
 	http_method, req_headers_json, req_params_json, req_body, resp_headers_json, resp_body,
 	resp_status, esb_status, duration_ms, error_msg, retry_of_request_id, attempt_no,
-	CAST(UNIX_TIMESTAMP(created_at) * 1000 AS SIGNED) FROM esb_call_log`
+	CAST(TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', created_at) * 1000 + MICROSECOND(created_at) DIV 1000 AS SIGNED) FROM esb_call_log`
 
 func (s *MySQLStore) GetByID(ctx context.Context, id int64) (*esb.CallLog, error) {
 	call, err := scanCallLog(s.db.QueryRowContext(ctx, callLogSelect+" WHERE id = ?", id))
