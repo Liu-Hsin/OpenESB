@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/openesb/forwardmq/internal/ssrf"
 )
 
 type transportPool struct {
@@ -25,8 +23,11 @@ func newTransportPool(cfg HandlerConfig) *transportPool {
 	return &transportPool{clients: make(map[string]*http.Client), cfg: cfg}
 }
 
-func (p *transportPool) client(target *url.URL) *http.Client {
+func (p *transportPool) client(target *url.URL, allowPrivateTarget bool) *http.Client {
 	key := strings.ToLower(target.Scheme + "://" + target.Host)
+	if allowPrivateTarget {
+		key += "|allow-private"
+	}
 	p.mu.RLock()
 	client := p.clients[key]
 	p.mu.RUnlock()
@@ -54,7 +55,7 @@ func (p *transportPool) client(target *url.URL) *http.Client {
 			if err != nil {
 				return nil, err
 			}
-			if err := validatePublicHost(host, port, p.cfg.SSRFAllowlist); err != nil {
+			if err := validatePublicHost(host, allowPrivateTarget); err != nil {
 				return nil, err
 			}
 			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
@@ -65,7 +66,7 @@ func (p *transportPool) client(target *url.URL) *http.Client {
 				return nil, errors.New("SSRF blocked: target has no resolved addresses")
 			}
 			for _, addr := range ips {
-				if !isPublicIP(addr.IP) && !ssrf.AllowsPrivateAddress(addr.IP.String(), port, p.cfg.SSRFAllowlist) {
+				if !isPublicIP(addr.IP) && !(allowPrivateTarget && addr.IP.IsPrivate()) {
 					return nil, fmt.Errorf("SSRF blocked: target resolved to non-public IP %s", addr.IP)
 				}
 			}
@@ -98,6 +99,7 @@ func (h *Handler) forward(
 	inbound *http.Request,
 	body []byte,
 	systemName, serviceID, requestID string,
+	allowPrivateTarget bool,
 ) (*http.Response, error) {
 	u, err := url.Parse(target)
 	if err != nil {
@@ -123,7 +125,7 @@ func (h *Handler) forward(
 	req.Header.Set("X-ESB-System-Name", systemName)
 	req.Header.Set("Service-Id", serviceID)
 	req.Header.Del("X-ESB-Service-Id")
-	return h.clients.client(u).Do(req)
+	return h.clients.client(u, allowPrivateTarget).Do(req)
 }
 
 func allowedOutboundHeader(name string, allowlist []string) bool {

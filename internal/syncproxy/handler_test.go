@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openesb/forwardmq/internal/ssrf"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -219,21 +219,25 @@ func TestStrictSSRFRejectsLoopbackTarget(t *testing.T) {
 	}
 }
 
-func TestStrictSSRFAcceptsOnlyAllowlistedPrivateTarget(t *testing.T) {
-	allowlist, err := ssrf.ParseAllowlist("10.32.6.17:8000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateTarget("http://10.32.6.17:8000/sap", true, allowlist); err != nil {
-		t.Fatalf("allowlisted private target rejected: %v", err)
-	}
-	for _, target := range []string{
-		"http://10.32.6.17:8001/sap",
-		"http://10.32.6.18:8000/sap",
-		"http://127.0.0.1:8000/sap",
+func TestStrictSSRFAllowsPrivateTargetOnlyWithServicePermission(t *testing.T) {
+	privateTarget := "http://" + net.JoinHostPort(net.IPv4(10, 20, 30, 40).String(), "8000") + "/resource"
+	for _, test := range []struct {
+		target              string
+		privatePermissionOK bool
+	}{
+		{target: privateTarget, privatePermissionOK: true},
+		{target: "http://[fd00::1]:8000/resource", privatePermissionOK: true},
+		{target: "http://127.0.0.1:8000/resource"},
+		{target: "http://169.254.1.1:8000/resource"},
+		{target: "http://[::1]:8000/resource"},
+		{target: "http://[fe80::1]:8000/resource"},
 	} {
-		if err := validateTarget(target, true, allowlist); err == nil {
-			t.Errorf("non-allowlisted target %q accepted", target)
+		if err := validateTarget(test.target, true, false); err == nil {
+			t.Errorf("target without explicit permission %q accepted", test.target)
+		}
+		err := validateTarget(test.target, true, true)
+		if (err == nil) != test.privatePermissionOK {
+			t.Errorf("validateTarget(%q, private permission) err=%v", test.target, err)
 		}
 	}
 }
@@ -282,11 +286,14 @@ func TestTransportPoolReusesHTTPClientByOrigin(t *testing.T) {
 	first, _ := url.Parse("http://example.test/one")
 	second, _ := url.Parse("http://EXAMPLE.TEST/two")
 	third, _ := url.Parse("https://example.test/one")
-	if pool.client(first) != pool.client(second) {
+	if pool.client(first, false) != pool.client(second, false) {
 		t.Fatal("same origin should reuse an HTTP client")
 	}
-	if pool.client(first) == pool.client(third) {
+	if pool.client(first, false) == pool.client(third, false) {
 		t.Fatal("different schemes must not share a transport")
+	}
+	if pool.client(first, false) == pool.client(first, true) {
+		t.Fatal("private-target permissions must not share a transport")
 	}
 }
 

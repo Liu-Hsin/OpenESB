@@ -11,17 +11,18 @@ type System struct {
 }
 
 type Service struct {
-	ID                int64  `json:"id"`
-	SystemID          int64  `json:"system_id"`
-	ServiceID         string `json:"service_id"`
-	ServiceName       string `json:"service_name"`
-	TargetURL         string `json:"target_url"`
-	HTTPMethod        string `json:"http_method"`
-	TimeoutMS         int    `json:"timeout_ms"`
-	TransformRuleJSON string `json:"transform_rule_json"`
-	Enabled           bool   `json:"enabled"`
-	CreatedAt         int64  `json:"created_at"`
-	UpdatedAt         int64  `json:"updated_at"`
+	ID                 int64  `json:"id"`
+	SystemID           int64  `json:"system_id"`
+	ServiceID          string `json:"service_id"`
+	ServiceName        string `json:"service_name"`
+	TargetURL          string `json:"target_url"`
+	HTTPMethod         string `json:"http_method"`
+	TimeoutMS          int    `json:"timeout_ms"`
+	TransformRuleJSON  string `json:"transform_rule_json"`
+	Enabled            bool   `json:"enabled"`
+	AllowPrivateTarget bool   `json:"allow_private_target"`
+	CreatedAt          int64  `json:"created_at"`
+	UpdatedAt          int64  `json:"updated_at"`
 }
 
 type CallLog struct {

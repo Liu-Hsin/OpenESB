@@ -126,6 +126,7 @@ type Service struct {
     TimeoutMS         int    `json:"timeout_ms"`
     TransformRuleJSON string `json:"transform_rule_json"`
     Enabled           bool   `json:"enabled"`
+    AllowPrivateTarget bool   `json:"allow_private_target"`
     CreatedAt         int64  `json:"created_at"`
     UpdatedAt         int64  `json:"updated_at"`
 }
@@ -175,6 +176,7 @@ type LogQuery struct {
 - 驱动：`modernc.org/sqlite`（纯 Go，无需 CGO/GCC）
 - 连接参数：`PRAGMA journal_mode=WAL`、`PRAGMA busy_timeout=5000`、`PRAGMA foreign_keys=ON`
 - 启动自动执行 `CREATE TABLE IF NOT EXISTS`，DDL 见 `docs/requirements.md` 第 5.1 节
+- 旧配置库自动迁移新增的 `allow_private_target` 列，既有服务默认关闭私网访问授权
 - CRUD 要点：
   - `CreateSystem` / `CreateService` 捕获唯一键冲突，返回 `ErrDuplicate`
   - `GetService` 通过 `JOIN sys_system` 或先用 `systemID` 查询，确保服务归属正确
@@ -206,7 +208,7 @@ type LogQuery struct {
 | GET | `/api/logs/{id}` | 返回完整 `CallLog`（含 JSON 头与报文） |
 | POST | `/api/logs/{id}/retry` | 查原记录 → 调用 `retryer.Retry(ctx, log)` → 返回新 `CallLog` `201` |
 
-**校验**：`target_url` 必须 http/https 且 Host 非空；`StrictSSRF` 开启时拒绝私网/链路本地地址；`transform_rule_json` 非空时须为合法 JSON。
+**校验**：`target_url` 必须 http/https 且 Host 非空；`StrictSSRF` 开启时私网仅在服务配置 `allow_private_target=true` 时允许，localhost、链路本地与元数据地址始终拒绝；`transform_rule_json` 非空时须为合法 JSON。
 
 ### 4.4 Vue 静态托管（`handler.go`）
 

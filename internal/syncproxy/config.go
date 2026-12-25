@@ -4,13 +4,10 @@ import (
 	"log/slog"
 	"os"
 	"time"
-
-	"github.com/openesb/forwardmq/internal/ssrf"
 )
 
 type HandlerConfig struct {
 	StrictSSRF            bool
-	SSRFAllowlist         ssrf.Allowlist
 	MaxBodyBytes          int64
 	MaxTimeoutMS          int
 	ConnectTimeout        time.Duration

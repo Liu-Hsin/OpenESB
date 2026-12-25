@@ -39,7 +39,6 @@ func TestLoadConfigESBEnvironment(t *testing.T) {
 	t.Setenv("ESB_REQUEST_TIMEOUT_MS", "15000")
 	t.Setenv("ESB_MAX_BODY_BYTES", "2097152")
 	t.Setenv("ESB_STRICT_SSRF", "false")
-	t.Setenv("ESB_SSRF_ALLOWLIST", "10.32.6.17:8000")
 
 	cfg, err := loadConfig([]string{"forwardmq"})
 	if err != nil {
@@ -48,12 +47,8 @@ func TestLoadConfigESBEnvironment(t *testing.T) {
 	if cfg.APIAddr != "127.0.0.1:8181" || cfg.SQLitePath != sqlitePath ||
 		cfg.MySQLDSN != "user:pass@tcp(localhost:3306)/esb" || cfg.WebDir != webDir ||
 		cfg.AdminToken != "admin-token" || cfg.RequestTimeoutMS != 15000 ||
-		cfg.MaxBodyBytes != 2097152 || cfg.ESBStrictSSRF ||
-		len(cfg.ESBSSRFAllowlist) != 1 {
+		cfg.MaxBodyBytes != 2097152 || cfg.ESBStrictSSRF {
 		t.Fatalf("ESB environment config=%+v", cfg)
-	}
-	if _, ok := cfg.ESBSSRFAllowlist["10.32.6.17:8000"]; !ok {
-		t.Fatalf("SSRF allowlist was not loaded: %#v", cfg.ESBSSRFAllowlist)
 	}
 }
 
@@ -66,7 +61,6 @@ func TestLoadConfigRejectsInvalidESBEnvironment(t *testing.T) {
 		{name: "request timeout", key: "ESB_REQUEST_TIMEOUT_MS", value: "not-an-int"},
 		{name: "body limit", key: "ESB_MAX_BODY_BYTES", value: "not-an-int"},
 		{name: "strict SSRF", key: "ESB_STRICT_SSRF", value: "not-a-bool"},
-		{name: "SSRF allowlist", key: "ESB_SSRF_ALLOWLIST", value: "10.32.6.17"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("ESB_REQUEST_TIMEOUT_MS", "10000")

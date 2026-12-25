@@ -94,6 +94,7 @@ export interface Service {
   timeout_ms: number
   transform_rule_json: string
   enabled: boolean
+  allow_private_target: boolean
   created_at: number
   updated_at: number
 }
@@ -135,7 +136,8 @@ export interface CallLog {
 ### 3.2 服务配置页（`/services`）
 
 - 顶部按系统筛选，列表展示：所属系统、服务编号、服务名称、目标地址、超时、启用状态
-- 新增/编辑弹窗字段：`system_id`、`service_id`、`service_name`、`target_url`、`http_method`、`timeout_ms`、`transform_rule_json`、`enabled`
+- 新增/编辑弹窗字段：`system_id`、`service_id`、`service_name`、`target_url`、`http_method`、`timeout_ms`、`transform_rule_json`、`enabled`、`allow_private_target`
+- 默认严格 SSRF 防护拒绝私有网段；仅可在服务配置中显式授权该服务访问 RFC1918 / IPv6 ULA 私有网段，localhost、链路本地与元数据地址仍拒绝
 - `target_url` 前端校验 http/https 格式；`transform_rule_json` 非空时校验 JSON 合法性
 - 展示调用示例（curl 片段），含 `X-ESB-System-Name`、`X-ESB-Request-Id`、`Service-Id` 三个头
 

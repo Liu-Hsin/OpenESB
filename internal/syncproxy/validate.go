@@ -6,8 +6,6 @@ import (
 	"net"
 	"net/url"
 	"strings"
-
-	"github.com/openesb/forwardmq/internal/ssrf"
 )
 
 func validateRequiredHeaders(header mapHeader) error {
@@ -72,7 +70,7 @@ func supportedMethod(method string) bool {
 	}
 }
 
-func validateTarget(raw string, strict bool, allowlist ssrf.Allowlist) error {
+func validateTarget(raw string, strict, allowPrivateTarget bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return fmt.Errorf("parse target URL: %w", err)
@@ -83,33 +81,22 @@ func validateTarget(raw string, strict bool, allowlist ssrf.Allowlist) error {
 		return errors.New("target URL must be an http(s) URL with a host and no user information")
 	}
 	if strict {
-		port := u.Port()
-		if port == "" {
-			if u.Scheme == "http" {
-				port = "80"
-			} else {
-				port = "443"
-			}
-		}
-		if err := validatePublicHost(u.Hostname(), port, allowlist); err != nil {
+		if err := validatePublicHost(u.Hostname(), allowPrivateTarget); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validatePublicHost(host, port string, allowlist ssrf.Allowlist) error {
+func validatePublicHost(host string, allowPrivateTarget bool) error {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		strings.HasSuffix(host, ".local") || host == "metadata" ||
 		strings.HasSuffix(host, ".metadata") || host == "metadata.google.internal" {
 		return fmt.Errorf("SSRF blocked: target host %q is not allowed", host)
 	}
-	if ssrf.AllowsPrivateAddress(host, port, allowlist) {
-		return nil
-	}
 	if ip := net.ParseIP(host); ip != nil {
-		if !isPublicIP(ip) {
+		if !isPublicIP(ip) && !(allowPrivateTarget && ip.IsPrivate()) {
 			return fmt.Errorf("SSRF blocked: target IP %s is not public", host)
 		}
 		return nil
