@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api/client'
 import { toast } from '../api/toast'
 import type { CallLog, EsbStatus, System } from '../api/types'
-import { formatDate, statusClass, statusLabel, toIsoFromLocalInput } from '../utils'
+import { formatDate, statusClass, statusLabel, toUnixMillisecondsFromLocalInput } from '../utils'
 import LogDetailDrawer from '../components/LogDetailDrawer.vue'
 
 const route = useRoute()
@@ -26,8 +26,8 @@ async function load(): Promise<void> {
   loading.value = true
   try {
     const result = await api.logs({
-      start_time: toIsoFromLocalInput(filters.start_time),
-      end_time: toIsoFromLocalInput(filters.end_time),
+      start_time: toUnixMillisecondsFromLocalInput(filters.start_time),
+      end_time: toUnixMillisecondsFromLocalInput(filters.end_time),
       system_name: filters.system_name || undefined,
       service_id: filters.service_id || undefined,
       request_id: filters.request_id || undefined,

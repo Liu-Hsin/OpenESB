@@ -3,14 +3,14 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api } from '../api/client'
 import type { CallLog } from '../api/types'
-import { formatDate, statusClass, statusLabel, toIsoFromLocalInput, toLocalDateTimeInput } from '../utils'
+import { formatDate, statusClass, statusLabel } from '../utils'
 
 const logs = ref<CallLog[]>([])
 const total24h = ref(0)
 const totalAll = ref(0)
 const loading = ref(false)
 const errors = ref<string[]>([])
-const sampleSize = 200
+const sampleSize = 100
 const successCount = computed(() => logs.value.filter((log) => log.esb_status === 'OK').length)
 const failedCount = computed(() => logs.value.filter((log) => log.esb_status !== 'OK').length)
 const successRate = computed(() => logs.value.length ? Math.round(successCount.value / logs.value.length * 1000) / 10 : 0)
@@ -48,7 +48,7 @@ async function load(): Promise<void> {
   const start = new Date(end.getTime() - 24 * 60 * 60 * 1000)
   try {
     const [recent, all] = await Promise.all([
-      api.logs({ start_time: toIsoFromLocalInput(toLocalDateTimeInput(start)), end_time: toIsoFromLocalInput(toLocalDateTimeInput(end)), page: 1, page_size: sampleSize }),
+      api.logs({ start_time: start.getTime(), end_time: end.getTime(), page: 1, page_size: sampleSize }),
       api.logs({ page: 1, page_size: 1 }),
     ])
     logs.value = recent.items
