@@ -29,7 +29,7 @@ func TestInsertAndExistsSuccessfulRequest(t *testing.T) {
 			"response", 200, "OK", int64(12), nil, nil, 1, sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(7, 1))
 	call := &esb.CallLog{
-		RequestID: "req-1", SystemName: "A", ServiceID: "SVC", SrcPath: "/Esb/Service/A",
+		RequestID: "req-1", SystemCode: "A", ServiceID: "SVC", SrcPath: "/Esb/Service/A",
 		TargetURL: "https://api.example.test", HTTPMethod: "POST",
 		ReqHeaders: map[string]string{"X-Test": "v"},
 		ReqParams:  map[string][]string{"q": {"one"}},
@@ -56,13 +56,13 @@ func TestQueryUsesParameterizedFiltersAndScansJSON(t *testing.T) {
 	store, mock := mockStore(t)
 	query := esb.LogQuery{
 		StartTime:  time.UnixMilli(1700000000000).UnixMilli(),
-		SystemName: "A' OR 1=1 --", ServiceID: "SVC", Page: 2, PageSize: 25,
+		SystemCode: "A' OR 1=1 --", ServiceID: "SVC", Page: 2, PageSize: 25,
 	}
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT COUNT(*) FROM esb_call_log WHERE created_at >= ? AND system_name = ? AND service_id = ?")).
-		WithArgs(sqlmock.AnyArg(), query.SystemName, query.ServiceID).
+		WithArgs(sqlmock.AnyArg(), query.SystemCode, query.ServiceID).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(27))
 	mock.ExpectQuery(regexp.QuoteMeta("ORDER BY id DESC LIMIT ? OFFSET ?")).
-		WithArgs(sqlmock.AnyArg(), query.SystemName, query.ServiceID, 25, 25).
+		WithArgs(sqlmock.AnyArg(), query.SystemCode, query.ServiceID, 25, 25).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "request_id", "system_name", "service_id", "src_path", "target_url",
 			"http_method", "req_headers_json", "req_params_json", "req_body",

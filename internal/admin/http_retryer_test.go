@@ -23,7 +23,7 @@ func TestHTTPRetryerSendsTokenAndDecodesResult(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(esb.CallLog{
-			RequestID: "retry-1", SystemName: old.SystemName, ServiceID: old.ServiceID,
+			RequestID: "retry-1", SystemCode: old.SystemCode, ServiceID: old.ServiceID,
 			RetryOfRequestID: old.RequestID, AttemptNo: old.AttemptNo + 1, ESBStatus: "OK",
 		})
 	}))
@@ -31,7 +31,7 @@ func TestHTTPRetryerSendsTokenAndDecodesResult(t *testing.T) {
 
 	retryer := NewHTTPRetryer(server.URL, "secret")
 	created, err := retryer.Retry(context.Background(), &esb.CallLog{
-		RequestID: "orig-1", SystemName: "A", ServiceID: "SVC", AttemptNo: 1,
+		RequestID: "orig-1", SystemCode: "A", ServiceID: "SVC", AttemptNo: 1,
 	})
 	if err != nil {
 		t.Fatal(err)

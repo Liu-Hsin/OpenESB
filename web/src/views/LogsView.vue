@@ -143,12 +143,11 @@ onMounted(async () => {
     </div>
     <form class="panel filter-panel" @submit.prevent="search">
       <div class="filter-grid">
-        <label class="field field-span range-field"><span>调用时间范围 <small>选择区间后自动查询；点击已选区间可清除</small></span><input ref="rangeInput" placeholder="选择开始 — 结束时间" /></label>
         <label class="field"><span>系统名称</span><select v-model="filters.system_name"><option value="">全部系统</option><option v-for="system in systems" :key="system.id" :value="system.system_name">{{ system.system_name }}</option></select></label>
         <label class="field"><span>服务编号</span><input v-model.trim="filters.service_id" placeholder="输入服务编号" /></label>
         <label class="field"><span>Request ID</span><input v-model.trim="filters.request_id" placeholder="输入请求标识" /></label>
         <label class="field"><span>调用状态</span><select v-model="filters.esb_status"><option value="">全部状态</option><option value="OK">成功</option><option value="REJECTED">已拒绝</option><option value="UPSTREAM_ERROR">上游错误</option><option value="TIMEOUT">超时</option></select></label>
-        <div class="filter-submit"><div class="range-presets"><span class="range-caption">快捷范围</span><button type="button" class="preset-chip" @click="applyRange(1)">近 1 小时</button><button type="button" class="preset-chip" @click="applyRange(24)">近 24 小时</button><button type="button" class="preset-chip" @click="applyRange('today')">今天</button></div><button class="button primary" :disabled="loading">查询日志</button><button type="button" class="button secondary" @click="Object.assign(filters, { start_time: '', end_time: '', system_name: '', service_id: '', request_id: '', esb_status: '' }); rangePicker?.clear(); search()">重置</button></div>
+        <div class="filter-submit"><input ref="rangeInput" class="range-input" placeholder="开始 — 结束时间" /><div class="range-presets"><button type="button" class="preset-chip" @click="applyRange(1)">近 1 小时</button><button type="button" class="preset-chip" @click="applyRange(24)">近 24 小时</button><button type="button" class="preset-chip" @click="applyRange('today')">今天</button></div><div class="filter-actions"><button class="button primary" :disabled="loading">查询日志</button><button type="button" class="button secondary" @click="Object.assign(filters, { start_time: '', end_time: '', system_name: '', service_id: '', request_id: '', esb_status: '' }); rangePicker?.clear(); search()">重置</button></div></div>
       </div>
     </form>
     <div class="panel">

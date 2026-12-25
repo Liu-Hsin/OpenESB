@@ -23,7 +23,7 @@ func TestAsyncInsertNeverBlocksAndDedupIsLocal(t *testing.T) {
 	}
 	defer store.Close()
 
-	call := &esb.CallLog{RequestID: "req-1", SystemName: "A", ServiceID: "SVC", ESBStatus: "OK"}
+	call := &esb.CallLog{RequestID: "req-1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"}
 	start := time.Now()
 	for i := 0; i < 10; i++ {
 		_, _ = store.Insert(context.Background(), call)
@@ -56,8 +56,8 @@ func TestAsyncStoreFlushBatchUsesMultiRowInsert(t *testing.T) {
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO esb_call_log")).
 		WillReturnResult(sqlmock.NewResult(1, 2))
 	batch := []*esb.CallLog{
-		{RequestID: "r1", SystemName: "A", ServiceID: "SVC", ESBStatus: "OK"},
-		{RequestID: "r2", SystemName: "A", ServiceID: "SVC", ESBStatus: "OK"},
+		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+		{RequestID: "r2", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
 	}
 	if err := store.flushBatch(context.Background(), batch); err != nil {
 		t.Fatal(err)

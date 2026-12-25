@@ -33,12 +33,12 @@ func TestRetryReplaysAndLinksNewAttempt(t *testing.T) {
 	audit := &testAuditRepo{}
 	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
 		&testConfigRepo{
-			system: esb.System{ID: 11, SystemCode: "A", SystemName: "A-SYSTEM", Enabled: true},
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
 			service: esb.Service{ID: 12, SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL,
 				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true},
 		}, audit)
 	old := &esb.CallLog{
-		RequestID: "original", SystemName: "A-SYSTEM", ServiceID: "SVC", SrcPath: "/Esb/Service/A",
+		RequestID: "original", SystemCode: "A", ServiceID: "SVC", SrcPath: "/Esb/Service/A",
 		TargetURL: upstream.URL, HTTPMethod: http.MethodPost,
 		ReqHeaders: map[string]string{"Authorization": "***", "Content-Type": "application/json"},
 		ReqParams:  map[string][]string{"repeated": {"one", "two"}},

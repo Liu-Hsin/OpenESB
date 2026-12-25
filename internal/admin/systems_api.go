@@ -70,9 +70,9 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 }
 
 func validSystem(s esb.System) bool {
-	code, name := strings.TrimSpace(s.SystemCode), strings.TrimSpace(s.SystemName)
-	if code == "" || len(code) > 128 || name == "" || len(name) > 128 ||
-		len(s.Description) > 4096 || !utf8.ValidString(code) || !utf8.ValidString(name) {
+	code := strings.TrimSpace(s.SystemCode)
+	if code == "" || len(code) > 128 ||
+		len(s.Description) > 4096 || !utf8.ValidString(code) || !utf8.ValidString(s.Description) {
 		return false
 	}
 	for _, char := range code {

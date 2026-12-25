@@ -51,7 +51,7 @@ func (s *MySQLStore) Insert(ctx context.Context, call *esb.CallLog) (int64, erro
 		 resp_status, esb_status, duration_ms, error_msg, retry_of_request_id,
 		 attempt_no, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		call.RequestID, call.SystemName, call.ServiceID, call.SrcPath, call.TargetURL,
+		call.RequestID, call.SystemCode, call.ServiceID, call.SrcPath, call.TargetURL,
 		call.HTTPMethod, string(reqHeaders), string(reqParams), call.ReqBody,
 		respHeaders, call.RespBody, respStatus, call.ESBStatus, call.DurationMS,
 		nullableString(call.ErrorMsg), retryOf, attempt, createdAt)
