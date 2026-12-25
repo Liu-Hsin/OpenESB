@@ -54,9 +54,18 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	addr := envString("ESB_WEB_ADDR", ":8082")
 	dir := envString("ESB_WEB_DIR", "./web/dist")
+	upstream, err := parseAdminUpstream(envString("ESB_ADMIN_UPSTREAM", defaultAdminUpstream))
+	if err != nil {
+		logger.Error("esb-web invalid ESB_ADMIN_UPSTREAM", "error", err)
+		os.Exit(1)
+	}
+	upstreamLabel := "disabled"
+	if upstream != nil {
+		upstreamLabel = upstream.String()
+	}
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           newStaticHandler(dir),
+		Handler:           newWebHandler(dir, upstream, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
@@ -68,7 +77,7 @@ func main() {
 		defer shutdownCancel()
 		_ = server.Shutdown(shutdownCtx)
 	}()
-	logger.Info("esb-web listening", "addr", addr, "dir", dir)
+	logger.Info("esb-web listening", "addr", addr, "dir", dir, "admin_upstream", upstreamLabel)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("esb-web stopped", "error", err)
 		os.Exit(1)

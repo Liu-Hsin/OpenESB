@@ -1,15 +1,20 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestStaticHandlerServesAssetsAndSPAFallback(t *testing.T) {
+func newStaticTestDir(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>esb</html>"), 0o600); err != nil {
 		t.Fatal(err)
@@ -20,6 +25,15 @@ func TestStaticHandlerServesAssetsAndSPAFallback(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "assets", "app.js"), []byte("console.log(1)"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return dir
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestStaticHandlerServesAssetsAndSPAFallback(t *testing.T) {
+	dir := newStaticTestDir(t)
 	h := newStaticHandler(dir)
 
 	rec := httptest.NewRecorder()
@@ -36,5 +50,154 @@ func TestStaticHandlerServesAssetsAndSPAFallback(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for POST, got %d", rec.Code)
+	}
+}
+
+func TestWebHandlerProxiesAPIAndServesSPA(t *testing.T) {
+	dir := newStaticTestDir(t)
+	type echoPayload struct {
+		Method         string `json:"method"`
+		Path           string `json:"path"`
+		Query          string `json:"query"`
+		Token          string `json:"token"`
+		Body           string `json:"body"`
+		ForwardedFor   string `json:"forwarded_for"`
+		ForwardedProto string `json:"forwarded_proto"`
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Backend", "ok")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(echoPayload{
+			Method:         r.Method,
+			Path:           r.URL.Path,
+			Query:          r.URL.RawQuery,
+			Token:          r.Header.Get("X-Admin-Token"),
+			Body:           string(body),
+			ForwardedFor:   r.Header.Get("X-Forwarded-For"),
+			ForwardedProto: r.Header.Get("X-Forwarded-Proto"),
+		})
+	}))
+	defer backend.Close()
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newWebHandler(dir, target, discardLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/api/systems?foo=bar&x=1", strings.NewReader(`{"a":1}`))
+	req.Header.Set("X-Admin-Token", "secret")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("proxy status: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Backend") != "ok" {
+		t.Fatalf("response header not propagated: %v", rec.Header())
+	}
+	var got echoPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode echo: %v body=%s", err, rec.Body.String())
+	}
+	if got.Method != http.MethodPost || got.Path != "/api/systems" || got.Query != "foo=bar&x=1" {
+		t.Fatalf("request line not preserved: %+v", got)
+	}
+	if got.Token != "secret" || got.Body != `{"a":1}` {
+		t.Fatalf("headers/body not preserved: %+v", got)
+	}
+	if got.ForwardedFor == "" || got.ForwardedProto != "http" {
+		t.Fatalf("forwarded headers missing: %+v", got)
+	}
+
+	// SPA deep links must still be served locally instead of hitting the admin API.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/logs/123", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "esb") {
+		t.Fatalf("spa fallback: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Non-API write methods to static paths remain rejected.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /, got %d", rec.Code)
+	}
+}
+
+func TestWebHandlerReturnsJSONWhenAdminUnavailable(t *testing.T) {
+	dir := newStaticTestDir(t)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL, err := url.Parse(closed.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+
+	h := newWebHandler(dir, closedURL, discardLogger())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/logs?page=1", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("expected JSON content type, got %q", ct)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error body: %v body=%s", err, rec.Body.String())
+	}
+	if payload["code"] != "ESB_50202" || payload["message"] == "" {
+		t.Fatalf("unexpected error payload: %+v", payload)
+	}
+}
+
+func TestWebHandlerWithoutUpstreamServesStaticOnly(t *testing.T) {
+	dir := newStaticTestDir(t)
+	h := newWebHandler(dir, nil, discardLogger())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/systems", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "esb") {
+		t.Fatalf("expected static SPA fallback when proxy disabled: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestParseAdminUpstream(t *testing.T) {
+	valid := map[string]string{
+		"http://127.0.0.1:8081":        "http://127.0.0.1:8081",
+		" http://127.0.0.1:8081/ ":     "http://127.0.0.1:8081",
+		"https://esb-admin.internal":   "https://esb-admin.internal",
+		"http://[::1]:8081":            "http://[::1]:8081",
+	}
+	for raw, want := range valid {
+		got, err := parseAdminUpstream(raw)
+		if err != nil {
+			t.Fatalf("parse %q: unexpected error %v", raw, err)
+		}
+		if got == nil || got.String() != want {
+			t.Fatalf("parse %q: got %v want %s", raw, got, want)
+		}
+	}
+
+	for _, raw := range []string{"", "off", " OFF "} {
+		got, err := parseAdminUpstream(raw)
+		if err != nil || got != nil {
+			t.Fatalf("parse %q: want nil,nil got %v,%v", raw, got, err)
+		}
+	}
+
+	invalid := []string{
+		"ftp://127.0.0.1:8081",
+		"http://",
+		"http://user:pass@127.0.0.1:8081",
+		"http://127.0.0.1:8081/base",
+		"http://127.0.0.1:8081?x=1",
+		"http://127.0.0.1:8081#frag",
+	}
+	for _, raw := range invalid {
+		if got, err := parseAdminUpstream(raw); err == nil {
+			t.Fatalf("parse %q: expected error, got %v", raw, got)
+		}
 	}
 }
