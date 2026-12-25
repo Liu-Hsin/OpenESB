@@ -11,15 +11,10 @@ export function formatDate(value: number | string | null | undefined): string {
   return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' }).format(date)
 }
 
-export function toLocalDateTimeInput(date: Date): string {
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
-  return local.toISOString().slice(0, 16)
-}
-
-export function toIsoFromLocalInput(value: string): string | undefined {
+export function toUnixMillisecondsFromLocalInput(value: string): number | undefined {
   if (!value) return undefined
   const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
+  return Number.isNaN(date.getTime()) ? undefined : date.getTime()
 }
 
 export function statusLabel(status: string): string {

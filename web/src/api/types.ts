@@ -56,8 +56,8 @@ export interface CallLog {
 }
 
 export interface LogQuery {
-  start_time?: string
-  end_time?: string
+  start_time?: number
+  end_time?: number
   system_name?: string
   service_id?: string
   request_id?: string
