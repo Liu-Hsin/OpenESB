@@ -2,71 +2,115 @@
 
 配置驱动的**同步服务转发总线**：A 系统调用统一入口，携带系统名与服务编号，OpenESB 校验归属、按配置查得 B 系统接口地址，同步转发并将 B 的响应原路回传 A；全过程请求/响应头、请求参数与报文落库审计，失败仅由运维手动重试。
 
-> v1.0 的异步 WAL 消息队列基线仍保留在 `internal/gateway`、`internal/queue`、`internal/dispatcher`、`internal/forwarder`、`internal/retry` 中，作为可选异步模式与留痕，不参与同步主链路。
+> v2.1 起按故障域拆分为 **三个独立进程**（转发 / 管理 / 前端），任一组件故障不再拖垮其余进程。v1.0 的异步 WAL 消息队列基线保留在 `cmd/forwardmq` 与 `internal/gateway`、`internal/queue`、`internal/dispatcher`、`internal/forwarder`、`internal/retry` 中，不参与同步主链路。
 
 ## 架构速览
 
-| 层 | 目录 | 说明 |
+| 进程 | 入口 | 端口默认 | 依赖 | 职责 |
+|---|---|---|---|---|
+| `esb-proxy` | `cmd/esb-proxy` | `:8080` | SQLite 配置库（必需）；MySQL 审计库（可选，异步） | `/Esb/Service/{code}` 同步转发、归属校验、可选转换、内部重试执行 |
+| `esb-admin` | `cmd/esb-admin` | `:8081` | SQLite + MySQL（懒连接） | 系统/服务/日志管理 API；手动重试经内部 HTTP 调 `esb-proxy` |
+| `esb-web` | `cmd/esb-web` | `:8082` | `web/dist` 静态产物 | Vue 3 管理界面托管与 SPA 回退，API 基址由 `VITE_API_BASE` 指定 |
+
+**故障隔离**：MySQL 不可达时 `esb-proxy` 照常启动与转发，审计进有界队列异步重试并告警；`esb-admin` 不可用时转发不受影响；`esb-web` 构建或启动失败不影响后端。三进程共享同一份 SQLite 配置库（WAL 模式），配置热生效。
+
+| 共享层 | 目录 | 说明 |
 |---|---|---|
 | 共享契约 | `pkg/esb` | `System` / `Service` / `CallLog` 与 `ConfigRepo` / `AuditRepo` |
-| 同步转发引擎 | `internal/syncproxy` | 头校验、归属校验、查表、可选转换、同步转发、全量审计、手动重试 |
-| 配置库（SQLite） | `internal/configstore` | 系统与服务台账，配置热生效 |
-| 审计库（MySQL） | `internal/auditstore` | 调用日志，头与参数以 JSON 列存储 |
-| 管理 API | `internal/admin` | 系统/服务 CRUD、日志查询与详情、手动重试、Vue 静态托管 |
-| Vue 管理界面 | `web/` | Vue 3 + Vite，`web/dist` 构建产物已随仓库提供，由 Go 托管 |
-| 装配入口 | `cmd/forwardmq` | 单进程挂载 v2 同步链路、管理 API 与 v1 基线 |
+| 同步转发引擎 | `internal/syncproxy` | 校验链、转发、转换、审计、重试与内部重试端点 |
+| 配置库 | `internal/configstore` | SQLite 系统与服务台账 |
+| 审计库 | `internal/auditstore` | `AsyncStore` 有界队列 + 后台批量写 MySQL；本地防重放去重 |
 
 ## 构建
 
 ```powershell
 go mod tidy
-go build ./cmd/forwardmq
+go build -o esb-proxy.exe ./cmd/esb-proxy
+go build -o esb-admin.exe ./cmd/esb-admin
+go build -o esb-web.exe ./cmd/esb-web
+go build -o forwardmq.exe ./cmd/forwardmq   # 可选：v1 异步基线
 ```
 
-前端产物 `web/dist/` 不纳入版本库，运行前需先构建（Go 服务通过 `ESB_WEB_DIR` 默认托管 `./web/dist`）：
+前端产物 `web/dist/` 不纳入版本库，运行前需先构建；独立端口部署时通过 `VITE_API_BASE` 指向 `esb-admin`：
 
 ```powershell
 cd web
 npm ci
+$env:VITE_API_BASE = "http://localhost:8081"   # 同源部署可留空
 npm run build
 cd ..
 ```
 
 ## 运行
 
-**前置条件**：MySQL 审计库可用（启动会自动建表 `esb_call_log`），`ESB_MYSQL_DSN` 为必填项；管理界面需已执行上述前端构建。
+分别启动三个进程（顺序任意，无启动强依赖）：
 
 ```powershell
+# 1) 转发引擎：MySQL 未启动时依然可转发
+$env:ESB_SQLITE_PATH = "./data/esb_config.db"
 $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true&charset=utf8mb4"
-$env:ESB_ADMIN_TOKEN = "change-me-admin-token"   # 可选，设置后管理 API 需鉴权
-.\forwardmq.exe
+$env:ESB_INTERNAL_TOKEN = "change-me-internal-token"
+.\esb-proxy.exe
+
+# 2) 管理后端
+$env:ESB_ADMIN_ADDR = ":8081"
+$env:ESB_SQLITE_PATH = "./data/esb_config.db"
+$env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true&charset=utf8mb4"
+$env:ESB_PROXY_URL = "http://127.0.0.1:8080"
+$env:ESB_INTERNAL_TOKEN = "change-me-internal-token"
+$env:ESB_ADMIN_TOKEN = "change-me-admin-token"   # 可选
+.\esb-admin.exe
+
+# 3) 前端静态站
+$env:ESB_WEB_ADDR = ":8082"
+$env:ESB_WEB_DIR = "./web/dist"
+.\esb-web.exe
 ```
 
-启动后同一端口提供：
-- 管理界面：`http://localhost:8080/`
+启动后：
+- 管理界面：`http://localhost:8082/`
 - 转发入口：`http://localhost:8080/Esb/Service/{system_code}`
-- 管理 API：`http://localhost:8080/api/...`
+- 管理 API：`http://localhost:8081/api/...`
 
 ### 环境变量
 
+**esb-proxy**
+
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `ESB_MYSQL_DSN` | **必填** | MySQL 审计库 DSN |
-| `ESB_LISTEN_ADDR` | `:8080` | 监听地址（兼容 `FMQ_API_ADDR`） |
-| `ESB_SQLITE_PATH` | `./data/esb_config.db` | SQLite 配置库路径 |
-| `ESB_WEB_DIR` | `./web/dist` | Vue 构建产物目录 |
-| `ESB_ADMIN_TOKEN` | 空 | 非空时管理 API 要求 `X-Admin-Token` 或 Bearer Token |
+| `ESB_PROXY_ADDR` | `:8080` | 转发监听地址 |
+| `ESB_SQLITE_PATH` | `./data/esb_config.db` | 配置库路径（唯一必需依赖） |
+| `ESB_MYSQL_DSN` | 空 | 异步审计目标，可留空；不可达时仅告警不阻断转发 |
+| `ESB_INTERNAL_TOKEN` | 空 | 内部重试端点 `X-Internal-Token` 共享密钥 |
+| `ESB_STRICT_SSRF` | `true` | 严格 SSRF；私网默认拒绝，可按服务勾选「允许此服务访问私有网段」放行 RFC1918 / IPv6 ULA，localhost、链路本地与元数据地址始终拒绝 |
 | `ESB_REQUEST_TIMEOUT_MS` | `10000` | 同步转发默认超时（上限 300000） |
-| `ESB_MAX_BODY_BYTES` | `1048576` | 审计报文记录上限 |
-| `ESB_STRICT_SSRF` | `true` | 是否启用严格 SSRF 防护；开启时私网默认拒绝，可在服务配置中勾选「允许此服务访问私有网段」单独放行 RFC1918 / IPv6 ULA，localhost、链路本地与元数据地址始终拒绝 |
+| `ESB_MAX_BODY_BYTES` | `1048576` | 请求/响应报文上限 |
+| `ESB_AUDIT_QUEUE_SIZE` / `ESB_AUDIT_BATCH_SIZE` / `ESB_AUDIT_FLUSH_MS` | `8192` / `64` / `200` | 异步审计队列容量、批量条数、刷盘间隔 |
 
-亦支持 `-config config.yaml` 加载旧版 YAML 配置，环境变量优先级更高。完整配置见 `docs/requirements.md` 第 11 节。
+**esb-admin**
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `ESB_ADMIN_ADDR` | `:8081` | 管理 API 监听地址 |
+| `ESB_SQLITE_PATH` | `./data/esb_config.db` | 与 proxy 共享的配置库 |
+| `ESB_MYSQL_DSN` | 空 | MySQL 审计读库（懒连接，故障不阻断启动） |
+| `ESB_PROXY_URL` | `http://127.0.0.1:8080` | proxy 地址，用于手动重试 |
+| `ESB_INTERNAL_TOKEN` | 空 | 需与 proxy 一致 |
+| `ESB_ADMIN_TOKEN` | 空 | 非空时管理 API 要求 `X-Admin-Token` 或 Bearer Token |
+| `ESB_STRICT_SSRF` | `true` | 服务配置校验用 SSRF 策略 |
+
+**esb-web**
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `ESB_WEB_ADDR` | `:8082` | 静态站监听地址 |
+| `ESB_WEB_DIR` | `./web/dist` | Vue 构建产物目录 |
 
 ## 快速上手
 
 1. 打开管理界面 → **系统管理**：新增系统，填系统简称 `A` 与系统名称 `A-SYSTEM`，界面自动生成入口 `/Esb/Service/A`
-2. **服务配置**：为该系统新增服务，填服务编号 `SVC_ORDER_CREATE` 与 B 系统接口地址 `https://b.example.com/api/order`。若 B 系统在内网（RFC1918 / IPv6 ULA 私有网段），需勾选「允许此服务访问私有网段」；`localhost`、链路本地与元数据地址无论是否勾选都会被严格 SSRF 拒绝
-3. A 系统带上三个请求头调用入口：
+2. **服务配置**：为该系统新增服务，填服务编号 `SVC_ORDER_CREATE` 与 B 系统接口地址 `https://b.example.com/api/order`。若 B 系统在内网（RFC1918 / IPv6 ULA），勾选「允许此服务访问私有网段」；`localhost`、链路本地与元数据地址无论是否勾选都会被严格 SSRF 拒绝
+3. A 系统带上三个请求头调用 `esb-proxy`：
 
 ```bash
 curl -X POST "http://localhost:8080/Esb/Service/A?biz=1" \
@@ -79,7 +123,7 @@ curl -X POST "http://localhost:8080/Esb/Service/A?biz=1" \
 
 B 系统的状态码、响应头与响应体将原样返回给 A 系统；同时 `X-ESB-Request-Id` 会写入响应头。
 
-4. **调用日志**：按系统、服务编号、状态或 `request_id` 查询，点击行查看请求头/参数/报文与响应头/报文（头与参数以 JSON 展示）；失败记录可点击「手动重试」，系统会按原始请求重放并生成新的 `request_id`，以 `retry_of_request_id` 关联原记录。
+4. **调用日志**：按系统、服务编号、状态或 `request_id` 查询，点击查看请求头/参数/报文与响应头/报文（头与参数以 JSON 展示）；失败记录可点击「手动重试」，`esb-admin` 通过内部 HTTP 调用 `esb-proxy` 重放原始请求，生成新的 `request_id` 并以 `retry_of_request_id` 关联原记录。
 
 ### 校验与错误码
 
@@ -100,15 +144,17 @@ B 系统的状态码、响应头与响应体将原样返回给 A 系统；同时
 
 ## 主要端点
 
-| 路径 | 说明 |
-|---|---|
-| `ANY /Esb/Service/{system_code}` | 同步转发统一入口 |
-| `GET/POST /api/systems`、`PUT/DELETE /api/systems/{id}` | 系统台账 |
-| `GET/POST /api/services`、`PUT/DELETE /api/services/{id}` | 服务配置 |
-| `GET /api/logs`、`GET /api/logs/{id}` | 调用日志分页与详情 |
-| `POST /api/logs/{id}/retry` | 手动重试 |
-| `GET /healthz`、`/readyz`、`/metrics` | 健康检查与指标 |
-| `POST /v1/messages` 等 | v1 可选异步队列基线接口 |
+| 进程 | 路径 | 说明 |
+|---|---|---|
+| proxy | `ANY /Esb/Service/{system_code}` | 同步转发统一入口 |
+| proxy | `POST /internal/retry` | 供 admin 调用的内部重试端点（`X-Internal-Token`） |
+| proxy | `GET /healthz`、`/metrics` | 健康检查与 Prometheus 指标 |
+| admin | `GET/POST /api/systems`、`PUT/DELETE /api/systems/{id}` | 系统台账 |
+| admin | `GET/POST /api/services`、`PUT/DELETE /api/services/{id}` | 服务配置 |
+| admin | `GET /api/logs`、`GET /api/logs/{id}` | 调用日志分页与详情 |
+| admin | `POST /api/logs/{id}/retry` | 手动重试 |
+| admin | `GET /healthz` | 管理面健康状态 |
+| forwardmq | `POST /v1/messages` 等 | v1 可选异步队列基线接口 |
 
 ## 测试
 

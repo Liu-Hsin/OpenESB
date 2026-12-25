@@ -1,0 +1,262 @@
+package auditstore
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+)
+
+type AsyncConfig struct {
+	DSN           string
+	QueueSize     int
+	BatchSize     int
+	FlushInterval time.Duration
+	DedupTTL      time.Duration
+	DedupCap      int
+	Workers       int
+}
+
+func (c AsyncConfig) withDefaults() AsyncConfig {
+	if c.QueueSize <= 0 {
+		c.QueueSize = 8192
+	}
+	if c.BatchSize <= 0 {
+		c.BatchSize = 64
+	}
+	if c.FlushInterval <= 0 {
+		c.FlushInterval = 200 * time.Millisecond
+	}
+	if c.DedupTTL <= 0 {
+		c.DedupTTL = 24 * time.Hour
+	}
+	if c.DedupCap <= 0 {
+		c.DedupCap = 200000
+	}
+	if c.Workers <= 0 {
+		c.Workers = 2
+	}
+	return c
+}
+
+// AsyncStore keeps the synchronous forwarding path free of MySQL round trips.
+// sql.Open is lazy: a missing or unreachable MySQL never blocks startup.
+type AsyncStore struct {
+	cfg     AsyncConfig
+	mysql   *MySQLStore
+	ch      chan *esb.CallLog
+	dedupMu sync.RWMutex
+	dedup   map[string]time.Time
+	dropped atomic.Int64
+	written atomic.Int64
+	failed  atomic.Int64
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	once    sync.Once
+}
+
+var _ esb.AuditRepo = (*AsyncStore)(nil)
+
+func NewAsync(cfg AsyncConfig) (*AsyncStore, error) {
+	cfg = cfg.withDefaults()
+	if strings.TrimSpace(cfg.DSN) == "" {
+		return nil, errors.New("MySQL DSN is required")
+	}
+	db, err := sql.Open("mysql", cfg.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("open MySQL audit database: %w", err)
+	}
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(30 * time.Minute)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &AsyncStore{
+		cfg:    cfg,
+		mysql:  &MySQLStore{db: db},
+		ch:     make(chan *esb.CallLog, cfg.QueueSize),
+		dedup:  make(map[string]time.Time),
+		cancel: cancel,
+	}
+	for i := 0; i < cfg.Workers; i++ {
+		s.wg.Add(1)
+		go s.worker(ctx)
+	}
+	return s, nil
+}
+
+func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error) {
+	if call == nil {
+		return 0, errors.New("call log is required")
+	}
+	copyCall := *call
+	select {
+	case s.ch <- &copyCall:
+		if call.ESBStatus == "OK" && call.RequestID != "" {
+			s.remember(call.RequestID)
+		}
+		return 0, nil
+	default:
+		// Drop silently and count: logging per request would turn a MySQL outage
+		// into a stderr flood that slows down the forwarding path.
+		s.dropped.Add(1)
+		return 0, nil
+	}
+}
+
+func (s *AsyncStore) remember(requestID string) {
+	now := time.Now()
+	s.dedupMu.Lock()
+	defer s.dedupMu.Unlock()
+	if len(s.dedup) >= s.cfg.DedupCap {
+		for id, seen := range s.dedup {
+			if now.Sub(seen) > s.cfg.DedupTTL {
+				delete(s.dedup, id)
+			}
+		}
+		if len(s.dedup) >= s.cfg.DedupCap {
+			delete(s.dedup, requestID)
+		}
+	}
+	s.dedup[requestID] = now
+}
+
+func (s *AsyncStore) ExistsSuccessfulRequest(_ context.Context, requestID string) (bool, error) {
+	s.dedupMu.RLock()
+	seen, ok := s.dedup[requestID]
+	s.dedupMu.RUnlock()
+	return ok && time.Since(seen) <= s.cfg.DedupTTL, nil
+}
+
+func (s *AsyncStore) GetByID(ctx context.Context, id int64) (*esb.CallLog, error) {
+	return s.mysql.GetByID(ctx, id)
+}
+
+func (s *AsyncStore) Query(ctx context.Context, q esb.LogQuery) ([]esb.CallLog, int64, error) {
+	return s.mysql.Query(ctx, q)
+}
+
+func (s *AsyncStore) Stats() (written, dropped, failed, queued int64) {
+	return s.written.Load(), s.dropped.Load(), s.failed.Load(), int64(len(s.ch))
+}
+
+func (s *AsyncStore) Close() error {
+	s.cancel()
+	s.wg.Wait()
+	return s.mysql.db.Close()
+}
+
+func (s *AsyncStore) worker(ctx context.Context) {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.cfg.FlushInterval)
+	defer ticker.Stop()
+	batch := make([]*esb.CallLog, 0, s.cfg.BatchSize)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if err := s.flushBatch(ctx, batch); err != nil {
+			s.failed.Add(int64(len(batch)))
+			select {
+			case <-ctx.Done():
+			case <-time.After(500 * time.Millisecond):
+			}
+		} else {
+			s.written.Add(int64(len(batch)))
+		}
+		batch = batch[:0]
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			for {
+				select {
+				case call := <-s.ch:
+					batch = append(batch, call)
+					if len(batch) >= s.cfg.BatchSize {
+						flush()
+					}
+				default:
+					flush()
+					return
+				}
+			}
+		case call := <-s.ch:
+			batch = append(batch, call)
+			if len(batch) >= s.cfg.BatchSize {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		}
+	}
+}
+
+func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error {
+	s.once.Do(func() {
+		initCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, _ = s.mysql.db.ExecContext(initCtx, auditSchema)
+		cancel()
+	})
+	if len(batch) == 1 {
+		_, err := s.mysql.Insert(ctx, batch[0])
+		return err
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO esb_call_log
+		(request_id, system_name, service_id, src_path, target_url, http_method,
+		 req_headers_json, req_params_json, req_body, resp_headers_json, resp_body,
+		 resp_status, esb_status, duration_ms, error_msg, retry_of_request_id,
+		 attempt_no, created_at) VALUES `)
+	args := make([]any, 0, len(batch)*18)
+	for i, call := range batch {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		args = append(args, callInsertArgs(call)...)
+	}
+	flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.mysql.db.ExecContext(flushCtx, sb.String(), args...)
+	return err
+}
+
+func callInsertArgs(call *esb.CallLog) []any {
+	reqHeaders, _ := json.Marshal(nonNilHeaders(call.ReqHeaders))
+	reqParams, _ := json.Marshal(nonNilParams(call.ReqParams))
+	var respHeaders any
+	if call.RespHeaders != nil {
+		if encoded, err := json.Marshal(call.RespHeaders); err == nil {
+			respHeaders = string(encoded)
+		}
+	}
+	createdAt := time.Now().UTC()
+	if call.CreatedAt > 0 {
+		createdAt = time.UnixMilli(call.CreatedAt).UTC()
+	}
+	var respStatus, retryOf any
+	if call.RespStatus != 0 {
+		respStatus = call.RespStatus
+	}
+	if call.RetryOfRequestID != "" {
+		retryOf = call.RetryOfRequestID
+	}
+	attempt := call.AttemptNo
+	if attempt < 1 {
+		attempt = 1
+	}
+	return []any{
+		call.RequestID, call.SystemName, call.ServiceID, call.SrcPath, call.TargetURL,
+		call.HTTPMethod, string(reqHeaders), string(reqParams), call.ReqBody,
+		respHeaders, call.RespBody, respStatus, call.ESBStatus, call.DurationMS,
+		nullableString(call.ErrorMsg), retryOf, attempt, createdAt,
+	}
+}
