@@ -146,13 +146,15 @@ td strong { color: #35425a; font-size: 13.5px; font-weight: 650; }
 .filter-panel .filter-grid { display: grid; grid-template-columns: repeat(3, minmax(140px, 1fr)); gap: 0 14px; }
 .filter-panel .field { margin-bottom: 12px; }
 .filter-panel .field input, .filter-panel .field select { min-height: 34px; padding-top: 7px; padding-bottom: 7px; }
-.filter-submit { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.filter-submit { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.range-input { width: 235px; min-height: 34px; padding: 0 34px 0 30px; border: 1px solid #e3e8f0; border-radius: 6px; outline: none; color: #34425a; background: white url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2378859b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='4' width='18' height='18' rx='2'/%3E%3Cpath d='M16 2v4M8 2v4M3 10h18'/%3E%3C/svg%3E") no-repeat 9px center; font-size: 12px; cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+.range-input:hover { border-color: #b9c6e4; }
+.range-input:focus { border-color: #93a6f1; box-shadow: 0 0 0 3px #627bec19; cursor: text; }
+.range-input::placeholder { color: #b0b8c5; }
 .range-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
-.range-caption { color: #9aa4b4; font-size: 10px; font-weight: 600; letter-spacing: .3px; }
+.filter-actions { display: flex; align-items: center; gap: 8px; }
 .preset-chip { min-height: 30px; padding: 0 12px; border: 1px solid #dde4f0; border-radius: 15px; color: #5a6a90; background: white; font-size: 11px; font-weight: 600; transition: .15s; }
 .preset-chip:hover { border-color: #9fb2ee; color: #3f5cc4; background: #f2f5ff; }
-.range-field input { cursor: pointer; }
-.range-field input::placeholder { color: #b0b8c5; }
 
 /* flatpickr 主题化：与控制台配色统一 */
 .flatpickr-calendar { border-radius: 10px; box-shadow: 0 14px 45px #111d3330; border: 1px solid #e7ebf2; font-family: inherit; }
