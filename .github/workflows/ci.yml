@@ -1,0 +1,98 @@
+name: CI / Build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go vet, test and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build binary
+        run: go build -o forwardmq ./cmd/forwardmq
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forwardmq-linux-amd64
+          path: forwardmq
+          retention-days: 7
+
+  web:
+    name: Vue admin build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check and build
+        run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 7
+
+  package:
+    name: Package distribution
+    needs: [go, web]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: forwardmq-linux-amd64
+          path: pkg/bin
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: pkg/web/dist
+
+      - name: Create archive
+        run: tar -czf openesb-linux-amd64.tar.gz -C pkg .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openesb-linux-amd64
+          path: openesb-linux-amd64.tar.gz
+          retention-days: 14
