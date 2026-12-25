@@ -12,6 +12,7 @@ type ForwarderConfig struct {
 	RetryQueueCapacity    int
 	HostConcurrency       int
 	HostQPS               int
+	StrictSSRF            bool
 	MaxAttempts           int32
 	ConnectTimeout        time.Duration
 	ResponseHeaderTimeout time.Duration

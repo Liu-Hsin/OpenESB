@@ -29,6 +29,14 @@ func envInt32(name string, target *int32) {
 	}
 }
 
+func envBool(name string, target *bool) {
+	if value, ok := os.LookupEnv(name); ok {
+		if parsed, err := strconv.ParseBool(strings.TrimSpace(value)); err == nil {
+			*target = parsed
+		}
+	}
+}
+
 func parseAPIKeys(value string) map[string]string {
 	keys := make(map[string]string)
 	for _, item := range strings.Split(value, ",") {
@@ -111,6 +119,8 @@ func parseYAMLConfig(data []byte, cfg *appConfig) error {
 			cfg.HostConcurrency, err = parseIntScalar(parsed)
 		case "fmq_host_qps":
 			cfg.HostQPS, err = parseIntScalar(parsed)
+		case "fmq_strict_ssrf":
+			cfg.StrictSSRF, err = parseBoolScalar(parsed)
 		case "fmq_max_attempts":
 			parsedInt, parseErr := parseIntScalar(parsed)
 			cfg.MaxAttempts = int32(parsedInt)
@@ -153,4 +163,8 @@ func parseScalar(value string) (string, error) {
 
 func parseIntScalar(value string) (int, error) {
 	return strconv.Atoi(value)
+}
+
+func parseBoolScalar(value string) (bool, error) {
+	return strconv.ParseBool(strings.TrimSpace(value))
 }

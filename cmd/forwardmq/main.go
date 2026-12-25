@@ -31,6 +31,7 @@ type appConfig struct {
 	Workers            int               `yaml:"fmq_workers"`
 	HostConcurrency    int               `yaml:"fmq_host_concurrency"`
 	HostQPS            int               `yaml:"fmq_host_qps"`
+	StrictSSRF         bool              `yaml:"fmq_strict_ssrf"`
 	MaxAttempts        int32             `yaml:"fmq_max_attempts"`
 	ConnectTimeoutMS   int               `yaml:"fmq_http_connect_timeout_ms"`
 	HeaderTimeoutMS    int               `yaml:"fmq_http_header_timeout_ms"`
@@ -75,6 +76,7 @@ func run(parent context.Context) error {
 	fwd := forwarder.NewForwarder(forwarder.ForwarderConfig{
 		Partitions: cfg.Partitions, Workers: cfg.Workers,
 		HostConcurrency: cfg.HostConcurrency, HostQPS: cfg.HostQPS,
+		StrictSSRF:            cfg.StrictSSRF,
 		MaxAttempts:           cfg.MaxAttempts,
 		ConnectTimeout:        time.Duration(cfg.ConnectTimeoutMS) * time.Millisecond,
 		ResponseHeaderTimeout: time.Duration(cfg.HeaderTimeoutMS) * time.Millisecond,
@@ -161,6 +163,7 @@ func defaultConfig() appConfig {
 		APIAddr: ":8080", APIKeys: make(map[string]string),
 		GlobalQPS: 20000, TenantQPS: 5000, Workers: 256,
 		HostConcurrency: 32, HostQPS: 100, MaxAttempts: 5,
+		StrictSSRF:       true,
 		ConnectTimeoutMS: 3000, HeaderTimeoutMS: 5000, TotalTimeoutMS: 10000,
 		ShutdownTimeoutMS: 30000,
 	}
@@ -235,6 +238,7 @@ func (c *appConfig) applyEnv() {
 	envInt("FMQ_WORKERS", &c.Workers)
 	envInt("FMQ_HOST_CONCURRENCY", &c.HostConcurrency)
 	envInt("FMQ_HOST_QPS", &c.HostQPS)
+	envBool("FMQ_STRICT_SSRF", &c.StrictSSRF)
 	envInt32("FMQ_MAX_ATTEMPTS", &c.MaxAttempts)
 	envInt("FMQ_HTTP_CONNECT_TIMEOUT_MS", &c.ConnectTimeoutMS)
 	envInt("FMQ_HTTP_HEADER_TIMEOUT_MS", &c.HeaderTimeoutMS)

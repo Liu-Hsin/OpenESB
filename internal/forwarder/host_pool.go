@@ -56,6 +56,11 @@ func (p *hostPool) get(target string) (*hostClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.cfg.StrictSSRF {
+		if err := validatePublicTarget(u); err != nil {
+			return nil, err
+		}
+	}
 	key := strings.ToLower(u.Host)
 	p.mu.RLock()
 	client := p.clients[key]
@@ -74,12 +79,49 @@ func (p *hostPool) get(target string) (*hostClient, error) {
 	}
 	dialer := &net.Dialer{Timeout: p.cfg.ConnectTimeout, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil,
 		DialContext:           dialer.DialContext,
 		MaxIdleConnsPerHost:   p.cfg.HostConcurrency,
 		MaxConnsPerHost:       p.cfg.HostConcurrency,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: p.cfg.ResponseHeaderTimeout,
+	}
+	if p.cfg.StrictSSRF {
+		transport.Proxy = nil
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if !isPublicIP(ip) {
+					return nil, fmt.Errorf("SSRF blocked: private target %s", host)
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var lastErr error
+			for _, resolved := range ips {
+				if !isPublicIP(resolved.IP) {
+					continue
+				}
+				conn, dialErr := dialer.DialContext(ctx, network,
+					net.JoinHostPort(resolved.IP.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("SSRF blocked: target %s resolved only to private addresses", host)
+		}
+	} else {
+		transport.Proxy = http.ProxyFromEnvironment
 	}
 	client = &hostClient{
 		transport: transport,
@@ -218,4 +260,44 @@ func parseTarget(raw string) (*url.URL, error) {
 		return nil, errors.New("target URL must be an http(s) URL with a host and no user information")
 	}
 	return u, nil
+}
+
+func validatePublicTarget(u *url.URL) error {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") ||
+		host == "metadata" || host == "metadata.google.internal" {
+		return fmt.Errorf("SSRF blocked: target host %s is not allowed", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicIP(ip) {
+			return fmt.Errorf("SSRF blocked: target IP %s is not public", host)
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("resolve target host %s: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("SSRF blocked: target host %s has no resolved addresses", host)
+	}
+	for _, ip := range ips {
+		if isPublicIP(ip) {
+			return nil
+		}
+	}
+	return fmt.Errorf("SSRF blocked: target host %s resolved only to private addresses", host)
+}
+
+func isPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	ipv4 := ip.To4()
+	if ipv4 != nil {
+		return !ipv4.IsPrivate() && !ipv4.IsLoopback() && !ipv4.IsLinkLocalUnicast() &&
+			!ipv4.IsUnspecified() && !ipv4.IsMulticast()
+	}
+	return !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() &&
+		!ip.IsLinkLocalMulticast() && !ip.IsUnspecified() && !ip.IsMulticast()
 }
