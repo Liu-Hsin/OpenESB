@@ -10,9 +10,11 @@
 |---|---|---|---|---|
 | `esb-proxy` | `cmd/esb-proxy` | `:8080` | SQLite 配置库（必需）；MySQL 审计库（可选，异步） | `/Esb/Service/{code}` 同步转发、归属校验、可选转换、内部重试执行 |
 | `esb-admin` | `cmd/esb-admin` | `:8081` | SQLite + MySQL（懒连接） | 系统/服务/日志管理 API；手动重试经内部 HTTP 调 `esb-proxy` |
-| `esb-web` | `cmd/esb-web` | `:8082` | `web/dist` 静态产物 | Vue 3 管理界面托管与 SPA 回退，API 基址由 `VITE_API_BASE` 指定 |
+| `esb-web` | `cmd/esb-web` | `:8082` | `web/dist` 静态产物 | Vue 3 管理界面托管与 SPA 回退；同源反代 `/api/` 到 `esb-admin` |
 
-**故障隔离**：MySQL 不可达时 `esb-proxy` 照常启动与转发，审计进有界队列异步重试并告警；`esb-admin` 不可用时转发不受影响；`esb-web` 构建或启动失败不影响后端。三进程共享同一份 SQLite 配置库（WAL 模式），配置热生效。
+**故障隔离**：MySQL 不可达时 `esb-proxy` 照常启动与转发，审计进有界队列异步重试并告警；`esb-admin` 不可用时转发不受影响，管理界面仍可打开但 `/api/` 返回 502；`esb-web` 构建或启动失败不影响后端。三进程共享同一份 SQLite 配置库（WAL 模式），配置热生效。
+
+**同源访问**：浏览器只访问 `esb-web`（`:8082`），页面使用相对路径 `/api/...`，由 `esb-web` 反向代理到 `esb-admin`（默认 `http://127.0.0.1:8081`，可用 `ESB_ADMIN_UPSTREAM` 覆盖或设为 `off` 关闭）。因此默认部署**无需 CORS，也无需设置 `VITE_API_BASE`**。
 
 | 共享层 | 目录 | 说明 |
 |---|---|---|
@@ -31,12 +33,12 @@ go build -o esb-web.exe ./cmd/esb-web
 go build -o forwardmq.exe ./cmd/forwardmq   # 可选：v1 异步基线
 ```
 
-前端产物 `web/dist/` 不纳入版本库，运行前需先构建；独立端口部署时通过 `VITE_API_BASE` 指向 `esb-admin`：
+前端产物 `web/dist/` 不纳入版本库，运行前需先构建。默认留空 `VITE_API_BASE`，由 `esb-web` 同源反代 `/api/`；仅当把静态产物放到其他域名/网关且不经过 `esb-web` 时，才在构建期指定 `VITE_API_BASE`：
 
 ```powershell
 cd web
 npm ci
-$env:VITE_API_BASE = "http://localhost:8081"   # 同源部署可留空
+$env:VITE_API_BASE = ""   # 同源反代默认留空；外置静态托管时填 esb-admin 地址
 npm run build
 cd ..
 ```
@@ -61,16 +63,17 @@ $env:ESB_INTERNAL_TOKEN = "change-me-internal-token"
 $env:ESB_ADMIN_TOKEN = "change-me-admin-token"   # 可选
 .\esb-admin.exe
 
-# 3) 前端静态站
+# 3) 前端静态站（同源反代 /api 到 esb-admin）
 $env:ESB_WEB_ADDR = ":8082"
 $env:ESB_WEB_DIR = "./web/dist"
+$env:ESB_ADMIN_UPSTREAM = "http://127.0.0.1:8081"   # 默认值，设为 off 可关闭反代
 .\esb-web.exe
 ```
 
 启动后：
-- 管理界面：`http://localhost:8082/`
+- 管理界面：`http://localhost:8082/`（页面内 `/api/*` 由 `esb-web` 反代至 `esb-admin`，浏览器只与 8082 同源）
 - 转发入口：`http://localhost:8080/Esb/Service/{system_code}`
-- 管理 API：`http://localhost:8081/api/...`
+- 管理 API 直连：`http://localhost:8081/api/...`（或经 `http://localhost:8082/api/...`）
 
 ### 环境变量
 
@@ -105,6 +108,7 @@ $env:ESB_WEB_DIR = "./web/dist"
 |---|---|---|
 | `ESB_WEB_ADDR` | `:8082` | 静态站监听地址 |
 | `ESB_WEB_DIR` | `./web/dist` | Vue 构建产物目录 |
+| `ESB_ADMIN_UPSTREAM` | `http://127.0.0.1:8081` | `/api/` 反向代理目标（仅 http/https 根地址，不含路径/凭据/查询串）；设为 `off` 关闭反代，仅托管静态资源 |
 
 ## 快速上手
 
@@ -154,6 +158,8 @@ B 系统的状态码、响应头与响应体将原样返回给 A 系统；同时
 | admin | `GET /api/logs`、`GET /api/logs/{id}` | 调用日志分页与详情 |
 | admin | `POST /api/logs/{id}/retry` | 手动重试 |
 | admin | `GET /healthz` | 管理面健康状态 |
+| web | `ANY /api/*` | 同源反向代理至 `ESB_ADMIN_UPSTREAM`；管理后端不可达时返回 502 `{"code":"ESB_50202","message":"admin upstream unavailable"}` |
+| web | `GET /*` | Vue 静态资源与 SPA 回退（`index.html`） |
 | forwardmq | `POST /v1/messages` 等 | v1 可选异步队列基线接口 |
 
 ## 测试
