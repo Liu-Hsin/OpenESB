@@ -18,7 +18,7 @@ const drawerOpen = ref(false)
 const page = ref(1)
 const pageSize = 20
 const filters = reactive({
-  start_time: '', end_time: '', system_name: '', service_id: '', request_id: '', esb_status: '' as '' | EsbStatus,
+  start_time: '', end_time: '', system_code: '', service_id: '', request_id: '', esb_status: '' as '' | EsbStatus,
 })
 const pages = () => Math.max(1, Math.ceil(total.value / pageSize))
 
@@ -28,7 +28,7 @@ async function load(): Promise<void> {
     const result = await api.logs({
       start_time: toUnixMillisecondsFromLocalInput(filters.start_time),
       end_time: toUnixMillisecondsFromLocalInput(filters.end_time),
-      system_name: filters.system_name || undefined,
+      system_code: filters.system_code || undefined,
       service_id: filters.service_id || undefined,
       request_id: filters.request_id || undefined,
       esb_status: filters.esb_status || undefined,
@@ -95,11 +95,11 @@ onMounted(async () => {
       <div class="filter-grid">
         <label class="field"><span>开始时间</span><input v-model="filters.start_time" type="datetime-local" /></label>
         <label class="field"><span>结束时间</span><input v-model="filters.end_time" type="datetime-local" /></label>
-        <label class="field"><span>系统名称</span><select v-model="filters.system_name"><option value="">全部系统</option><option v-for="system in systems" :key="system.id" :value="system.system_name">{{ system.system_name }}</option></select></label>
+        <label class="field"><span>系统</span><select v-model="filters.system_code"><option value="">全部系统</option><option v-for="system in systems" :key="system.id" :value="system.system_code">{{ system.system_code }}</option></select></label>
         <label class="field"><span>服务编号</span><input v-model.trim="filters.service_id" placeholder="输入服务编号" /></label>
         <label class="field"><span>Request ID</span><input v-model.trim="filters.request_id" placeholder="输入请求标识" /></label>
         <label class="field"><span>调用状态</span><select v-model="filters.esb_status"><option value="">全部状态</option><option value="OK">成功</option><option value="REJECTED">已拒绝</option><option value="UPSTREAM_ERROR">上游错误</option><option value="TIMEOUT">超时</option></select></label>
-        <div class="filter-submit"><button class="button primary" :disabled="loading">查询日志</button><button type="button" class="button secondary" @click="Object.assign(filters, { start_time: '', end_time: '', system_name: '', service_id: '', request_id: '', esb_status: '' }); search()">重置</button></div>
+        <div class="filter-submit"><button class="button primary" :disabled="loading">查询日志</button><button type="button" class="button secondary" @click="Object.assign(filters, { start_time: '', end_time: '', system_code: '', service_id: '', request_id: '', esb_status: '' }); search()">重置</button></div>
       </div>
     </form>
     <div class="panel">
@@ -111,7 +111,7 @@ onMounted(async () => {
             <tr v-for="log in logs" :key="log.id" class="clickable-row" @click="showDetail(log)">
               <td class="nowrap">{{ formatDate(log.created_at) }}</td>
               <td><code class="request-code">{{ log.request_id }}</code></td>
-              <td><strong>{{ log.system_name }}</strong><small class="cell-sub">{{ log.service_id }}</small></td>
+              <td><strong>{{ log.system_code }}</strong><small class="cell-sub">{{ log.service_id }}</small></td>
               <td><span class="target-cell" :title="log.target_url">{{ log.target_url }}</span></td>
               <td><span class="status-pill" :class="statusClass(log.esb_status)">{{ statusLabel(log.esb_status) }}</span></td>
               <td>{{ log.resp_status || '—' }}</td>

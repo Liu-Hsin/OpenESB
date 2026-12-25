@@ -43,7 +43,7 @@ async function save(input: SystemInput): Promise<void> {
 async function toggle(system: System): Promise<void> {
   try {
     await api.updateSystem(system.id, {
-      system_code: system.system_code, system_name: system.system_name,
+      system_code: system.system_code,
       description: system.description, enabled: !system.enabled,
     })
     toast.success(system.enabled ? '系统已停用' : '系统已启用')
@@ -54,7 +54,7 @@ async function toggle(system: System): Promise<void> {
 }
 
 async function remove(system: System): Promise<void> {
-  if (!window.confirm(`确定删除系统「${system.system_name}」吗？此操作不可撤销。`)) return
+  if (!window.confirm(`确定删除系统「${system.system_code}」吗？此操作不可撤销。`)) return
   try {
     await api.deleteSystem(system.id)
     toast.success('系统已删除')
@@ -73,23 +73,22 @@ onMounted(load)
       <div><p class="eyebrow">基础配置</p><h1>系统管理</h1><p class="page-description">维护接入系统身份与统一服务入口。</p></div>
       <button class="button primary" @click="openForm()">＋ 新增系统</button>
     </div>
-    <div class="info-banner"><span class="info-icon">i</span><span>系统简称将用于生成调用入口；系统名称需与请求头 <code>X-ESB-System-Name</code> 完全一致。</span></div>
+    <div class="info-banner"><span class="info-icon">i</span><span>系统标识用于生成统一入口，也是请求头 <code>X-ESB-System-Name</code> 的取值；系统描述为选填说明。</span></div>
     <div class="panel">
       <div class="panel-heading"><div><h2>接入系统</h2><span class="muted">{{ systems.length }} 个系统</span></div><button class="button secondary small" :disabled="loading" @click="load"><span :class="{ 'spin-icon': loading }">↻</span> 刷新</button></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>系统简称 / 系统名称</th><th>统一入口</th><th>描述</th><th>状态</th><th>更新时间</th><th class="align-right">操作</th></tr></thead>
+          <thead><tr><th>系统 / 系统描述</th><th>统一入口</th><th>状态</th><th>更新时间</th><th class="align-right">操作</th></tr></thead>
           <tbody>
             <tr v-for="system in systems" :key="system.id">
-              <td><strong>{{ system.system_code }}</strong><small class="cell-sub">{{ system.system_name }}</small></td>
+              <td><strong>{{ system.system_code }}</strong><small class="cell-sub">{{ system.description || '—' }}</small></td>
               <td><code class="inline-code">/Esb/Service/{{ system.system_code }}</code></td>
-              <td class="description-cell">{{ system.description || '—' }}</td>
               <td><span class="status-pill" :class="system.enabled ? 'success' : 'neutral'"><i></i>{{ system.enabled ? '已启用' : '已停用' }}</span></td>
               <td class="muted">{{ formatDate(system.updated_at) }}</td>
               <td class="align-right actions-cell"><button class="text-button" @click="router.push({ path: '/services', query: { system_id: system.id } })">服务</button><button class="text-button" @click="openForm(system)">编辑</button><button class="text-button" @click="toggle(system)">{{ system.enabled ? '停用' : '启用' }}</button><button class="text-button danger-text" @click="remove(system)">删除</button></td>
             </tr>
-            <tr v-if="!loading && systems.length === 0"><td colspan="6"><div class="empty-state"><span class="empty-icon">▦</span><strong>还没有接入系统</strong><span>新建一个系统，开始配置统一调用入口。</span><button class="button primary small" @click="openForm()">新增系统</button></div></td></tr>
-            <tr v-if="loading && systems.length === 0"><td colspan="6"><div class="loading-panel"><span class="spinner"></span>正在加载系统配置…</div></td></tr>
+            <tr v-if="!loading && systems.length === 0"><td colspan="5"><div class="empty-state"><span class="empty-icon">▦</span><strong>还没有接入系统</strong><span>新建一个系统，开始配置统一调用入口。</span><button class="button primary small" @click="openForm()">新增系统</button></div></td></tr>
+            <tr v-if="loading && systems.length === 0"><td colspan="5"><div class="loading-panel"><span class="spinner"></span>正在加载系统配置…</div></td></tr>
           </tbody>
         </table>
       </div>
