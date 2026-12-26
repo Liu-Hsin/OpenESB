@@ -2,7 +2,9 @@ package configstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +12,15 @@ import (
 
 	"github.com/openesb/forwardmq/pkg/esb"
 )
+
+// hashSessionToken converts a plaintext bearer token into the hex encoded
+// SHA-256 digest stored in sys_account_session.token. Only the digest is
+// persisted, so a read of the configuration database cannot be replayed as a
+// live session.
+func hashSessionToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
 
 const accountColumns = `id, username, display_name, role, enabled, password_hash, created_at, updated_at`
 
@@ -145,16 +156,19 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *esb.Session) e
 	created := time.Now().UnixMilli()
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO sys_account_session
 		(token, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)`,
-		session.Token, session.AccountID, created, session.ExpiresAt); err != nil {
+		hashSessionToken(session.Token), session.AccountID, created, session.ExpiresAt); err != nil {
 		return mapSQLiteError("create session", err)
 	}
 	return nil
 }
 
 func (s *SQLiteStore) GetSession(ctx context.Context, token string) (*esb.Session, error) {
+	if token == "" {
+		return nil, esb.ErrNotFound
+	}
 	var session esb.Session
 	err := s.db.QueryRowContext(ctx, `SELECT token, account_id, expires_at
-		FROM sys_account_session WHERE token = ?`, token).
+		FROM sys_account_session WHERE token = ?`, hashSessionToken(token)).
 		Scan(&session.Token, &session.AccountID, &session.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, esb.ErrNotFound
@@ -166,7 +180,10 @@ func (s *SQLiteStore) GetSession(ctx context.Context, token string) (*esb.Sessio
 }
 
 func (s *SQLiteStore) DeleteSession(ctx context.Context, token string) error {
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM sys_account_session WHERE token = ?", token); err != nil {
+	if token == "" {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM sys_account_session WHERE token = ?", hashSessionToken(token)); err != nil {
 		return fmt.Errorf("delete session: %w", err)
 	}
 	return nil
