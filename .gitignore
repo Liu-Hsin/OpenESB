@@ -1,6 +1,9 @@
 /forwardmq.exe
 /forwardmq
 /data/
+/bin/
+/logs/
+/run/
 *.tmp
 /web/dist/
 /web/node_modules/

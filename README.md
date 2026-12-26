@@ -78,6 +78,25 @@ $env:ESB_ADMIN_UPSTREAM = "http://127.0.0.1:8081"   # 默认值，设为 off 可
 - 转发入口：`http://localhost:8080/Esb/Service/{system_code}`
 - 管理 API 直连：`http://localhost:8081/api/...`（或经 `http://localhost:8082/api/...`）
 
+### 一键部署脚本（Windows / PowerShell）
+
+`scripts/deploy.ps1` 统一负责三进程的构建、启动、停止与状态查询；密钥只从环境变量读取，不写入脚本：
+
+```powershell
+$env:ESB_INTERNAL_TOKEN = "change-me-internal-token"
+$env:ESB_ADMIN_USERNAME = "admin"
+$env:ESB_ADMIN_PASSWORD = "change-me-strong-password"
+$env:ESB_CREDENTIAL_KEY = "<base64 32 字节>"
+$env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true&charset=utf8mb4"
+.\scripts\deploy.ps1            # 缺失二进制或 web/dist 时自动构建并启动
+
+.\scripts\deploy.ps1 -Build     # 强制重建后启动
+.\scripts\deploy.ps1 -Status    # 查看三进程状态
+.\scripts\deploy.ps1 -Stop      # 仅停止本脚本启动的实例
+```
+
+二进制输出到 `bin/`，日志到 `logs/`，PID 与进程启动时间签名写入 `run/*.pid`；`-Stop` 只结束签名匹配的实例，不会按进程名批量杀进程。启动后轮询三进程健康端点（默认 30 秒），任一失败自动回滚本次启动的进程并打印 stderr 尾部。未配置 `ESB_MYSQL_DSN` 时，`esb-admin` 的 `/healthz` 会返回 503（`mysql: false`），脚本将其识别为降级存活并提示，不影响启动。
+
 ### 环境变量
 
 **esb-proxy**
