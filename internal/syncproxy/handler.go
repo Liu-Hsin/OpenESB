@@ -136,7 +136,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base.TargetURL = service.TargetURL
-	if exists, err := h.requestAlreadySucceeded(r.Context(), requestID); err != nil {
+	claimCtx := context.WithoutCancel(r.Context())
+	releaseClaim := func() {}
+	completeClaim := func(status string) {}
+	if claimer, ok := h.auditRepo.(esb.RequestClaimer); ok {
+		claim, err := claimer.ClaimRequest(r.Context(), system.SystemCode, requestID)
+		if err != nil {
+			base.ErrorMsg = "claim request id: " + err.Error()
+			reject(http.StatusInternalServerError, "ESB_50001", "request validation unavailable")
+			return
+		}
+		if !claim {
+			base.ErrorMsg = "request id has already completed successfully"
+			reject(http.StatusConflict, "ESB_40901", base.ErrorMsg)
+			return
+		}
+		completed := false
+		releaseClaim = func() {
+			if completed {
+				return
+			}
+			ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
+			defer cancel()
+			_ = claimer.ReleaseRequest(ctx, system.SystemCode, requestID)
+		}
+		completeClaim = func(status string) {
+			completed = true
+			ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
+			defer cancel()
+			_ = claimer.CompleteRequest(ctx, system.SystemCode, requestID, status)
+		}
+		defer releaseClaim()
+	} else if exists, err := h.requestAlreadySucceeded(r.Context(), requestID); err != nil {
 		base.ErrorMsg = "check request id: " + err.Error()
 		reject(http.StatusInternalServerError, "ESB_50001", "request validation unavailable")
 		return
@@ -286,6 +317,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	base.DurationMS = time.Since(started).Milliseconds()
 	h.insertAudit(r.Context(), &base)
+	if base.ESBStatus == "OK" {
+		completeClaim("OK")
+	}
 	recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 	finishSpan(base.ESBStatus, response.StatusCode)
 	copyResponse(w, response.Header, response.StatusCode, responseBody, requestID)

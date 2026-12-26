@@ -3,11 +3,12 @@ package auditstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -21,7 +22,10 @@ type MySQLStore struct {
 	db *sql.DB
 }
 
-var _ esb.AuditRepo = (*MySQLStore)(nil)
+var (
+	_ esb.AuditRepo      = (*MySQLStore)(nil)
+	_ esb.RequestClaimer = (*MySQLStore)(nil)
+)
 
 // NewLazyMySQL opens the MySQL driver without pinging or creating the schema.
 // It lets the admin process start even while the audit database is unavailable.
@@ -74,6 +78,10 @@ func NewMySQL(cfg MySQLConfig) (*MySQLStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize MySQL audit schema: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, requestClaimSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize MySQL request claim schema: %w", err)
+	}
 	return &MySQLStore{db: db}, nil
 }
 
@@ -103,5 +111,61 @@ const auditSchema = `CREATE TABLE IF NOT EXISTS esb_call_log (
 	INDEX idx_retry_of (retry_of_request_id)
 )`
 
+// requestClaimSchema is kept separate from auditSchema because MySQL drivers
+// do not execute multiple statements in one Exec unless multiStatements=true.
+const requestClaimSchema = `CREATE TABLE IF NOT EXISTS esb_request_claim (
+	system_code VARCHAR(64) NOT NULL,
+	request_id VARCHAR(128) NOT NULL,
+	claim_status VARCHAR(16) NOT NULL,
+	created_at BIGINT NOT NULL,
+	updated_at BIGINT NOT NULL,
+	PRIMARY KEY (system_code, request_id),
+	INDEX idx_claim_status (claim_status, updated_at)
+)`
+
 func (s *MySQLStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 func (s *MySQLStore) Close() error                   { return s.db.Close() }
+
+// ClaimRequest atomically reserves (systemCode, requestID) using the composite
+// primary key. A duplicate-key error means another worker already claimed this
+// pair, so (false, nil) is returned; other database errors are surfaced.
+func (s *MySQLStore) ClaimRequest(ctx context.Context, systemCode, requestID string) (bool, error) {
+	now := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx, `INSERT INTO esb_request_claim
+		(system_code, request_id, claim_status, created_at, updated_at)
+		VALUES (?, ?, 'CLAIMED', ?, ?)`, systemCode, requestID, now, now)
+	if err != nil {
+		var mysqlErr *gomysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+			return false, nil
+		}
+		return false, fmt.Errorf("claim request: %w", err)
+	}
+	return true, nil
+}
+
+// CompleteRequest marks a claimed request as successfully forwarded.
+func (s *MySQLStore) CompleteRequest(ctx context.Context, systemCode, requestID, status string) error {
+	if len(status) > 16 {
+		status = status[:16]
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE esb_request_claim SET claim_status = ?, updated_at = ? WHERE system_code = ? AND request_id = ?`,
+		status, time.Now().UnixMilli(), systemCode, requestID)
+	if err != nil {
+		return fmt.Errorf("complete request claim: %w", err)
+	}
+	return nil
+}
+
+// ReleaseRequest removes a claim after a failed forward so the same
+// (systemCode, requestID) can be claimed again on manual retry.
+func (s *MySQLStore) ReleaseRequest(ctx context.Context, systemCode, requestID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM esb_request_claim WHERE system_code = ? AND request_id = ?`,
+		systemCode, requestID)
+	if err != nil {
+		return fmt.Errorf("release request claim: %w", err)
+	}
+	return nil
+}
