@@ -182,7 +182,13 @@ func WritePrometheus(w io.Writer) error {
 	if _, err := fmt.Fprintln(w, "# TYPE esb_retry_total counter"); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(w, "esb_retry_total %d\n", retryCount.Value())
+	if _, err := fmt.Fprintf(w, "esb_retry_total %d\n", retryCount.Value()); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(w, "# TYPE esb_otel_export_failure_total counter"); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(w, "esb_otel_export_failure_total %d\n", ExportFailureCount())
 	return err
 }
 

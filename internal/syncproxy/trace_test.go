@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -315,4 +316,30 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
+}
+
+func TestOTLPExportFailuresAreVisibleInMetricsAndReady(t *testing.T) {
+	base := ExportFailureCount()
+	exporter := countingExporter{inner: failingExporter{}}
+	if err := exporter.ExportSpans(context.Background(), nil); err != nil {
+		t.Fatalf("countingExporter should swallow export errors: %v", err)
+	}
+	want := base + 1
+	if got := ExportFailureCount(); got != want {
+		t.Fatalf("export failures = %d, want %d", got, want)
+	}
+
+	var metrics bytes.Buffer
+	if err := WritePrometheus(&metrics); err != nil {
+		t.Fatal(err)
+	}
+	line := "esb_otel_export_failure_total " + strconv.FormatInt(want, 10) + "\n"
+	if !strings.Contains(metrics.String(), line) {
+		t.Fatalf("metrics missing %q", line)
+	}
+
+	code, body := callHealth(t, ReadyHandler("proxy", ProxyReadyCheck(pingConfigRepo{}, nil, 0)), "/healthz/ready")
+	if code != http.StatusOK || body["otel_export_failures"] != float64(want) || body["degraded"] != true {
+		t.Fatalf("ready code=%d body=%v, want degraded=true otel_export_failures=%d", code, body, want)
+	}
 }
