@@ -219,14 +219,27 @@ func applyDownstreamAuth(req *http.Request, service esb.Service) error {
 	return nil
 }
 
+// mergeQuery combines the target URL's fixed query parameters with the
+// inbound request's query. Target parameters always win on key collisions so
+// callers cannot override fixed downstream parameters such as tokens,
+// versions or pagination. Malformed query strings are ignored rather than
+// concatenated verbatim.
 func mergeQuery(targetQuery, requestQuery string) string {
-	if targetQuery == "" {
-		return requestQuery
+	target, err := url.ParseQuery(targetQuery)
+	if err != nil {
+		return ""
 	}
-	if requestQuery == "" {
-		return targetQuery
+	inbound, err := url.ParseQuery(requestQuery)
+	if err != nil {
+		return target.Encode()
 	}
-	return targetQuery + "&" + requestQuery
+	for key, values := range inbound {
+		if _, exists := target[key]; exists {
+			continue
+		}
+		target[key] = values
+	}
+	return target.Encode()
 }
 
 func copyResponse(w http.ResponseWriter, source http.Header, status int, body []byte, requestID string) {
