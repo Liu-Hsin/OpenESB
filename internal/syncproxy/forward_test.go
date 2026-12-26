@@ -277,20 +277,31 @@ func TestAbbreviatedSystemNameHeaderIsRejected(t *testing.T) {
 	}
 }
 
-func TestServiceIDHeaderStillAcceptsTheDocumentedSpelling(t *testing.T) {
+func TestServiceIDHeaderRequiresXESBPrefix(t *testing.T) {
 	audit := &testAuditRepo{}
 	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
 		&testConfigRepo{
 			system:  esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
 			service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://example.com", Enabled: true},
 		}, audit)
+
 	request := requestFor("")
-	request.Header.Set("Service-Id", "")
 	request.Header.Set("X-ESB-Service-Id", "SVC")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code == http.StatusBadRequest {
-		t.Fatalf("documented X-ESB-Service-Id spelling was rejected: %d body=%s",
+		t.Fatalf("X-ESB-Service-Id spelling was rejected: %d body=%s",
 			response.Code, response.Body.String())
+	}
+
+	legacy := requestFor("")
+	legacy.Header.Set("Service-Id", "SVC")
+	legacy.Header.Del("X-ESB-Service-Id")
+	legacyResponse := httptest.NewRecorder()
+	handler.ServeHTTP(legacyResponse, legacy)
+	if legacyResponse.Code != http.StatusBadRequest ||
+		!strings.Contains(legacyResponse.Body.String(), "X-ESB-Service-Id") {
+		t.Fatalf("legacy Service-Id was not rejected with guidance: %d body=%s",
+			legacyResponse.Code, legacyResponse.Body.String())
 	}
 }

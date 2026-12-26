@@ -82,7 +82,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	}
 	headers.Set("X-ESB-Request-Id", call.RequestID)
 	headers.Set("X-ESB-System-Name", system.SystemCode)
-	headers.Set("Service-Id", old.ServiceID)
+	headers.Set("X-ESB-Service-Id", old.ServiceID)
 	inbound := &http.Request{URL: inboundURL, Header: headers}
 	ruleJSON := service.TransformRuleJSON
 	forwardBody := requestBody

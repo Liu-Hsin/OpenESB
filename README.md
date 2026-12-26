@@ -129,7 +129,7 @@ $env:ESB_ADMIN_UPSTREAM = "http://127.0.0.1:8081"   # 默认值，设为 off 可
 curl -X POST "http://localhost:8080/Esb/Service/A?biz=1" \
   -H "X-ESB-System-Name: A" \
   -H "X-ESB-Request-Id: req-20261225-0001" \
-  -H "Service-Id: SVC_ORDER_CREATE" \
+  -H "X-ESB-Service-Id: SVC_ORDER_CREATE" \
   -H "Content-Type: application/json" \
   -d '{"order_id":"10001"}'
 ```
@@ -158,8 +158,8 @@ B 系统的状态码、响应头与响应体将原样返回给 A 系统；同时
 
 ### 校验与错误码
 
-- 必填头：`X-ESB-System-Name`、`Service-Id`（兼容 `X-ESB-Service-Id`）、`X-ESB-Request-Id`
-- 请求头只接受完整写法，`X-Request-Id`、`Request-Id` 等简写形式会被明确拒绝并提示正确名称
+- 必填头：`X-ESB-System-Name`、`X-ESB-Service-Id`、`X-ESB-Request-Id`
+- 请求头只接受完整写法，`Service-Id`、`X-Service-Id`、`X-Request-Id`、`Request-Id` 等旧写法或简写形式一律拒绝并提示正确名称
 - 校验规则：`X-ESB-System-Name` 必须是系统标识，且与服务编号配对后归属路径上的同一系统
 - 错误响应：`{"code":"ESB_40301","message":"...","request_id":"..."}`
 
