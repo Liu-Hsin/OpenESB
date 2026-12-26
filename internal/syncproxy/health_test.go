@@ -1,6 +1,7 @@
 package syncproxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,8 +74,8 @@ func TestProxyReadyStateMatrix(t *testing.T) {
 		wantStatus string
 		wantDegr   bool
 	}{
-		{"sqlite ok no mysql", nil, nil, 0, http.StatusOK, "ready", false},
-		{"sqlite failed", errors.New("sqlite down"), nil, 0, http.StatusServiceUnavailable, "not_ready", false},
+		{"sqlite ok no mysql", nil, nil, 0, http.StatusOK, "ready", true},
+		{"sqlite failed", errors.New("sqlite down"), nil, 0, http.StatusServiceUnavailable, "not_ready", true},
 		{"mysql unreachable still ready", nil, stubAuditStats{dropped: 3, failed: 4}, 0, http.StatusOK, "ready", true},
 		{"audit failures within threshold", nil, stubAuditStats{dropped: 2, failed: 3}, 5, http.StatusOK, "ready", true},
 		{"audit failures exceed threshold", nil, stubAuditStats{dropped: 2, failed: 4}, 5, http.StatusServiceUnavailable, "not_ready", true},
@@ -91,15 +93,16 @@ func TestProxyReadyStateMatrix(t *testing.T) {
 				t.Fatalf("degraded=%v want %v (body=%v)", body["degraded"], wantDegraded, body)
 			}
 			if tc.stats == nil {
-				if body["audit_async"] != "disabled" || body["mysql"] != false {
-					t.Fatalf("expected disabled audit_async: %v", body)
+				if body["audit_async"] != "disabled" || body["mysql"] != false ||
+					body["audit_disabled"] != true || body["degraded"] != true {
+					t.Fatalf("expected degraded disabled audit_async: %v", body)
 				}
 			} else {
 				audit, ok := body["audit_async"].(map[string]any)
 				if !ok || audit["dropped"] == nil || audit["failed"] == nil || audit["written"] == nil || audit["queued"] == nil {
 					t.Fatalf("missing audit_async stats: %v", body["audit_async"])
 				}
-				if body["mysql"] != true {
+				if body["mysql"] != true || body["audit_disabled"] != false {
 					t.Fatalf("expected mysql channel configured: %v", body)
 				}
 			}
@@ -199,5 +202,31 @@ func TestProxyReadyRecoversWithSlidingWindow(t *testing.T) {
 	code, body = callHealth(t, ReadyHandler("proxy", check), "/healthz/ready")
 	if code != http.StatusOK || body["status"] != "ready" {
 		t.Fatalf("after window slide: code=%d body=%v", code, body)
+	}
+}
+
+func TestProxyReadyExposesAuditDisabledMetric(t *testing.T) {
+	t.Cleanup(func() { SetAuditDisabled(false) })
+	result := ProxyReadyCheck(pingConfigRepo{}, nil, 0)(context.Background())
+	if result.Body["audit_disabled"] != true || result.Body["degraded"] != true ||
+		result.Body["audit_async"] != "disabled" || !AuditDisabled() {
+		t.Fatalf("disabled audit must be reported as degraded: %+v", result)
+	}
+	var out bytes.Buffer
+	if err := WritePrometheus(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "# TYPE esb_audit_disabled gauge\nesb_audit_disabled 1\n") {
+		t.Fatalf("prometheus output missing esb_audit_disabled 1:\n%s", out.String())
+	}
+	result = ProxyReadyCheck(pingConfigRepo{}, stubAuditStats{}, 0)(context.Background())
+	if result.Body["audit_disabled"] != false || AuditDisabled() {
+		t.Fatalf("configured audit must clear degradation: %+v", result)
+	}
+	if err := WritePrometheus(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "esb_audit_disabled 0\n") {
+		t.Fatalf("prometheus output missing esb_audit_disabled 0:\n%s", out.String())
 	}
 }
