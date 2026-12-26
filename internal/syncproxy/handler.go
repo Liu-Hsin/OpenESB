@@ -265,18 +265,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	base.RespStatus = response.StatusCode
 	base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
 	base.RespBody = encodeBody(responseBody)
+	if truncated {
+		// Never return a truncated payload with the upstream's original status:
+		// callers would treat incomplete data as a complete success.
+		base.ESBStatus = "UPSTREAM_ERROR"
+		base.ErrorMsg = "upstream response exceeded configured body limit"
+		base.DurationMS = time.Since(started).Milliseconds()
+		h.insertAudit(r.Context(), &base)
+		recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
+		finishSpan("UPSTREAM_ERROR", http.StatusBadGateway)
+		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream response exceeded configured body limit", requestID)
+		return
+	}
 	breakerOutcome = response.StatusCode < 500
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		base.ESBStatus = "OK"
 	} else {
 		base.ESBStatus = "UPSTREAM_ERROR"
 		base.ErrorMsg = fmt.Sprintf("upstream returned HTTP %d", response.StatusCode)
-	}
-	if truncated {
-		if base.ErrorMsg != "" {
-			base.ErrorMsg += "; "
-		}
-		base.ErrorMsg += "response body truncated at configured limit"
 	}
 	base.DurationMS = time.Since(started).Milliseconds()
 	h.insertAudit(r.Context(), &base)
