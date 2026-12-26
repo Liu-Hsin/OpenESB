@@ -145,9 +145,9 @@ func InitTracer(cfg TraceConfig) (*sdktrace.TracerProvider, error) {
 		sdktrace.WithResource(res),
 	)
 	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{}, propagation.Baggage{},
-	))
+	// Only W3C TraceContext is propagated. Baggage would bypass the service
+	// pass-through header allowlist and has no size/key bound.
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 	return tp, nil
 }
 
