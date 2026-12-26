@@ -24,7 +24,14 @@ func (h *internalRetryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if h.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Internal-Token")), []byte(h.token)) != 1 {
+	// Fail closed: an unset token disables the endpoint instead of leaving it
+	// open. The route is also not registered in that case (see esb-proxy main),
+	// and this guard keeps the handler safe when constructed directly.
+	if h.token == "" {
+		writeErrorResponse(w, http.StatusServiceUnavailable, "ESB_50302", "internal retry endpoint is disabled", "")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Internal-Token")), []byte(h.token)) != 1 {
 		writeErrorResponse(w, http.StatusUnauthorized, "ESB_40101", "internal token mismatch", "")
 		return
 	}

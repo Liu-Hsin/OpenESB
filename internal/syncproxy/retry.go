@@ -33,10 +33,10 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	if err != nil {
 		return nil, fmt.Errorf("generate retry request id: %w", err)
 	}
+	// The replay destination always comes from the service configuration; a
+	// target_url carried in the submitted CallLog is ignored so a forged
+	// payload cannot turn the internal retry endpoint into an open proxy.
 	target := service.TargetURL
-	if strings.TrimSpace(old.TargetURL) != "" {
-		target = old.TargetURL
-	}
 	call := &esb.CallLog{
 		RequestID: requestID, SystemCode: system.SystemCode, ServiceID: old.ServiceID,
 		SrcPath: old.SrcPath, TargetURL: target, HTTPMethod: strings.ToUpper(old.HTTPMethod),

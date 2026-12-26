@@ -150,7 +150,7 @@ Binaries go to `bin/`, logs to `logs/`, PIDs with process start-time signatures 
 | `ESB_SQLITE_PATH` | `./data/esb_config.db` | Config database path |
 | `ESB_MYSQL_DSN` | empty (**required by default**) | Async audit target; empty DSN refuses startup with `MySQL audit DSN is required...`. Configured but unreachable DB warns without blocking forwarding |
 | `ESB_ALLOW_NO_AUDIT` | `false` | Only when set to `true` with an empty `ESB_MYSQL_DSN` allows noop-audit startup (WARN; full auditing and `request_id` idempotency OFF; `/healthz/ready` reports `degraded: true`, `audit_disabled: true`; `/metrics` exposes `esb_audit_disabled 1`) |
-| `ESB_INTERNAL_TOKEN` | empty | Shared secret for internal retry endpoint `X-Internal-Token` |
+| `ESB_INTERNAL_TOKEN` | empty | Shared secret for internal retry endpoint `X-Internal-Token`; **when empty `/internal/retry` is not registered (404) and manual retry is unavailable** (directly constructed handlers fail closed with `503 / ESB_50302`) |
 | `ESB_STRICT_SSRF` | `true` | Strict SSRF; private ranges denied by default, per-service opt-in allows RFC1918 / IPv6 ULA; localhost, link-local and metadata addresses are always denied |
 | `ESB_DATA_AUTH_SECRET` | empty | Data-plane inbound HMAC-SHA256 secret (derived per system); callers send `X-ESB-Timestamp` (±300s window) and `X-ESB-Signature: sha256=<hex>` covering `request_id`, system code, service ID, timestamp and body |
 | `ESB_DATA_AUTH_REQUIRED` | `false` | Enforce inbound signature verification; missing secret rejects requests; failures return `401 / ESB_40101` and are audited |
@@ -179,7 +179,7 @@ Binaries go to `bin/`, logs to `logs/`, PIDs with process start-time signatures 
 | `ESB_SQLITE_PATH` | `./data/esb_config.db` | Config database shared with proxy |
 | `ESB_MYSQL_DSN` | empty | MySQL audit read DB (lazy connection, outages do not block startup) |
 | `ESB_PROXY_URL` | `http://127.0.0.1:8080` | Proxy URL used for manual retries |
-| `ESB_INTERNAL_TOKEN` | empty | Must match proxy |
+| `ESB_INTERNAL_TOKEN` | empty | Must match proxy; internal retry is disabled and manual retry unavailable when the proxy has no token |
 | `ESB_ADMIN_TOKEN` | empty | When set, admin API also accepts `X-Admin-Token` or Bearer token; **equivalent to super-admin, bypasses RBAC and login rate limiting entirely** — trusted automation only, never distribute to read-only users |
 | `ESB_ADMIN_TLS_CERT` / `ESB_ADMIN_TLS_KEY` | empty | Enable TLS (minimum TLS 1.2) when both are set |
 | `ESB_ADMIN_USERNAME` / `ESB_ADMIN_PASSWORD` | empty | Creates initial admin when no accounts exist; password should be ≥12 chars |
@@ -268,6 +268,7 @@ Services may also declare an outbound header pass-through whitelist. The whiteli
 | Duplicate request ID | 409 | `ESB_40901` |
 | Rate limit exceeded | 429 | `ESB_42901` (with `Retry-After`) |
 | Downstream circuit open | 503 | `ESB_50301` |
+| Internal retry endpoint disabled (directly constructed handler) | 503 | `ESB_50302` |
 | Target unreachable / timeout | 502 | `ESB_50201` |
 | Target returns non-2xx | B's status and body passed through | — |
 
@@ -295,13 +296,14 @@ Services may also declare an outbound header pass-through whitelist. The whiteli
 - **Mandatory audit DSN**: `esb-proxy` requires `ESB_MYSQL_DSN` starting with `v2.3.0`; MySQL-free demos must explicitly set `ESB_ALLOW_NO_AUDIT=true` and accept that full auditing and `request_id` idempotency are disabled
 - **Admin listen surface**: `ESB_ADMIN_ADDR` now defaults to `127.0.0.1:8081`; set it explicitly and enable TLS when exposing the admin API
 - **Open mode removed**: `esb-admin` requires `ESB_ADMIN_TOKEN` or at least one enabled admin account; otherwise all requests return 401
+- **Internal retry endpoint tightened**: with an empty `ESB_INTERNAL_TOKEN`, `esb-proxy` no longer registers `/internal/retry` (404) and manual retry is unavailable; replay destinations always come from the configured `service.TargetURL`, ignoring any `target_url` in the submitted record
 
 ## Main Endpoints
 
 | Process | Path | Description |
 |---|---|---|
 | proxy | `ANY /Esb/Service/{system_code}` | Unified synchronous forwarding entry |
-| proxy | `POST /internal/retry` | Internal retry endpoint for admin (`X-Internal-Token`) |
+| proxy | `POST /internal/retry` | Internal retry endpoint for admin (`X-Internal-Token`; registered only when `ESB_INTERNAL_TOKEN` is set) |
 | proxy | `GET /healthz/live`, `/healthz/ready`, `/healthz`, `/metrics` | Liveness/readiness/compat health and Prometheus metrics |
 | admin | `POST /api/auth/login`, `POST /api/auth/logout` | Issue session, revoke session |
 | admin | `GET /api/auth/session`, `GET /api/auth/roles` | Current account & permissions, built-in roles |

@@ -168,7 +168,9 @@ func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 
 	mux := http.NewServeMux()
 	mux.Handle("/Esb/Service/", proxy)
-	mux.Handle("/internal/retry", syncproxy.NewInternalRetryHandler(proxy, cfg.InternalToken))
+	if cfg.InternalToken != "" {
+		mux.Handle("/internal/retry", syncproxy.NewInternalRetryHandler(proxy, cfg.InternalToken))
+	}
 	mux.Handle("/healthz/live", syncproxy.LiveHandler("proxy"))
 	mux.Handle("/healthz/ready", syncproxy.ReadyHandler("proxy",
 		syncproxy.ProxyReadyCheck(cfgRepo, auditStatsProvider(asyncStore), cfg.ReadyMaxAuditFailures)))

@@ -30,6 +30,7 @@
 - [l1-agent-b-dev-v1.0.md](development/l1-agent-b-dev-v1.0.md) — L1 开发者 B 任务书（共享幂等）
 
 ### 测试文档 `tests/`
+- [unit-fix-v01-internal-retry-v1.0.md](tests/unit-fix-v01-internal-retry-v1.0.md) — V-01 内部重试端点未授权访问与目标地址注入修复单测报告
 - [e2e-p0-full-flow-v1.0.md](tests/e2e-p0-full-flow-v1.0.md) — L1 P0 真库全流程端到端测试报告
 - [v2-self-check-v2.1.md](tests/v2-self-check-v2.1.md) — v2 自检、500 并发压测基线与已知缺口
 - [agent-a-selfcheck-v1.0.md](tests/agent-a-selfcheck-v1.0.md) — Agent A v1.0 异步队列阶段自检
