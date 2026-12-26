@@ -4,7 +4,7 @@
 
 OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系统调用统一入口 `/Esb/Service/{system_code}`，携带系统名、服务编号与请求标识；OpenESB 校验归属、查 SQLite 配置台账、同步调用 B 系统并原样回传响应；在配置 `ESB_MYSQL_DSN` 的前提下，请求/响应头、参数与报文经脱敏后全量异步落 MySQL 审计。系统**不自动重试**，失败仅记录，由运维在管理台手动重试。
 
-> **当前状态**：已发布 `v2.3.0`；`master` 已合流 L1 P0（限流、熔断、共享幂等）、L1 P1（live/ready、OTel trace、登录限流、会话哈希、凭据密钥环、启动期安全策略）与外部评审修复第一至三批（入站 HMAC 认证、可选 TLS、登录计时均衡、审计脱敏与角色裁剪、审计 DSN 必填、原子去重占位）并通过真库全流程回归。
+> **当前状态**：最新预发布 `v0.3.0`（遵循 SemVer 0.x：核心契约仍在演进，跨版本升级请阅读「升级与迁移说明」）；`master` 已合流 L1 P0（限流、熔断、共享幂等）、L1 P1（live/ready、OTel trace、登录限流、会话哈希、凭据密钥环、启动期安全策略）、外部评审修复第一至三批（入站 HMAC 认证、可选 TLS、登录计时均衡、审计脱敏与角色裁剪、审计 DSN 必填、原子去重占位）及 V-01 内部重试端点收敛，并通过真库全流程回归。
 > v1.0 的异步 WAL 消息队列基线保留在 `cmd/forwardmq` 与 `internal/gateway`、`internal/queue`、`internal/dispatcher`、`internal/forwarder`、`internal/retry` 中，不参与同步主链路。
 
 ## 目录
@@ -293,7 +293,7 @@ B 系统的状态码、响应头与响应体原样返回给 A 系统；同时 `X
 
 - **会话一次性失效**：会话令牌已改为 SHA-256 哈希落库且不做明文双读兼容，从旧版本升级后所有管理台会话立即失效，需重新登录
 - **审计库新表**：原子去重会创建 `esb_request_claim` 表（联合主键 `(system_code, request_id)`），升级时需确保审计库账号具备 `CREATE TABLE` 权限，或提前执行建表
-- **审计 DSN 必填**：`esb-proxy` 从 `v2.3.0` 起默认要求 `ESB_MYSQL_DSN`；无 MySQL 演示环境须显式设置 `ESB_ALLOW_NO_AUDIT=true`，并知悉全量审计与 `request_id` 幂等保护关闭
+- **审计 DSN 必填**：`esb-proxy` 从 `v0.3.0` 起默认要求 `ESB_MYSQL_DSN`；无 MySQL 演示环境须显式设置 `ESB_ALLOW_NO_AUDIT=true`，并知悉全量审计与 `request_id` 幂等保护关闭
 - **管理面监听收敛**：`ESB_ADMIN_ADDR` 默认改为 `127.0.0.1:8081`；如需对外暴露请显式配置地址并开启 TLS
 - **开放模式关闭**：`esb-admin` 必须配置 `ESB_ADMIN_TOKEN` 或至少一个已启用管理员账号，否则所有请求返回 401
 - **内部重试端点收敛**：`ESB_INTERNAL_TOKEN` 为空时 `esb-proxy` 不再注册 `/internal/retry`（404），手动重试不可用；且重放目标一律从配置的 `service.TargetURL` 解析，忽略提交记录中的 `target_url`

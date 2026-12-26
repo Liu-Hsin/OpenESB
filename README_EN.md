@@ -4,7 +4,7 @@
 
 OpenESB is a lightweight enterprise service bus built with **Go + Vue 3**. System A calls a unified entry `/Esb/Service/{system_code}` with its system name, service ID and request ID. OpenESB verifies ownership, looks up the SQLite configuration catalog, synchronously invokes System B and returns B's response verbatim. With `ESB_MYSQL_DSN` configured, request/response headers, parameters and payloads are masked and asynchronously persisted to MySQL for audit. The bus **never retries automatically**; failures are recorded and retried manually by operators in the admin UI.
 
-> **Status**: `v2.3.0` released; `master` has integrated L1 P0 (rate limiting, circuit breaker, shared dedup), L1 P1 (live/ready, OTel trace, login rate limiting, hashed session tokens, credential keyring, startup security policy) and external review fix batches 1–3 (inbound HMAC authentication, optional TLS, login timing equalization, audit masking & role trimming, mandatory audit DSN, atomic request claiming), verified by a full real-MySQL regression suite.
+> **Status**: latest pre-release `v0.3.0` (SemVer 0.x: core contracts are still evolving — read "Upgrade & Migration Notes" before upgrading across versions); `master` has integrated L1 P0 (rate limiting, circuit breaker, shared dedup), L1 P1 (live/ready, OTel trace, login rate limiting, hashed session tokens, credential keyring, startup security policy), external review fix batches 1–3 (inbound HMAC authentication, optional TLS, login timing equalization, audit masking & role trimming, mandatory audit DSN, atomic request claiming) and the V-01 internal retry endpoint hardening, verified by a full real-MySQL regression suite.
 > The v1 asynchronous WAL message queue baseline remains in `cmd/forwardmq`, `internal/gateway`, `internal/queue`, `internal/dispatcher`, `internal/forwarder` and `internal/retry`; it is not part of the synchronous main path.
 
 ## Contents
@@ -293,7 +293,7 @@ Services may also declare an outbound header pass-through whitelist. The whiteli
 
 - **Sessions invalidated once**: session tokens are now stored as SHA-256 hashes without plaintext dual-read compatibility; all existing admin sessions are invalidated on upgrade and users must log in again
 - **New audit table**: atomic dedup creates `esb_request_claim` (primary key `(system_code, request_id)`); ensure the audit DB account has `CREATE TABLE` permission or pre-create the table before upgrading
-- **Mandatory audit DSN**: `esb-proxy` requires `ESB_MYSQL_DSN` starting with `v2.3.0`; MySQL-free demos must explicitly set `ESB_ALLOW_NO_AUDIT=true` and accept that full auditing and `request_id` idempotency are disabled
+- **Mandatory audit DSN**: `esb-proxy` requires `ESB_MYSQL_DSN` starting with `v0.3.0`; MySQL-free demos must explicitly set `ESB_ALLOW_NO_AUDIT=true` and accept that full auditing and `request_id` idempotency are disabled
 - **Admin listen surface**: `ESB_ADMIN_ADDR` now defaults to `127.0.0.1:8081`; set it explicitly and enable TLS when exposing the admin API
 - **Open mode removed**: `esb-admin` requires `ESB_ADMIN_TOKEN` or at least one enabled admin account; otherwise all requests return 401
 - **Internal retry endpoint tightened**: with an empty `ESB_INTERNAL_TOKEN`, `esb-proxy` no longer registers `/internal/retry` (404) and manual retry is unavailable; replay destinations always come from the configured `service.TargetURL`, ignoring any `target_url` in the submitted record
