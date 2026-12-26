@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"os"
 	"time"
+
+	"github.com/openesb/forwardmq/internal/retry"
 )
 
 type HandlerConfig struct {
@@ -14,6 +16,15 @@ type HandlerConfig struct {
 	ResponseHeaderTimeout time.Duration
 	SensitiveHeaders      []string
 	PassThroughHeaders    []string
+	GlobalQPS             int
+	TenantQPS             int
+	RateLimitTenants      int
+	CircuitEnabled        bool
+	CircuitWindow         time.Duration
+	CircuitErrorRate      float64
+	CircuitMinSamples     int
+	CircuitCooldown       time.Duration
+	CircuitProbes         int
 	Logger                *slog.Logger
 }
 
@@ -33,6 +44,9 @@ func (c HandlerConfig) withDefaults() HandlerConfig {
 	if c.SensitiveHeaders == nil {
 		c.SensitiveHeaders = []string{"Authorization", "Cookie", "X-Api-Key"}
 	}
+	if c.RateLimitTenants <= 0 {
+		c.RateLimitTenants = 4096
+	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 			ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
@@ -44,4 +58,14 @@ func (c HandlerConfig) withDefaults() HandlerConfig {
 		}))
 	}
 	return c
+}
+
+func (c HandlerConfig) circuitConfig() retry.CircuitConfig {
+	return retry.CircuitConfig{
+		Window:     c.CircuitWindow,
+		ErrorRate:  c.CircuitErrorRate,
+		MinSamples: c.CircuitMinSamples,
+		Cooldown:   c.CircuitCooldown,
+		Probes:     c.CircuitProbes,
+	}
 }

@@ -33,16 +33,25 @@ func (noopAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64,
 }
 
 type proxyConfig struct {
-	Addr          string
-	SQLitePath    string
-	MySQLDSN      string
-	InternalToken string
-	StrictSSRF    bool
-	TimeoutMS     int
-	MaxBodyBytes  int64
-	QueueSize     int
-	BatchSize     int
-	FlushMS       int
+	Addr              string
+	SQLitePath        string
+	MySQLDSN          string
+	InternalToken     string
+	StrictSSRF        bool
+	TimeoutMS         int
+	MaxBodyBytes      int64
+	QueueSize         int
+	BatchSize         int
+	FlushMS           int
+	GlobalQPS         int
+	TenantQPS         int
+	RateLimitTenants  int
+	CircuitEnabled    bool
+	CircuitWindowMS   int
+	CircuitErrorRate  float64
+	CircuitMinSamples int
+	CircuitCooldownMS int
+	CircuitProbes     int
 }
 
 func envString(key, fallback string) string {
@@ -70,26 +79,54 @@ func envBool(key string, fallback bool) bool {
 	return fallback
 }
 
+func envFloat(key string, fallback float64) float64 {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		if parsed, err := strconv.ParseFloat(value, 64); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
 func loadConfig() proxyConfig {
+	errorRate := envFloat("ESB_CIRCUIT_ERROR_RATE", 0)
 	return proxyConfig{
-		Addr:          envString("ESB_PROXY_ADDR", ":8080"),
-		SQLitePath:    envString("ESB_SQLITE_PATH", "./data/esb_config.db"),
-		MySQLDSN:      strings.TrimSpace(os.Getenv("ESB_MYSQL_DSN")),
-		InternalToken: os.Getenv("ESB_INTERNAL_TOKEN"),
-		StrictSSRF:    envBool("ESB_STRICT_SSRF", true),
-		TimeoutMS:     envInt("ESB_REQUEST_TIMEOUT_MS", 10000),
-		MaxBodyBytes:  int64(envInt("ESB_MAX_BODY_BYTES", 1<<20)),
-		QueueSize:     envInt("ESB_AUDIT_QUEUE_SIZE", 8192),
-		BatchSize:     envInt("ESB_AUDIT_BATCH_SIZE", 64),
-		FlushMS:       envInt("ESB_AUDIT_FLUSH_MS", 200),
+		Addr:              envString("ESB_PROXY_ADDR", ":8080"),
+		SQLitePath:        envString("ESB_SQLITE_PATH", "./data/esb_config.db"),
+		MySQLDSN:          strings.TrimSpace(os.Getenv("ESB_MYSQL_DSN")),
+		InternalToken:     os.Getenv("ESB_INTERNAL_TOKEN"),
+		StrictSSRF:        envBool("ESB_STRICT_SSRF", true),
+		TimeoutMS:         envInt("ESB_REQUEST_TIMEOUT_MS", 10000),
+		MaxBodyBytes:      int64(envInt("ESB_MAX_BODY_BYTES", 1<<20)),
+		QueueSize:         envInt("ESB_AUDIT_QUEUE_SIZE", 8192),
+		BatchSize:         envInt("ESB_AUDIT_BATCH_SIZE", 64),
+		FlushMS:           envInt("ESB_AUDIT_FLUSH_MS", 200),
+		GlobalQPS:         envInt("ESB_GLOBAL_QPS", 0),
+		TenantQPS:         envInt("ESB_TENANT_QPS", 0),
+		RateLimitTenants:  envInt("ESB_RATE_LIMIT_TENANTS", 4096),
+		CircuitEnabled:    errorRate > 0,
+		CircuitWindowMS:   envInt("ESB_CIRCUIT_WINDOW_SEC", 10) * 1000,
+		CircuitErrorRate:  errorRate,
+		CircuitMinSamples: envInt("ESB_CIRCUIT_MIN_SAMPLES", 10),
+		CircuitCooldownMS: envInt("ESB_CIRCUIT_COOLDOWN_SEC", 30) * 1000,
+		CircuitProbes:     envInt("ESB_CIRCUIT_PROBES", 3),
 	}
 }
 
 func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo, asyncStore *auditstore.AsyncStore) http.Handler {
 	proxy := syncproxy.NewHandler(syncproxy.HandlerConfig{
-		StrictSSRF:   cfg.StrictSSRF,
-		MaxBodyBytes: cfg.MaxBodyBytes,
-		MaxTimeoutMS: cfg.TimeoutMS,
+		StrictSSRF:        cfg.StrictSSRF,
+		MaxBodyBytes:      cfg.MaxBodyBytes,
+		MaxTimeoutMS:      cfg.TimeoutMS,
+		GlobalQPS:         cfg.GlobalQPS,
+		TenantQPS:         cfg.TenantQPS,
+		RateLimitTenants:  cfg.RateLimitTenants,
+		CircuitEnabled:    cfg.CircuitEnabled,
+		CircuitWindow:     time.Duration(cfg.CircuitWindowMS) * time.Millisecond,
+		CircuitErrorRate:  cfg.CircuitErrorRate,
+		CircuitMinSamples: cfg.CircuitMinSamples,
+		CircuitCooldown:   time.Duration(cfg.CircuitCooldownMS) * time.Millisecond,
+		CircuitProbes:     cfg.CircuitProbes,
 	}, cfgRepo, auditRepo)
 
 	mux := http.NewServeMux()
