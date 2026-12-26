@@ -1,5 +1,7 @@
 # OpenESB ForwardMQ
 
+[中文](README.md) | [English](README_EN.md)
+
 配置驱动的**同步服务转发总线**：A 系统调用统一入口，携带系统名与服务编号，OpenESB 校验归属、按配置查得 B 系统接口地址，同步转发并将 B 的响应原路回传 A；全过程请求/响应头、请求参数与报文落库审计，失败仅由运维手动重试。
 
 > v2.1 起按故障域拆分为 **三个独立进程**（转发 / 管理 / 前端），任一组件故障不再拖垮其余进程。v1.0 的异步 WAL 消息队列基线保留在 `cmd/forwardmq` 与 `internal/gateway`、`internal/queue`、`internal/dispatcher`、`internal/forwarder`、`internal/retry` 中，不参与同步主链路。
@@ -227,3 +229,9 @@ go test -race ./...
 - `docs/agent-b-dev.md` — Agent B 双库与管理 API 开发文档
 - `docs/agent-c-dev.md` — Agent C Vue 管理界面开发文档
 - `docs/v2-self-check.md` — v2 自检、500 并发压测基线与已知缺口
+
+## 许可证
+
+本项目基于 [Apache License 2.0](LICENSE) 开源，详见仓库根目录的 `LICENSE` 文件。
+
+English version: [README_EN.md](README_EN.md)
