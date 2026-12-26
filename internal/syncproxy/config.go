@@ -1,6 +1,7 @@
 package syncproxy
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"time"
@@ -26,6 +27,9 @@ type HandlerConfig struct {
 	CircuitCooldown       time.Duration
 	CircuitProbes         int
 	Logger                *slog.Logger
+	// TraceIDFromContext optionally extracts an infrastructure trace ID from
+	// the request context. When nil, log fields carry an empty trace_id.
+	TraceIDFromContext func(context.Context) string
 }
 
 func (c HandlerConfig) withDefaults() HandlerConfig {

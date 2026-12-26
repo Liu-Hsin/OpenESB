@@ -202,7 +202,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		h.insertAudit(r.Context(), &base)
-		logFields := h.logFields(&base)
+		logFields := h.logFields(r.Context(), &base)
 		h.cfg.Logger.Error("upstream request failed", append(logFields, "error", forwardErr)...)
 		recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream request failed", requestID)
@@ -223,7 +223,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		base.ErrorMsg += "read upstream response: " + bodyErr.Error()
 		h.insertAudit(r.Context(), &base)
-		h.cfg.Logger.Error("upstream response read failed", append(h.logFields(&base), "error", bodyErr)...)
+		h.cfg.Logger.Error("upstream response read failed", append(h.logFields(r.Context(), &base), "error", bodyErr)...)
 		recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream response could not be read", requestID)
 		return
@@ -241,7 +241,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			breakerRecord = false
 			base.ErrorMsg = "transform response: " + err.Error()
 			h.insertAudit(r.Context(), &base)
-			h.cfg.Logger.Error("response transformation failed", append(h.logFields(&base), "error", err)...)
+			h.cfg.Logger.Error("response transformation failed", append(h.logFields(r.Context(), &base), "error", err)...)
 			recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 			writeErrorResponse(w, http.StatusInternalServerError, "ESB_50001", "response transformation failed", requestID)
 			return
@@ -278,7 +278,7 @@ func (h *Handler) requestAlreadySucceeded(ctx context.Context, requestID string)
 
 func (h *Handler) reject(w http.ResponseWriter, r *http.Request, call *esb.CallLog, status int, code, message string) {
 	h.insertAudit(r.Context(), call)
-	h.cfg.Logger.Warn("request rejected", append(h.logFields(call), "error", call.ErrorMsg)...)
+	h.cfg.Logger.Warn("request rejected", append(h.logFields(r.Context(), call), "error", call.ErrorMsg)...)
 	recordReject(code)
 	writeErrorResponse(w, status, code, message, call.RequestID)
 }
@@ -286,22 +286,31 @@ func (h *Handler) reject(w http.ResponseWriter, r *http.Request, call *esb.CallL
 func (h *Handler) insertAudit(ctx context.Context, call *esb.CallLog) error {
 	if h.auditRepo == nil {
 		err := errors.New("audit repository unavailable")
-		h.cfg.Logger.Error("audit write failed", append(h.logFields(call), "error", err)...)
+		h.cfg.Logger.Error("audit write failed", append(h.logFields(ctx, call), "error", err)...)
 		recordAuditError()
 		return err
 	}
 	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	if _, err := h.auditRepo.Insert(auditCtx, call); err != nil {
-		h.cfg.Logger.Error("audit write failed", append(h.logFields(call), "error", err)...)
+		h.cfg.Logger.Error("audit write failed", append(h.logFields(auditCtx, call), "error", err)...)
 		recordAuditError()
 		return err
 	}
 	return nil
 }
 
-func (h *Handler) logFields(call *esb.CallLog) []any {
-	return []any{"request_id", call.RequestID, "system_code", call.SystemCode, "service_id", call.ServiceID}
+func (h *Handler) logFields(ctx context.Context, call *esb.CallLog) []any {
+	traceID := ""
+	if h.cfg.TraceIDFromContext != nil && ctx != nil {
+		traceID = h.cfg.TraceIDFromContext(ctx)
+	}
+	return []any{
+		"request_id", call.RequestID,
+		"trace_id", traceID,
+		"system_code", call.SystemCode,
+		"service_id", call.ServiceID,
+	}
 }
 
 func writeErrorResponse(w http.ResponseWriter, status int, code, message, requestID string) {
