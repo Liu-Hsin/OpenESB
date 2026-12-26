@@ -130,18 +130,23 @@ func TestSystemsCRUDAndAuth(t *testing.T) {
 	}
 }
 
+func withAdminToken(request *http.Request) *http.Request {
+	request.Header.Set("X-Admin-Token", "test-shared")
+	return request
+}
+
 func TestLogsRetryAndPagination(t *testing.T) {
 	audit := &mockAuditRepo{log: esb.CallLog{ID: 7, RequestID: "req-1", ESBStatus: "UPSTREAM_ERROR"}}
-	handler := NewHandler(AdminConfig{StrictSSRF: true}, &mockConfigRepo{}, audit, &mockRetryer{})
+	handler := NewHandler(AdminConfig{APIToken: "test-shared", StrictSSRF: true}, &mockConfigRepo{}, audit, &mockRetryer{})
 
 	list := httptest.NewRecorder()
-	handler.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/api/logs?page=1&page_size=20", nil))
+	handler.ServeHTTP(list, withAdminToken(httptest.NewRequest(http.MethodGet, "/api/logs?page=1&page_size=20", nil)))
 	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"total":1`) {
 		t.Fatalf("list status=%d body=%s", list.Code, list.Body.String())
 	}
 
 	retry := httptest.NewRecorder()
-	handler.ServeHTTP(retry, httptest.NewRequest(http.MethodPost, "/api/logs/7/retry", nil))
+	handler.ServeHTTP(retry, withAdminToken(httptest.NewRequest(http.MethodPost, "/api/logs/7/retry", nil)))
 	if retry.Code != http.StatusCreated || !strings.Contains(retry.Body.String(), `"request_id":"retry-request"`) {
 		t.Fatalf("retry status=%d body=%s", retry.Code, retry.Body.String())
 	}
@@ -246,9 +251,9 @@ func TestServiceValidationRequiresServicePermissionForPrivateTargets(t *testing.
 
 func TestServicesListCanReturnAllServices(t *testing.T) {
 	repo := &mockConfigRepo{services: []esb.Service{{ID: 1, ServiceID: "SVC"}}}
-	handler := NewHandler(AdminConfig{}, repo, &mockAuditRepo{}, nil)
+	handler := NewHandler(AdminConfig{APIToken: "test-shared"}, repo, &mockAuditRepo{}, nil)
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/services", nil))
+	handler.ServeHTTP(response, withAdminToken(httptest.NewRequest(http.MethodGet, "/api/services", nil)))
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"SVC"`) {
 		t.Fatalf("services status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -256,10 +261,10 @@ func TestServicesListCanReturnAllServices(t *testing.T) {
 
 func TestLogRetryRejectsSuccessfulCallAndInvalidFilters(t *testing.T) {
 	audit := &mockAuditRepo{log: esb.CallLog{ID: 7, RequestID: "req-1", ESBStatus: "OK"}}
-	handler := NewHandler(AdminConfig{}, &mockConfigRepo{}, audit, &mockRetryer{})
+	handler := NewHandler(AdminConfig{APIToken: "test-shared"}, &mockConfigRepo{}, audit, &mockRetryer{})
 
 	retry := httptest.NewRecorder()
-	handler.ServeHTTP(retry, httptest.NewRequest(http.MethodPost, "/api/logs/7/retry", nil))
+	handler.ServeHTTP(retry, withAdminToken(httptest.NewRequest(http.MethodPost, "/api/logs/7/retry", nil)))
 	if retry.Code != http.StatusConflict {
 		t.Fatalf("retry status=%d body=%s", retry.Code, retry.Body.String())
 	}
@@ -270,7 +275,7 @@ func TestLogRetryRejectsSuccessfulCallAndInvalidFilters(t *testing.T) {
 		"/api/logs?start_time=not-a-time",
 	} {
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		handler.ServeHTTP(response, withAdminToken(httptest.NewRequest(http.MethodGet, path, nil)))
 		if response.Code != http.StatusBadRequest {
 			t.Errorf("%s status=%d, want 400", path, response.Code)
 		}
@@ -278,19 +283,28 @@ func TestLogRetryRejectsSuccessfulCallAndInvalidFilters(t *testing.T) {
 }
 
 func TestJSONBodyLimitAndTrailingValues(t *testing.T) {
-	handler := NewHandler(AdminConfig{}, &mockConfigRepo{}, &mockAuditRepo{}, nil)
+	handler := NewHandler(AdminConfig{APIToken: "test-shared"}, &mockConfigRepo{}, &mockAuditRepo{}, nil)
 	body := `{"system_code":"A","enabled":true,"extra":"` +
 		strings.Repeat("x", (1<<20)+1) + `"}`
 	large := httptest.NewRecorder()
-	handler.ServeHTTP(large, httptest.NewRequest(http.MethodPost, "/api/systems", strings.NewReader(body)))
+	handler.ServeHTTP(large, withAdminToken(httptest.NewRequest(http.MethodPost, "/api/systems", strings.NewReader(body))))
 	if large.Code != http.StatusBadRequest {
 		t.Fatalf("large JSON status=%d, want 400", large.Code)
 	}
 
 	trailing := httptest.NewRecorder()
-	handler.ServeHTTP(trailing, httptest.NewRequest(http.MethodPost, "/api/systems",
-		strings.NewReader(`{"system_code":"A"} {}`)))
+	handler.ServeHTTP(trailing, withAdminToken(httptest.NewRequest(http.MethodPost, "/api/systems",
+		strings.NewReader(`{"system_code":"A"} {}`))))
 	if trailing.Code != http.StatusBadRequest {
 		t.Fatalf("trailing JSON status=%d, want 400", trailing.Code)
+	}
+}
+
+func TestOpenModeIsFailClosed(t *testing.T) {
+	handler := NewHandler(AdminConfig{}, &mockConfigRepo{}, &mockAuditRepo{}, nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/systems", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous admin access status=%d, want 401; body=%s", rec.Code, rec.Body.String())
 	}
 }

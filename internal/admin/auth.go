@@ -94,12 +94,8 @@ func (h *handler) authenticate(r *http.Request) (*principal, error) {
 			return &principal{staticToken: true}, nil
 		}
 	}
-	// Without a shared token and without an account repository there is no
-	// way to authenticate anyone. The administrative service then runs in
-	// an open mode, which keeps a minimal deployment usable.
-	if h.cfg.APIToken == "" && h.accountRepo == nil {
-		return &principal{staticToken: true}, nil
-	}
+	// Without a shared token and without a valid account session no caller can
+	// be authenticated. Fail closed — never fall back to anonymous full access.
 	return nil, errors.New("authentication required")
 }
 
