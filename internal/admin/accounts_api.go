@@ -98,8 +98,16 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	account, err := h.accountRepo.GetAccountByUsername(r.Context(), username)
-	if err != nil || account == nil || !account.Enabled ||
-		!password.Verify(account.PasswordHash, input.Password) {
+	// Unknown, disabled or unreadable accounts must still execute a full
+	// PBKDF2 verification so response latency cannot be used to enumerate
+	// valid usernames. Never short-circuit the verification with ||.
+	verified := false
+	if err != nil || account == nil || !account.Enabled {
+		verified = password.VerifyDummy(input.Password)
+	} else {
+		verified = password.Verify(account.PasswordHash, input.Password)
+	}
+	if err != nil || account == nil || !account.Enabled || !verified {
 		fail()
 		return
 	}
