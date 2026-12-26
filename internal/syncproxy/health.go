@@ -132,6 +132,11 @@ func ProxyReadyCheck(cfgRepo esb.ConfigRepo, stats AuditStatsProvider, maxAuditF
 		if maxAuditFailures > 0 && mysqlConfigured && failures > maxAuditFailures {
 			ready = false
 		}
+		otelFailures := ExportFailureCount()
+		body["otel_export_failures"] = otelFailures
+		if otelFailures > 0 {
+			body["degraded"] = true
+		}
 		return ReadyResult{Ready: ready, Body: body}
 	}
 }

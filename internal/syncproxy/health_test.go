@@ -86,8 +86,9 @@ func TestProxyReadyStateMatrix(t *testing.T) {
 			if code != tc.wantCode || body["status"] != tc.wantStatus || body["role"] != "proxy" {
 				t.Fatalf("code=%d body=%v want code=%d status=%s", code, body, tc.wantCode, tc.wantStatus)
 			}
-			if body["degraded"] != tc.wantDegr {
-				t.Fatalf("degraded=%v want %v (body=%v)", body["degraded"], tc.wantDegr, body)
+			wantDegraded := tc.wantDegr || ExportFailureCount() > 0
+			if body["degraded"] != wantDegraded {
+				t.Fatalf("degraded=%v want %v (body=%v)", body["degraded"], wantDegraded, body)
 			}
 			if tc.stats == nil {
 				if body["audit_async"] != "disabled" || body["mysql"] != false {
