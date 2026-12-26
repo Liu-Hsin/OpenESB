@@ -15,13 +15,14 @@ import (
 )
 
 type AsyncConfig struct {
-	DSN           string
-	QueueSize     int
-	BatchSize     int
-	FlushInterval time.Duration
-	DedupTTL      time.Duration
-	DedupCap      int
-	Workers       int
+	DSN                string
+	QueueSize          int
+	BatchSize          int
+	FlushInterval      time.Duration
+	DedupTTL           time.Duration
+	DedupCap           int
+	DedupLookupTimeout time.Duration
+	Workers            int
 }
 
 func (c AsyncConfig) withDefaults() AsyncConfig {
@@ -40,6 +41,9 @@ func (c AsyncConfig) withDefaults() AsyncConfig {
 	if c.DedupCap <= 0 {
 		c.DedupCap = 200000
 	}
+	if c.DedupLookupTimeout <= 0 {
+		c.DedupLookupTimeout = 200 * time.Millisecond
+	}
 	if c.Workers <= 0 {
 		c.Workers = 2
 	}
@@ -49,17 +53,19 @@ func (c AsyncConfig) withDefaults() AsyncConfig {
 // AsyncStore keeps the synchronous forwarding path free of MySQL round trips.
 // sql.Open is lazy: a missing or unreachable MySQL never blocks startup.
 type AsyncStore struct {
-	cfg     AsyncConfig
-	mysql   *MySQLStore
-	ch      chan *esb.CallLog
-	dedupMu sync.RWMutex
-	dedup   map[string]time.Time
-	dropped atomic.Int64
-	written atomic.Int64
-	failed  atomic.Int64
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	once    sync.Once
+	cfg           AsyncConfig
+	mysql         *MySQLStore
+	ch            chan *esb.CallLog
+	dedupMu       sync.RWMutex
+	dedup         map[string]time.Time
+	dedupLookup   func(context.Context, string) (bool, error)
+	dedupFallback atomic.Int64
+	dropped       atomic.Int64
+	written       atomic.Int64
+	failed        atomic.Int64
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	once          sync.Once
 }
 
 var _ esb.AuditRepo = (*AsyncStore)(nil)
@@ -128,11 +134,54 @@ func (s *AsyncStore) remember(requestID string) {
 	s.dedup[requestID] = now
 }
 
-func (s *AsyncStore) ExistsSuccessfulRequest(_ context.Context, requestID string) (bool, error) {
+// ExistsSuccessfulRequest checks the local TTL cache first, then falls back to
+// MySQL so multiple proxy replicas share replay protection. Any MySQL error or
+// timeout fails open: a missing audit database must never block forwarding.
+//
+// Race boundary: two replicas receiving the same request_id at the same instant
+// before the audit row is flushed can still both forward it. Closing that window
+// requires a unique index plus an upfront claim (deferred to L2).
+func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error) {
+	if requestID == "" {
+		return false, nil
+	}
 	s.dedupMu.RLock()
 	seen, ok := s.dedup[requestID]
 	s.dedupMu.RUnlock()
-	return ok && time.Since(seen) <= s.cfg.DedupTTL, nil
+	if ok && time.Since(seen) <= s.cfg.DedupTTL {
+		return true, nil
+	}
+
+	lookup := s.dedupLookup
+	if lookup == nil && s.mysql != nil {
+		lookup = s.mysql.ExistsSuccessfulRequest
+	}
+	if lookup == nil {
+		return false, nil
+	}
+
+	timeout := s.cfg.DedupLookupTimeout
+	if timeout <= 0 {
+		timeout = 200 * time.Millisecond
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	exists, err := lookup(lookupCtx, requestID)
+	if err != nil || !exists {
+		if err != nil {
+			// Fail open silently and count: per-request logging would turn a
+			// MySQL outage into a stderr flood on the forwarding path.
+			s.dedupFallback.Add(1)
+		}
+		return false, nil
+	}
+	s.remember(requestID)
+	return true, nil
+}
+
+// DedupFallbacks reports how many shared dedup lookups failed open.
+func (s *AsyncStore) DedupFallbacks() int64 {
+	return s.dedupFallback.Load()
 }
 
 func (s *AsyncStore) GetByID(ctx context.Context, id int64) (*esb.CallLog, error) {

@@ -5,7 +5,7 @@
 | 文档版本 | v2.0（同步 v2.1 三进程拆分架构） |
 | 目标读者 | Agent C |
 | 开发语言 | TypeScript + Vue 3 + Vite |
-| 需求依据 | `docs/requirements.md`（第 4、6.3、7.2 节） |
+| 需求依据 | `docs/requirements/requirements-v2.0.md`（第 4、6.3、7.2 节） |
 | 职责范围 | 系统管理、服务配置、调用日志查询与详情、手动重试、概览仪表盘；默认走 `esb-web` 同源 `/api` 反代，`VITE_API_BASE` 仅用于外置静态托管 |
 
 ---
@@ -35,7 +35,7 @@ web/                           # Agent C 负责（唯一允许写入的目录）
     App.vue                    # 布局 + 侧边导航
     router/index.ts            # /systems /services /logs /dashboard
     api/client.ts              # 统一 fetch 封装、VITE_API_BASE 基址、错误提示
-    api/types.ts               # 与 docs/requirements.md 第 5 节一致的 TS 类型
+    api/types.ts               # 与 docs/requirements/requirements-v2.0.md 第 5 节一致的 TS 类型
     views/
       DashboardView.vue        # 概览仪表盘（P1）
       SystemsView.vue          # 系统管理

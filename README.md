@@ -113,6 +113,14 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 | `ESB_REQUEST_TIMEOUT_MS` | `10000` | 同步转发默认超时（上限 300000） |
 | `ESB_MAX_BODY_BYTES` | `1048576` | 请求/响应报文上限 |
 | `ESB_AUDIT_QUEUE_SIZE` / `ESB_AUDIT_BATCH_SIZE` / `ESB_AUDIT_FLUSH_MS` | `8192` / `64` / `200` | 异步审计队列容量、批量条数、刷盘间隔 |
+| `ESB_GLOBAL_QPS` | `0` | 全局每秒请求上限，0 表示不启用限流 |
+| `ESB_TENANT_QPS` | `0` | 单 `(system_code, service_id)` 每秒上限，0 表示不启用 |
+| `ESB_RATE_LIMIT_TENANTS` | `4096` | 租户限流桶 LRU 容量 |
+| `ESB_CIRCUIT_ERROR_RATE` | `0` | 按服务熔断的错误率阈值（如 `0.5`）；设为大于 0 时启用熔断 |
+| `ESB_CIRCUIT_WINDOW_SEC` | `10` | 熔断统计窗口（秒） |
+| `ESB_CIRCUIT_MIN_SAMPLES` | `10` | 熔断触发的最小样本数 |
+| `ESB_CIRCUIT_COOLDOWN_SEC` | `30` | 熔断冷却时间（秒） |
+| `ESB_CIRCUIT_PROBES` | `3` | 熔断半开状态的探测请求数 |
 
 **esb-admin**
 
@@ -190,10 +198,16 @@ B 系统的状态码、响应头与响应体将原样返回给 A 系统；同时
 | 系统标识与服务编号不匹配 | 403 | `ESB_40301` |
 | 服务未配置或停用 | 404 | `ESB_40401` |
 | 请求标识重复 | 409 | `ESB_40901` |
+| 触发限流 | 429 | `ESB_42901`（附 `Retry-After`） |
+| 下游熔断打开 | 503 | `ESB_50301` |
 | 目标不可达/超时 | 502 | `ESB_50201` |
 | 目标返回非 2xx | 透传 B 的状态码与响应体 | — |
 
 **系统不自动重试**；失败仅记录，由运维在界面手动触发重试。报文转换通过服务的 `transform_rule_json` 配置，未配置时直通。
+
+**入站弹性**：限流与熔断默认关闭（阈值设为 0 时完全旁路）；启用后拒绝均写 `REJECTED` 审计并计入 `esb_reject_total{code}`。熔断仅统计上游 5xx、超时与网络错误，业务 4xx 不计入；运维手动重试绕过限流与熔断。
+
+**跨实例防重放**：先查本地 TTL 缓存，未命中时带 200ms 超时回查 MySQL（仅认 `esb_status='OK'` 的记录）；MySQL 不可达或超时则 fail-open 降级为本地缓存，不阻断转发。
 
 ## 主要端点
 
@@ -224,11 +238,15 @@ go test -race ./...
 
 ## 文档
 
-- `docs/requirements.md` — 完整需求文档（v2.0）
-- `docs/agent-a-dev.md` — Agent A 同步转发引擎开发文档
-- `docs/agent-b-dev.md` — Agent B 双库与管理 API 开发文档
-- `docs/agent-c-dev.md` — Agent C Vue 管理界面开发文档
-- `docs/v2-self-check.md` — v2 自检、500 并发压测基线与已知缺口
+文档按 `requirements/`、`development/`、`tests/` 分类，后续新需求与测试一律新建带版本号的文件，不覆盖旧文档；详见 [docs/README.md](docs/README.md)。
+
+- `docs/requirements/requirements-v2.0.md` — 完整需求文档（v2.0）
+- `docs/development/agent-a-dev-v2.0.md` — Agent A 同步转发引擎开发文档
+- `docs/development/agent-b-dev-v2.0.md` — Agent B 双库与管理 API 开发文档
+- `docs/development/agent-c-dev-v2.0.md` — Agent C Vue 管理界面开发文档
+- `docs/development/l1-roadmap-v1.0.md` — L1 生产级改造路线图与双人任务书索引
+- `docs/tests/e2e-p0-full-flow-v1.0.md` — L1 P0 真库全流程端到端测试报告
+- `docs/tests/v2-self-check-v2.1.md` — v2 自检、500 并发压测基线与已知缺口
 
 ## 许可证
 

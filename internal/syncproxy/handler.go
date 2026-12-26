@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,13 +20,17 @@ type Handler struct {
 	cfgRepo   esb.ConfigRepo
 	auditRepo esb.AuditRepo
 	clients   *transportPool
+	limiter   *rateLimiter
+	breakers  *serviceBreakers
 }
 
 func NewHandler(cfg HandlerConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo) *Handler {
 	cfg = cfg.withDefaults()
 	return &Handler{
 		cfg: cfg, cfgRepo: cfgRepo, auditRepo: auditRepo,
-		clients: newTransportPool(cfg),
+		clients:  newTransportPool(cfg),
+		limiter:  newRateLimiter(cfg.GlobalQPS, cfg.TenantQPS, cfg.RateLimitTenants),
+		breakers: newServiceBreakers(cfg),
 	}
 }
 
@@ -139,6 +144,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "service method is invalid")
 		return
 	}
+	if allowed, wait := h.limiter.allow(system.SystemCode+"/"+serviceID, time.Now()); !allowed {
+		base.ErrorMsg = "rate limit exceeded"
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(wait), 10))
+		h.reject(w, r, &base, http.StatusTooManyRequests, "ESB_42901", base.ErrorMsg)
+		return
+	}
+	if !h.breakers.allow(serviceID) {
+		base.ErrorMsg = "upstream circuit open"
+		h.reject(w, r, &base, http.StatusServiceUnavailable, "ESB_50301", base.ErrorMsg)
+		return
+	}
 	outboundBody := requestBody
 	if strings.TrimSpace(service.TransformRuleJSON) != "" {
 		outboundBody, err = transformJSON(requestBody, headerValue(r.Header, "Content-Type"), service.TransformRuleJSON, true)
@@ -153,6 +169,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		base.HTTPMethod = configured
 	}
 	base.ReqBody = encodeBody(outboundBody)
+	breakerOutcome := false
+	breakerRecord := false
+	defer func() {
+		if breakerRecord {
+			h.breakers.record(serviceID, breakerOutcome)
+		}
+	}()
+	breakerRecord = true
 	callCtx, cancel := context.WithTimeout(r.Context(), serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
 	response, forwardErr := h.forward(callCtx, service.TargetURL, base.HTTPMethod, r, outboundBody,
@@ -214,6 +238,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			base.RespStatus = response.StatusCode
 			base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
 			base.RespBody = encodeBody(rawResponseBody)
+			breakerRecord = false
 			base.ErrorMsg = "transform response: " + err.Error()
 			h.insertAudit(r.Context(), &base)
 			h.cfg.Logger.Error("response transformation failed", append(h.logFields(&base), "error", err)...)
@@ -225,6 +250,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	base.RespStatus = response.StatusCode
 	base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
 	base.RespBody = encodeBody(responseBody)
+	breakerOutcome = response.StatusCode < 500
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		base.ESBStatus = "OK"
 	} else {

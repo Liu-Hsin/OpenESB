@@ -5,7 +5,7 @@
 | 文档版本 | v2.1（同步 v2.1 三进程拆分架构） |
 | 目标读者 | Agent B |
 | 开发语言 | Go 1.22+ |
-| 需求依据 | `docs/requirements.md`（第 4、5、6.2、7、8、11 节） |
+| 需求依据 | `docs/requirements/requirements-v2.0.md`（第 4、5、6.2、7、8、11 节） |
 | 职责范围 | 冻结契约 `pkg/esb`、SQLite 配置库、MySQL 同步/异步/懒连接审计库、管理 REST API、跨进程 `HTTPRetryer`、`cmd/esb-admin` 装配 |
 
 ---
@@ -183,7 +183,7 @@ type LogQuery struct {
 
 - 驱动：`modernc.org/sqlite`（纯 Go，无需 CGO/GCC）
 - 连接参数：`PRAGMA journal_mode=WAL`、`PRAGMA busy_timeout=5000`、`PRAGMA foreign_keys=ON`
-- 启动自动执行 `CREATE TABLE IF NOT EXISTS`，DDL 见 `docs/requirements.md` 第 5.1 节
+- 启动自动执行 `CREATE TABLE IF NOT EXISTS`，DDL 见 `docs/requirements/requirements-v2.0.md` 第 5.1 节
 - 旧配置库自动迁移新增的 `allow_private_target` 列，既有服务默认关闭私网访问授权
 - CRUD 要点：
   - `CreateSystem` / `CreateService` 捕获唯一键冲突，返回 `ErrDuplicate`
