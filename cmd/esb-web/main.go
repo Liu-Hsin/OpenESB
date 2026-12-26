@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -94,9 +96,48 @@ func main() {
 		defer shutdownCancel()
 		_ = server.Shutdown(shutdownCtx)
 	}()
+	tlsCfg, err := tlsSettingsFromEnv("ESB_WEB_TLS_CERT", "ESB_WEB_TLS_KEY")
+	if err != nil {
+		logger.Error("esb-web invalid TLS configuration", "error", err)
+		os.Exit(1)
+	}
 	logger.Info("esb-web listening", "addr", addr, "dir", dir, "admin_upstream", upstreamLabel)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := listenAndServe(server, tlsCfg, logger, "esb-web"); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("esb-web stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+type tlsSettings struct {
+	CertFile string
+	KeyFile  string
+	Config   *tls.Config
+}
+
+func (s tlsSettings) enabled() bool {
+	return s.Config != nil
+}
+
+func tlsSettingsFromEnv(certEnv, keyEnv string) (tlsSettings, error) {
+	cert := strings.TrimSpace(os.Getenv(certEnv))
+	key := strings.TrimSpace(os.Getenv(keyEnv))
+	if cert == "" && key == "" {
+		return tlsSettings{}, nil
+	}
+	if cert == "" || key == "" {
+		return tlsSettings{}, fmt.Errorf("%s and %s must be configured together", certEnv, keyEnv)
+	}
+	return tlsSettings{
+		CertFile: cert, KeyFile: key,
+		Config: &tls.Config{MinVersion: tls.VersionTLS12},
+	}, nil
+}
+
+func listenAndServe(server *http.Server, cfg tlsSettings, logger *slog.Logger, role string) error {
+	if cfg.enabled() {
+		server.TLSConfig = cfg.Config
+		logger.Info(role+" listening with TLS", "addr", server.Addr)
+		return server.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile)
+	}
+	return server.ListenAndServe()
 }
