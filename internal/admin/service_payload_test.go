@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,18 @@ import (
 	"github.com/openesb/forwardmq/pkg/esb"
 	"github.com/openesb/forwardmq/pkg/secretbox"
 )
+
+// newAuthenticatedHandler builds a handler with an explicit admin token so
+// tests exercise the real authentication path instead of open mode.
+func newAuthenticatedHandler(cfgRepo esb.ConfigRepo) http.Handler {
+	return NewHandler(AdminConfig{APIToken: "test-shared", StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
+}
+
+func authedRequest(method, target string, body io.Reader) *http.Request {
+	request := httptest.NewRequest(method, target, body)
+	request.Header.Set("X-Admin-Token", "test-shared")
+	return request
+}
 
 func TestSecretBoxRoundTrip(t *testing.T) {
 	key, err := secretbox.GenerateMasterKey()
@@ -93,9 +106,9 @@ func setMasterKey(t *testing.T) {
 func TestServiceCredentialIsNeverEchoed(t *testing.T) {
 	setMasterKey(t)
 	cfgRepo := &mockConfigRepo{}
-	handler := NewHandler(AdminConfig{StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
+	handler := newAuthenticatedHandler(cfgRepo)
 
-	request := httptest.NewRequest(http.MethodPost, "/api/services",
+	request := authedRequest(http.MethodPost, "/api/services",
 		strings.NewReader(`{"system_id":1,"service_id":"SVC","service_name":"Create",
 			"description":"creates an order","target_url":"https://api.example.com/v1",
 			"http_method":"POST","timeout_ms":10000,"auth_type":"bearer",
@@ -139,9 +152,9 @@ func TestServiceCredentialIsNeverEchoed(t *testing.T) {
 func TestServiceCredentialOmittedOnUpdateKeepsExisting(t *testing.T) {
 	setMasterKey(t)
 	cfgRepo := &mockConfigRepo{}
-	handler := NewHandler(AdminConfig{StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
+	handler := newAuthenticatedHandler(cfgRepo)
 
-	request := httptest.NewRequest(http.MethodPost, "/api/services",
+	request := authedRequest(http.MethodPost, "/api/services",
 		strings.NewReader(`{"system_id":1,"service_id":"SVC","target_url":"https://api.example.com/v1",
 			"http_method":"POST","timeout_ms":10000,"auth_type":"bearer",
 			"auth_credential":"first-token","enabled":true}`))
@@ -155,7 +168,7 @@ func TestServiceCredentialOmittedOnUpdateKeepsExisting(t *testing.T) {
 		t.Fatal("credential was not stored on create")
 	}
 
-	update := httptest.NewRequest(http.MethodPut, "/api/services/1",
+	update := authedRequest(http.MethodPut, "/api/services/1",
 		strings.NewReader(`{"system_id":1,"service_id":"SVC","target_url":"https://api.example.com/v1",
 			"http_method":"POST","timeout_ms":10000,"auth_type":"bearer","enabled":true}`))
 	updateResponse := httptest.NewRecorder()
@@ -170,9 +183,9 @@ func TestServiceCredentialOmittedOnUpdateKeepsExisting(t *testing.T) {
 
 func TestServicePassThroughHeadersAreNormalizedAndValidated(t *testing.T) {
 	cfgRepo := &mockConfigRepo{}
-	handler := NewHandler(AdminConfig{StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
+	handler := newAuthenticatedHandler(cfgRepo)
 
-	request := httptest.NewRequest(http.MethodPost, "/api/services",
+	request := authedRequest(http.MethodPost, "/api/services",
 		strings.NewReader(`{"system_id":1,"service_id":"SVC","target_url":"https://api.example.com/v1",
 			"http_method":"POST","timeout_ms":10000,"pass_through_headers":["X-Tenant","x-tenant"," X-Trace "],
 			"enabled":true}`))
@@ -190,10 +203,10 @@ func TestServicePassThroughHeadersAreNormalizedAndValidated(t *testing.T) {
 func TestServiceRejectsReservedPassThroughHeaders(t *testing.T) {
 	for _, header := range []string{"X-ESB-Request-Id", "Host", "Content-Length", "Connection"} {
 		cfgRepo := &mockConfigRepo{}
-		handler := NewHandler(AdminConfig{StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
+		handler := newAuthenticatedHandler(cfgRepo)
 		body := `{"system_id":1,"service_id":"SVC","target_url":"https://api.example.com/v1",
 			"http_method":"POST","timeout_ms":10000,"pass_through_headers":["` + header + `"],"enabled":true}`
-		request := httptest.NewRequest(http.MethodPost, "/api/services", strings.NewReader(body))
+		request := authedRequest(http.MethodPost, "/api/services", strings.NewReader(body))
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
 		if response.Code != http.StatusBadRequest {
@@ -214,11 +227,11 @@ func TestServiceRejectsIncompleteAuthConfiguration(t *testing.T) {
 	}
 	for _, extra := range cases {
 		cfgRepo := &mockConfigRepo{}
-		handler := NewHandler(AdminConfig{StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
+		handler := newAuthenticatedHandler(cfgRepo)
 		body := `{"system_id":1,"service_id":"SVC","target_url":"https://api.example.com/v1",
 			"http_method":"POST","timeout_ms":10000,"enabled":true,` +
 			strings.TrimPrefix(strings.TrimSuffix(extra, "}"), "{") + "}"
-		request := httptest.NewRequest(http.MethodPost, "/api/services", strings.NewReader(body))
+		request := authedRequest(http.MethodPost, "/api/services", strings.NewReader(body))
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
 		if response.Code != http.StatusBadRequest {
@@ -238,10 +251,10 @@ func TestServiceAcceptsCompleteAuthConfigurations(t *testing.T) {
 	}
 	for _, extra := range cases {
 		cfgRepo := &mockConfigRepo{}
-		handler := NewHandler(AdminConfig{StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
+		handler := newAuthenticatedHandler(cfgRepo)
 		body := `{"system_id":1,"service_id":"SVC","target_url":"https://api.example.com/v1",
 			"http_method":"POST","timeout_ms":10000,"enabled":true,` + extra + `}`
-		request := httptest.NewRequest(http.MethodPost, "/api/services", strings.NewReader(body))
+		request := authedRequest(http.MethodPost, "/api/services", strings.NewReader(body))
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
 		if response.Code != http.StatusCreated {
@@ -253,8 +266,8 @@ func TestServiceAcceptsCompleteAuthConfigurations(t *testing.T) {
 func TestServiceRejectsCredentialWithoutMasterKey(t *testing.T) {
 	t.Setenv(secretbox.MasterKeyEnv, "")
 	cfgRepo := &mockConfigRepo{}
-	handler := NewHandler(AdminConfig{StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
-	request := httptest.NewRequest(http.MethodPost, "/api/services",
+	handler := newAuthenticatedHandler(cfgRepo)
+	request := authedRequest(http.MethodPost, "/api/services",
 		strings.NewReader(`{"system_id":1,"service_id":"SVC","target_url":"https://api.example.com/v1",
 			"http_method":"POST","timeout_ms":10000,"auth_type":"bearer",
 			"auth_credential":"token","enabled":true}`))
@@ -274,8 +287,8 @@ func TestServiceListHidesCredential(t *testing.T) {
 		ID: 1, SystemID: 1, ServiceID: "SVC", TargetURL: "https://api.example.com/v1",
 		HTTPMethod: "POST", TimeoutMS: 10000, AuthType: AuthTypeBearer, AuthCredential: "sealed-value",
 	}}}
-	handler := NewHandler(AdminConfig{StrictSSRF: true}, cfgRepo, &mockAuditRepo{}, &mockRetryer{})
-	request := httptest.NewRequest(http.MethodGet, "/api/services", nil)
+	handler := newAuthenticatedHandler(cfgRepo)
+	request := authedRequest(http.MethodGet, "/api/services", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
