@@ -40,6 +40,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	systemName := strings.TrimSpace(r.Header.Get("X-ESB-System-Name"))
 	serviceID := serviceIDFromHeader(r.Header)
 	pathCode, pathErr := systemCodeFromPath(r.URL.Path)
+	traceSystem := pathCode
+	if traceSystem == "" {
+		traceSystem = systemName
+	}
+	ctx, span := StartServiceSpan(ExtractTraceContext(r.Context(), r.Header), traceSystem, requestID, serviceID)
+	defer span.End()
+	r = r.WithContext(ctx)
+	finishSpan := func(outcome string, status int) { SetSpanResult(span, outcome, status) }
 	method := strings.ToUpper(r.Method)
 	var requestBody []byte
 	var readErr error
@@ -55,104 +63,108 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ReqBody:    encodeBody(requestBody),
 		ESBStatus:  "REJECTED", AttemptNo: 1, CreatedAt: time.Now().UnixMilli(),
 	}
+	reject := func(status int, code, message string) {
+		finishSpan("REJECTED", status)
+		h.reject(w, r, &base, status, code, message)
+	}
 	if readErr != nil {
 		base.ErrorMsg = "read request body: " + readErr.Error()
-		h.reject(w, r, &base, http.StatusBadRequest, "ESB_40001", "could not read request body")
+		reject(http.StatusBadRequest, "ESB_40001", "could not read request body")
 		return
 	}
 	if int64(len(requestBody)) > h.cfg.MaxBodyBytes {
 		base.ErrorMsg = "request body exceeds configured limit"
-		h.reject(w, r, &base, http.StatusRequestEntityTooLarge, "ESB_40001", base.ErrorMsg)
+		reject(http.StatusRequestEntityTooLarge, "ESB_40001", base.ErrorMsg)
 		return
 	}
 	if !supportedMethod(method) {
 		base.ErrorMsg = "unsupported HTTP method"
-		h.reject(w, r, &base, http.StatusMethodNotAllowed, "ESB_40001", base.ErrorMsg)
+		reject(http.StatusMethodNotAllowed, "ESB_40001", base.ErrorMsg)
 		return
 	}
 	if err := rejectAbbreviatedHeaders(r.Header); err != nil {
 		base.ErrorMsg = err.Error()
-		h.reject(w, r, &base, http.StatusBadRequest, "ESB_40001", err.Error())
+		reject(http.StatusBadRequest, "ESB_40001", err.Error())
 		return
 	}
 	if err := validateRequiredHeaders(r.Header); err != nil {
 		base.ErrorMsg = err.Error()
-		h.reject(w, r, &base, http.StatusBadRequest, "ESB_40001", err.Error())
+		reject(http.StatusBadRequest, "ESB_40001", err.Error())
 		return
 	}
 	if pathErr != nil {
 		base.ErrorMsg = pathErr.Error()
-		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "unknown service system")
+		reject(http.StatusNotFound, "ESB_40401", "unknown service system")
 		return
 	}
 	if h.cfgRepo == nil {
 		base.ErrorMsg = "configuration repository unavailable"
-		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", base.ErrorMsg)
+		reject(http.StatusInternalServerError, "ESB_50001", base.ErrorMsg)
 		return
 	}
 	system, err := h.cfgRepo.GetSystemByCode(r.Context(), pathCode)
 	if errors.Is(err, esb.ErrNotFound) || (err == nil && (system == nil || !system.Enabled)) {
 		base.ErrorMsg = "system not found or disabled"
-		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", base.ErrorMsg)
+		reject(http.StatusNotFound, "ESB_40401", base.ErrorMsg)
 		return
 	}
 	if err != nil {
 		base.ErrorMsg = "load system: " + err.Error()
-		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
+		reject(http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
 	byCode, err := h.cfgRepo.GetSystemByCode(r.Context(), systemName)
 	if errors.Is(err, esb.ErrNotFound) || (err == nil && (byCode == nil || byCode.ID != system.ID)) {
 		base.ErrorMsg = "system header does not match path system"
-		h.reject(w, r, &base, http.StatusForbidden, "ESB_40301", base.ErrorMsg)
+		reject(http.StatusForbidden, "ESB_40301", base.ErrorMsg)
 		return
 	}
 	if err != nil {
 		base.ErrorMsg = "load system by code: " + err.Error()
-		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
+		reject(http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
 	service, err := h.cfgRepo.GetService(r.Context(), system.ID, serviceID)
 	if errors.Is(err, esb.ErrNotFound) || (err == nil && (service == nil || !service.Enabled)) {
 		base.ErrorMsg = "service not found or disabled"
-		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", base.ErrorMsg)
+		reject(http.StatusNotFound, "ESB_40401", base.ErrorMsg)
 		return
 	}
 	if err != nil {
 		base.ErrorMsg = "load service: " + err.Error()
-		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
+		reject(http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
 	base.TargetURL = service.TargetURL
 	if exists, err := h.requestAlreadySucceeded(r.Context(), requestID); err != nil {
 		base.ErrorMsg = "check request id: " + err.Error()
-		h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "request validation unavailable")
+		reject(http.StatusInternalServerError, "ESB_50001", "request validation unavailable")
 		return
 	} else if exists {
 		base.ErrorMsg = "request id has already completed successfully"
-		h.reject(w, r, &base, http.StatusConflict, "ESB_40901", base.ErrorMsg)
+		reject(http.StatusConflict, "ESB_40901", base.ErrorMsg)
 		return
 	}
 	if err := validateTarget(service.TargetURL, h.cfg.StrictSSRF, service.AllowPrivateTarget); err != nil {
 		base.ErrorMsg = err.Error()
-		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "service target is invalid")
+		reject(http.StatusNotFound, "ESB_40401", "service target is invalid")
 		return
 	}
 	if configured := strings.TrimSpace(service.HTTPMethod); configured != "" &&
 		!supportedMethod(strings.ToUpper(configured)) {
 		base.ErrorMsg = "configured service method is unsupported"
-		h.reject(w, r, &base, http.StatusNotFound, "ESB_40401", "service method is invalid")
+		reject(http.StatusNotFound, "ESB_40401", "service method is invalid")
 		return
 	}
 	if allowed, wait := h.limiter.allow(system.SystemCode+"/"+serviceID, time.Now()); !allowed {
 		base.ErrorMsg = "rate limit exceeded"
 		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(wait), 10))
-		h.reject(w, r, &base, http.StatusTooManyRequests, "ESB_42901", base.ErrorMsg)
+		reject(http.StatusTooManyRequests, "ESB_42901", base.ErrorMsg)
 		return
 	}
 	if !h.breakers.allow(serviceID) {
 		base.ErrorMsg = "upstream circuit open"
-		h.reject(w, r, &base, http.StatusServiceUnavailable, "ESB_50301", base.ErrorMsg)
+		reject(http.StatusServiceUnavailable, "ESB_50301", base.ErrorMsg)
 		return
 	}
 	outboundBody := requestBody
@@ -160,7 +172,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		outboundBody, err = transformJSON(requestBody, headerValue(r.Header, "Content-Type"), service.TransformRuleJSON, true)
 		if err != nil {
 			base.ErrorMsg = "transform request: " + err.Error()
-			h.reject(w, r, &base, http.StatusInternalServerError, "ESB_50001", "request transformation failed")
+			reject(http.StatusInternalServerError, "ESB_50001", "request transformation failed")
 			return
 		}
 	}
@@ -205,6 +217,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logFields := h.logFields(r.Context(), &base)
 		h.cfg.Logger.Error("upstream request failed", append(logFields, "error", forwardErr)...)
 		recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
+		finishSpan("UPSTREAM_ERROR", http.StatusBadGateway)
 		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream request failed", requestID)
 		return
 	}
@@ -225,6 +238,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.insertAudit(r.Context(), &base)
 		h.cfg.Logger.Error("upstream response read failed", append(h.logFields(r.Context(), &base), "error", bodyErr)...)
 		recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
+		finishSpan("UPSTREAM_ERROR", http.StatusBadGateway)
 		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream response could not be read", requestID)
 		return
 	}
@@ -243,6 +257,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.insertAudit(r.Context(), &base)
 			h.cfg.Logger.Error("response transformation failed", append(h.logFields(r.Context(), &base), "error", err)...)
 			recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
+			finishSpan("TRANSFORM_ERROR", http.StatusInternalServerError)
 			writeErrorResponse(w, http.StatusInternalServerError, "ESB_50001", "response transformation failed", requestID)
 			return
 		}
@@ -266,6 +281,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	base.DurationMS = time.Since(started).Milliseconds()
 	h.insertAudit(r.Context(), &base)
 	recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
+	finishSpan(base.ESBStatus, response.StatusCode)
 	copyResponse(w, response.Header, response.StatusCode, responseBody, requestID)
 }
 

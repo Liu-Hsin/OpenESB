@@ -129,6 +129,7 @@ func (h *Handler) forward(
 	req.Header.Set("X-ESB-System-Name", systemCode)
 	req.Header.Set("X-ESB-Service-Id", serviceID)
 	req.Header.Del("Service-Id")
+	InjectTraceHeaders(ctx, req.Header)
 	if err := applyDownstreamAuth(req, service); err != nil {
 		return nil, err
 	}

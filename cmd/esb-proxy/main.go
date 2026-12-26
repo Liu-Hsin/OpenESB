@@ -182,6 +182,17 @@ func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	cfg := loadConfig()
+	tp, err := syncproxy.InitTracer(syncproxy.TraceConfigFromEnv("esb-proxy"))
+	if err != nil {
+		logger.Warn("esb-proxy OTel tracer unavailable", "error", err)
+	}
+	if tp != nil {
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = syncproxy.ShutdownTracer(shutdownCtx, tp)
+		}()
+	}
 	cfgRepo, err := configstore.NewSQLite(configstore.SQLiteConfig{Path: cfg.SQLitePath})
 	if err != nil {
 		logger.Error("proxy cannot start without SQLite config", "error", err)
