@@ -133,9 +133,15 @@ func InitTracer(cfg TraceConfig) (*sdktrace.TracerProvider, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Remote sampled flags must not force full sampling (a cost/bandwidth
+	// amplification vector when the data plane has no inbound auth). The local
+	// sampler always decides; trace_id propagation still preserves correlation.
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(countingExporter{inner: exporter}),
-		sdktrace.WithSampler(sdktrace.ParentBased(sampler)),
+		sdktrace.WithSampler(sdktrace.ParentBased(sampler,
+			sdktrace.WithRemoteParentSampled(sampler),
+			sdktrace.WithRemoteParentNotSampled(sampler),
+		)),
 		sdktrace.WithResource(res),
 	)
 	otel.SetTracerProvider(tp)

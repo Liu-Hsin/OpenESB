@@ -343,3 +343,47 @@ func TestOTLPExportFailuresAreVisibleInMetricsAndReady(t *testing.T) {
 		t.Fatalf("ready code=%d body=%v, want degraded=true otel_export_failures=%d", code, body, want)
 	}
 }
+
+func TestRemoteSampledFlagCannotAmplifyLocalSampling(t *testing.T) {
+	prevProvider := otel.GetTracerProvider()
+	prevPropagator := otel.GetTextMapPropagator()
+	defer func() {
+		otel.SetTracerProvider(prevProvider)
+		otel.SetTextMapPropagator(prevPropagator)
+	}()
+
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"partialSuccess":{}}`)
+	}))
+	defer collector.Close()
+
+	for _, tc := range []struct {
+		name        string
+		rate        float64
+		upstream    string
+		wantSampled bool
+	}{
+		{"local never ignores remote sampled=1", 0, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", false},
+		{"local always ignores remote sampled=0", 1, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp, err := InitTracer(TraceConfig{
+				Enabled: true, Endpoint: collector.URL,
+				ServiceName: "test", SampleRate: tc.rate,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ShutdownTracer(context.Background(), tp) }()
+			header := http.Header{}
+			header.Set("traceparent", tc.upstream)
+			ctx := ExtractTraceContext(context.Background(), header)
+			_, span := StartServiceSpan(ctx, "A", "req-sample", "SVC")
+			defer span.End()
+			if got := span.SpanContext().IsSampled(); got != tc.wantSampled {
+				t.Fatalf("sampled=%v want %v", got, tc.wantSampled)
+			}
+		})
+	}
+}
