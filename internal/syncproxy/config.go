@@ -51,6 +51,9 @@ func (c HandlerConfig) withDefaults() HandlerConfig {
 	if c.RateLimitTenants <= 0 {
 		c.RateLimitTenants = 4096
 	}
+	if c.TraceIDFromContext == nil {
+		c.TraceIDFromContext = TraceIDFromContext
+	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 			ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {

@@ -109,6 +109,17 @@ func ensureBootstrapAccount(ctx context.Context, repo esb.AccountRepo, logger *s
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	cfg := loadConfig()
+	tp, traceErr := syncproxy.InitTracer(syncproxy.TraceConfigFromEnv("esb-admin"))
+	if traceErr != nil {
+		logger.Warn("esb-admin OTel tracer unavailable", "error", traceErr)
+	}
+	if tp != nil {
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = syncproxy.ShutdownTracer(shutdownCtx, tp)
+		}()
+	}
 	cfgRepo, err := configstore.NewSQLite(configstore.SQLiteConfig{Path: cfg.SQLitePath})
 	if err != nil {
 		logger.Error("esb-admin cannot start without SQLite config", "error", err)
@@ -134,6 +145,7 @@ func main() {
 		APIToken: cfg.APIToken, StrictSSRF: cfg.StrictSSRF, StrictSSRFSet: true, DisableStatic: true,
 	}, cfgRepo, auditRepo, cfgRepo, admin.NewHTTPRetryer(cfg.ProxyURL, cfg.InternalToken))
 	handler = syncproxy.HealthRoutes(handler, "admin", syncproxy.AdminReadyCheck(cfgRepo, auditRepo))
+	handler = syncproxy.TraceMiddleware(handler, "Esb/Admin/HTTP")
 
 	if err := ensureBootstrapAccount(ctx, cfgRepo, logger); err != nil {
 		logger.Error("esb-admin could not prepare the administrator account", "error", err)
