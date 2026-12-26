@@ -113,6 +113,14 @@ Binaries go to `bin/`, logs to `logs/`, and PIDs with a process start-time signa
 | `ESB_REQUEST_TIMEOUT_MS` | `10000` | Default synchronous forwarding timeout (max 300000) |
 | `ESB_MAX_BODY_BYTES` | `1048576` | Request/response body size limit |
 | `ESB_AUDIT_QUEUE_SIZE` / `ESB_AUDIT_BATCH_SIZE` / `ESB_AUDIT_FLUSH_MS` | `8192` / `64` / `200` | Async audit queue capacity, batch size, flush interval |
+| `ESB_GLOBAL_QPS` | `0` | Global requests-per-second limit; 0 disables rate limiting |
+| `ESB_TENANT_QPS` | `0` | Per `(system_code, service_id)` requests-per-second limit; 0 disables |
+| `ESB_RATE_LIMIT_TENANTS` | `4096` | LRU capacity of tenant rate-limit buckets |
+| `ESB_CIRCUIT_ERROR_RATE` | `0` | Per-service circuit breaker error-rate threshold (e.g. `0.5`); set > 0 to enable |
+| `ESB_CIRCUIT_WINDOW_SEC` | `10` | Circuit breaker statistics window (seconds) |
+| `ESB_CIRCUIT_MIN_SAMPLES` | `10` | Minimum samples before the breaker can trip |
+| `ESB_CIRCUIT_COOLDOWN_SEC` | `30` | Circuit breaker cooldown (seconds) |
+| `ESB_CIRCUIT_PROBES` | `3` | Half-open probe requests |
 
 **esb-admin**
 
@@ -190,10 +198,16 @@ Services may also declare an allowlist of headers forwarded downstream. That lis
 | System name does not match service ID | 403 | `ESB_40301` |
 | Service missing or disabled | 404 | `ESB_40401` |
 | Duplicate request ID | 409 | `ESB_40901` |
+| Rate limit exceeded | 429 | `ESB_42901` (with `Retry-After`) |
+| Upstream circuit open | 503 | `ESB_50301` |
 | Target unreachable / timeout | 502 | `ESB_50201` |
 | Target returns non-2xx | Pass through B's status and body | — |
 
 **The system never retries automatically**; failures are recorded and retried manually by operators. Payload transformation is configured per service via `transform_rule_json`; when unset, the payload passes through untouched.
+
+**Inbound resilience**: Rate limiting and circuit breaking are disabled by default (zero thresholds bypass them completely). When enabled, rejections are audited as `REJECTED` and counted in `esb_reject_total{code}`. The breaker only counts upstream 5xx, timeouts, and network errors — business 4xx responses do not trip it. Manual retries bypass both rate limiting and circuit breaking.
+
+**Cross-instance replay protection**: The local TTL cache is checked first; on a miss, MySQL is queried with a 200ms timeout (only `esb_status='OK'` records count). If MySQL is unreachable or times out, the lookup fails open to the local cache without blocking forwarding.
 
 ## Main Endpoints
 
