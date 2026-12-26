@@ -75,7 +75,10 @@ type failureTick struct {
 	n  int64
 }
 
-var _ esb.AuditRepo = (*AsyncStore)(nil)
+var (
+	_ esb.AuditRepo      = (*AsyncStore)(nil)
+	_ esb.RequestClaimer = (*AsyncStore)(nil)
+)
 
 func NewAsync(cfg AsyncConfig) (*AsyncStore, error) {
 	cfg = cfg.withDefaults()
@@ -146,9 +149,9 @@ func (s *AsyncStore) remember(requestID string) {
 // MySQL so multiple proxy replicas share replay protection. Any MySQL error or
 // timeout fails open: a missing audit database must never block forwarding.
 //
-// Race boundary: two replicas receiving the same request_id at the same instant
-// before the audit row is flushed can still both forward it. Closing that window
-// requires a unique index plus an upfront claim (deferred to L2).
+// Race boundary: this cache/lookup path remains for repositories that do not
+// implement esb.RequestClaimer. Repositories backed by AsyncStore claim the
+// (system_code, request_id) key atomically before forwarding instead.
 func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error) {
 	if requestID == "" {
 		return false, nil
@@ -190,6 +193,50 @@ func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID stri
 // DedupFallbacks reports how many shared dedup lookups failed open.
 func (s *AsyncStore) DedupFallbacks() int64 {
 	return s.dedupFallback.Load()
+}
+
+// ClaimRequest delegates to the unique (system_code, request_id) claim table.
+// Like ExistsSuccessfulRequest, any database error fails open and is counted as
+// a dedup fallback so an audit outage never blocks the forwarding path.
+func (s *AsyncStore) ClaimRequest(ctx context.Context, systemCode, requestID string) (bool, error) {
+	if systemCode == "" || requestID == "" {
+		return true, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
+	defer cancel()
+	claimed, err := s.mysql.ClaimRequest(lookupCtx, systemCode, requestID)
+	if err != nil {
+		s.dedupFallback.Add(1)
+		return true, nil
+	}
+	return claimed, nil
+}
+
+func (s *AsyncStore) CompleteRequest(ctx context.Context, systemCode, requestID, status string) error {
+	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
+	defer cancel()
+	if err := s.mysql.CompleteRequest(lookupCtx, systemCode, requestID, status); err != nil {
+		s.dedupFallback.Add(1)
+		return err
+	}
+	return nil
+}
+
+func (s *AsyncStore) ReleaseRequest(ctx context.Context, systemCode, requestID string) error {
+	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
+	defer cancel()
+	if err := s.mysql.ReleaseRequest(lookupCtx, systemCode, requestID); err != nil {
+		s.dedupFallback.Add(1)
+		return err
+	}
+	return nil
+}
+
+func (s *AsyncStore) dedupLookupTimeout() time.Duration {
+	if s.cfg.DedupLookupTimeout > 0 {
+		return s.cfg.DedupLookupTimeout
+	}
+	return 200 * time.Millisecond
 }
 
 // recordFailures appends a failure sample for sliding-window readiness.
@@ -302,6 +349,7 @@ func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error
 	s.once.Do(func() {
 		initCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		_, _ = s.mysql.db.ExecContext(initCtx, auditSchema)
+		_, _ = s.mysql.db.ExecContext(initCtx, requestClaimSchema)
 		cancel()
 	})
 	if len(batch) == 1 {

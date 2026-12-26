@@ -32,6 +32,18 @@ type AuditRepo interface {
 	Query(ctx context.Context, q LogQuery) ([]CallLog, int64, error)
 }
 
+// RequestClaimer is an optional capability implemented by audit repositories
+// backed by a unique (system_code, request_id) claim table. ClaimRequest
+// atomically reserves a request before forwarding; a false result means this
+// system/request_id pair has already been claimed. CompleteRequest marks a
+// successful forward, while ReleaseRequest removes a failed claim so the caller
+// may retry the same request_id manually.
+type RequestClaimer interface {
+	ClaimRequest(ctx context.Context, systemCode, requestID string) (bool, error)
+	CompleteRequest(ctx context.Context, systemCode, requestID, status string) error
+	ReleaseRequest(ctx context.Context, systemCode, requestID string) error
+}
+
 // AccountRepo stores administrator accounts and their login sessions.
 type AccountRepo interface {
 	GetAccountByID(ctx context.Context, id int64) (*Account, error)
