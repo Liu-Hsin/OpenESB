@@ -60,7 +60,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		SrcPath: r.URL.RequestURI(), HTTPMethod: method,
 		ReqHeaders: auditHeaders(r.Header, h.cfg.SensitiveHeaders),
 		ReqParams:  cloneValues(r.URL.Query()),
-		ReqBody:    encodeBody(requestBody),
+		ReqBody:    encodeBody(maskAuditBody(requestBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type"))),
 		ESBStatus:  "REJECTED", AttemptNo: 1, CreatedAt: time.Now().UnixMilli(),
 	}
 	reject := func(status int, code, message string) {
@@ -185,7 +185,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if configured := strings.ToUpper(strings.TrimSpace(service.HTTPMethod)); configured != "" {
 		base.HTTPMethod = configured
 	}
-	base.ReqBody = encodeBody(outboundBody)
+	base.ReqBody = encodeBody(maskAuditBody(outboundBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type")))
 	breakerOutcome := false
 	breakerRecord := false
 	defer func() {
@@ -210,7 +210,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
 			responseBody, truncated, bodyErr := readLimited(response.Body, h.cfg.MaxBodyBytes)
 			_ = response.Body.Close()
-			base.RespBody = encodeBody(responseBody)
+			base.RespBody = encodeBody(maskAuditBody(responseBody, h.cfg.AuditMaskFields, headerValue(response.Header, "Content-Type")))
 			if truncated {
 				base.ErrorMsg += "; response body truncated at configured limit"
 			}
@@ -231,7 +231,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if bodyErr != nil {
 		base.RespStatus = response.StatusCode
 		base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-		base.RespBody = encodeBody(responseBody)
+		base.RespBody = encodeBody(maskAuditBody(responseBody, h.cfg.AuditMaskFields, headerValue(response.Header, "Content-Type")))
 		if truncated {
 			base.ErrorMsg = "upstream response exceeded configured body limit"
 		}
@@ -256,7 +256,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			base.ESBStatus = "UPSTREAM_ERROR"
 			base.RespStatus = response.StatusCode
 			base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-			base.RespBody = encodeBody(rawResponseBody)
+			base.RespBody = encodeBody(maskAuditBody(rawResponseBody, h.cfg.AuditMaskFields, headerValue(response.Header, "Content-Type")))
 			breakerRecord = false
 			base.ErrorMsg = "transform response: " + err.Error()
 			h.insertAudit(r.Context(), &base)
@@ -269,7 +269,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	base.RespStatus = response.StatusCode
 	base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-	base.RespBody = encodeBody(responseBody)
+	base.RespBody = encodeBody(maskAuditBody(responseBody, h.cfg.AuditMaskFields, headerValue(response.Header, "Content-Type")))
 	if truncated {
 		// Never return a truncated payload with the upstream's original status:
 		// callers would treat incomplete data as a complete success.
