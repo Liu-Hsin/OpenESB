@@ -149,7 +149,7 @@ func allowedOutboundHeader(name string, allowlist, serviceAllowlist []string) bo
 	if lower == "host" || lower == "content-length" || lower == "connection" ||
 		lower == "proxy-connection" || lower == "proxy-authorization" ||
 		lower == "proxy-authenticate" || lower == "keep-alive" || lower == "transfer-encoding" ||
-		lower == "upgrade" || lower == "te" || lower == "trailer" ||
+		lower == "upgrade" || lower == "te" || lower == "trailer" || lower == "baggage" ||
 		strings.HasPrefix(lower, "x-esb-") {
 		return false
 	}

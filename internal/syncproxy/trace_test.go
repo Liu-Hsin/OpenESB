@@ -387,3 +387,37 @@ func TestRemoteSampledFlagCannotAmplifyLocalSampling(t *testing.T) {
 		})
 	}
 }
+
+func TestBaggageIsNotPropagated(t *testing.T) {
+	prevProvider := otel.GetTracerProvider()
+	prevPropagator := otel.GetTextMapPropagator()
+	defer func() {
+		otel.SetTracerProvider(prevProvider)
+		otel.SetTextMapPropagator(prevPropagator)
+	}()
+
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"partialSuccess":{}}`)
+	}))
+	defer collector.Close()
+
+	tp, err := InitTracer(TraceConfig{Enabled: true, Endpoint: collector.URL, ServiceName: "test", SampleRate: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ShutdownTracer(context.Background(), tp) }()
+
+	inbound := http.Header{}
+	inbound.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	inbound.Set("baggage", "secret=leak")
+	ctx := ExtractTraceContext(context.Background(), inbound)
+	outbound := http.Header{}
+	InjectTraceHeaders(ctx, outbound)
+	if outbound.Get("baggage") != "" {
+		t.Fatalf("baggage leaked into outbound headers: %v", outbound)
+	}
+	if outbound.Get("traceparent") == "" {
+		t.Fatalf("traceparent missing from outbound headers: %v", outbound)
+	}
+}

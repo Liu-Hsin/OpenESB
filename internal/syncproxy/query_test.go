@@ -60,3 +60,34 @@ func TestForwardCannotOverrideFixedTargetQuery(t *testing.T) {
 		t.Fatalf("upstream query = %q, want fixed target parameters preserved", gotQuery)
 	}
 }
+
+func TestBaggageIsNeverForwarded(t *testing.T) {
+	if allowedOutboundHeader("baggage", nil, nil) {
+		t.Fatal("baggage must never be allowed outbound")
+	}
+	var gotBaggage string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBaggage = r.Header.Get("baggage")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system:  esb.System{ID: 11, SystemCode: "A", Enabled: true},
+			service: esb.Service{ID: 12, SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL, HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true},
+		}, &testAuditRepo{})
+
+	request := httptest.NewRequest(http.MethodPost, "/Esb/Service/A", strings.NewReader(`{}`))
+	request.Header.Set("X-ESB-System-Name", "A")
+	request.Header.Set("X-ESB-Service-Id", "SVC")
+	request.Header.Set("X-ESB-Request-Id", "req-baggage")
+	request.Header.Set("baggage", "secret=leak")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK || gotBaggage != "" {
+		t.Fatalf("status=%d upstream baggage=%q, want empty", response.Code, gotBaggage)
+	}
+}
