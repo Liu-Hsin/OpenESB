@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -315,4 +316,108 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
+}
+
+func TestOTLPExportFailuresAreVisibleInMetricsAndReady(t *testing.T) {
+	base := ExportFailureCount()
+	exporter := countingExporter{inner: failingExporter{}}
+	if err := exporter.ExportSpans(context.Background(), nil); err != nil {
+		t.Fatalf("countingExporter should swallow export errors: %v", err)
+	}
+	want := base + 1
+	if got := ExportFailureCount(); got != want {
+		t.Fatalf("export failures = %d, want %d", got, want)
+	}
+
+	var metrics bytes.Buffer
+	if err := WritePrometheus(&metrics); err != nil {
+		t.Fatal(err)
+	}
+	line := "esb_otel_export_failure_total " + strconv.FormatInt(want, 10) + "\n"
+	if !strings.Contains(metrics.String(), line) {
+		t.Fatalf("metrics missing %q", line)
+	}
+
+	code, body := callHealth(t, ReadyHandler("proxy", ProxyReadyCheck(pingConfigRepo{}, nil, 0)), "/healthz/ready")
+	if code != http.StatusOK || body["otel_export_failures"] != float64(want) || body["degraded"] != true {
+		t.Fatalf("ready code=%d body=%v, want degraded=true otel_export_failures=%d", code, body, want)
+	}
+}
+
+func TestRemoteSampledFlagCannotAmplifyLocalSampling(t *testing.T) {
+	prevProvider := otel.GetTracerProvider()
+	prevPropagator := otel.GetTextMapPropagator()
+	defer func() {
+		otel.SetTracerProvider(prevProvider)
+		otel.SetTextMapPropagator(prevPropagator)
+	}()
+
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"partialSuccess":{}}`)
+	}))
+	defer collector.Close()
+
+	for _, tc := range []struct {
+		name        string
+		rate        float64
+		upstream    string
+		wantSampled bool
+	}{
+		{"local never ignores remote sampled=1", 0, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", false},
+		{"local always ignores remote sampled=0", 1, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp, err := InitTracer(TraceConfig{
+				Enabled: true, Endpoint: collector.URL,
+				ServiceName: "test", SampleRate: tc.rate,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ShutdownTracer(context.Background(), tp) }()
+			header := http.Header{}
+			header.Set("traceparent", tc.upstream)
+			ctx := ExtractTraceContext(context.Background(), header)
+			_, span := StartServiceSpan(ctx, "A", "req-sample", "SVC")
+			defer span.End()
+			if got := span.SpanContext().IsSampled(); got != tc.wantSampled {
+				t.Fatalf("sampled=%v want %v", got, tc.wantSampled)
+			}
+		})
+	}
+}
+
+func TestBaggageIsNotPropagated(t *testing.T) {
+	prevProvider := otel.GetTracerProvider()
+	prevPropagator := otel.GetTextMapPropagator()
+	defer func() {
+		otel.SetTracerProvider(prevProvider)
+		otel.SetTextMapPropagator(prevPropagator)
+	}()
+
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"partialSuccess":{}}`)
+	}))
+	defer collector.Close()
+
+	tp, err := InitTracer(TraceConfig{Enabled: true, Endpoint: collector.URL, ServiceName: "test", SampleRate: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ShutdownTracer(context.Background(), tp) }()
+
+	inbound := http.Header{}
+	inbound.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	inbound.Set("baggage", "secret=leak")
+	ctx := ExtractTraceContext(context.Background(), inbound)
+	outbound := http.Header{}
+	InjectTraceHeaders(ctx, outbound)
+	if outbound.Get("baggage") != "" {
+		t.Fatalf("baggage leaked into outbound headers: %v", outbound)
+	}
+	if outbound.Get("traceparent") == "" {
+		t.Fatalf("traceparent missing from outbound headers: %v", outbound)
+	}
 }

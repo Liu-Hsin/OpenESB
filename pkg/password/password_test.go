@@ -3,6 +3,7 @@ package password
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHashProducesDistinctValuesForSamePassword(t *testing.T) {
@@ -69,5 +70,38 @@ func TestHashCarriesAlgorithmParameters(t *testing.T) {
 	}
 	if parts[1] != "120000" {
 		t.Fatalf("iterations = %q", parts[1])
+	}
+}
+
+func TestDummyHashMatchesRealWorkFactor(t *testing.T) {
+	dummy := DummyHash()
+	if dummy != DummyHash() {
+		t.Fatal("DummyHash must be stable")
+	}
+	parts := strings.Split(dummy, "$")
+	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" || parts[1] != "120000" {
+		t.Fatalf("dummy hash parameters differ from Hash: %q", dummy)
+	}
+	if VerifyDummy("any-password") {
+		t.Fatal("VerifyDummy must always return false")
+	}
+
+	real, err := Hash("any-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	Verify(real, "wrong-password")
+	realElapsed := time.Since(start)
+	start = time.Now()
+	VerifyDummy("wrong-password")
+	dummyElapsed := time.Since(start)
+	if realElapsed < 5*time.Millisecond || dummyElapsed < 5*time.Millisecond {
+		t.Fatalf("both paths must perform full PBKDF2 work: real=%v dummy=%v", realElapsed, dummyElapsed)
+	}
+	ratio := float64(dummyElapsed) / float64(realElapsed)
+	if ratio < 0.5 || ratio > 2.0 {
+		t.Fatalf("dummy verification work differs from real verification: real=%v dummy=%v ratio=%.2f",
+			realElapsed, dummyElapsed, ratio)
 	}
 }

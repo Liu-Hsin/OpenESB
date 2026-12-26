@@ -236,3 +236,15 @@ func TestAsyncExistsSuccessfulRequestUsesMySQLQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRecentFailuresWindow(t *testing.T) {
+	store := &AsyncStore{}
+	store.recordFailures(7)
+	if got := store.RecentFailures(time.Minute); got != 7 {
+		t.Fatalf("recent = %d, want 7", got)
+	}
+	time.Sleep(3 * time.Millisecond)
+	if got := store.RecentFailures(time.Millisecond); got != 0 {
+		t.Fatalf("expired window = %d, want 0", got)
+	}
+}

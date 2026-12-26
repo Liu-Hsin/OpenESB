@@ -60,7 +60,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		SrcPath: r.URL.RequestURI(), HTTPMethod: method,
 		ReqHeaders: auditHeaders(r.Header, h.cfg.SensitiveHeaders),
 		ReqParams:  cloneValues(r.URL.Query()),
-		ReqBody:    encodeBody(requestBody),
+		ReqBody:    encodeBody(maskAuditBody(requestBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type"))),
 		ESBStatus:  "REJECTED", AttemptNo: 1, CreatedAt: time.Now().UnixMilli(),
 	}
 	reject := func(status int, code, message string) {
@@ -124,6 +124,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
+	if err := authenticateInbound(r.Header, requestID, system.SystemCode, serviceID, requestBody, *h.cfg.DataAuth); err != nil {
+		base.ErrorMsg = "inbound authentication failed: " + err.Error()
+		reject(http.StatusUnauthorized, "ESB_40101", "inbound authentication failed")
+		return
+	}
 	service, err := h.cfgRepo.GetService(r.Context(), system.ID, serviceID)
 	if errors.Is(err, esb.ErrNotFound) || (err == nil && (service == nil || !service.Enabled)) {
 		base.ErrorMsg = "service not found or disabled"
@@ -136,7 +141,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base.TargetURL = service.TargetURL
-	if exists, err := h.requestAlreadySucceeded(r.Context(), requestID); err != nil {
+	claimCtx := context.WithoutCancel(r.Context())
+	releaseClaim := func() {}
+	completeClaim := func(status string) {}
+	if claimer, ok := h.auditRepo.(esb.RequestClaimer); ok {
+		claim, err := claimer.ClaimRequest(r.Context(), system.SystemCode, requestID)
+		if err != nil {
+			base.ErrorMsg = "claim request id: " + err.Error()
+			reject(http.StatusInternalServerError, "ESB_50001", "request validation unavailable")
+			return
+		}
+		if !claim {
+			base.ErrorMsg = "request id has already completed successfully"
+			reject(http.StatusConflict, "ESB_40901", base.ErrorMsg)
+			return
+		}
+		completed := false
+		releaseClaim = func() {
+			if completed {
+				return
+			}
+			ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
+			defer cancel()
+			_ = claimer.ReleaseRequest(ctx, system.SystemCode, requestID)
+		}
+		completeClaim = func(status string) {
+			completed = true
+			ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
+			defer cancel()
+			_ = claimer.CompleteRequest(ctx, system.SystemCode, requestID, status)
+		}
+		defer releaseClaim()
+	} else if exists, err := h.requestAlreadySucceeded(r.Context(), requestID); err != nil {
 		base.ErrorMsg = "check request id: " + err.Error()
 		reject(http.StatusInternalServerError, "ESB_50001", "request validation unavailable")
 		return
@@ -180,7 +216,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if configured := strings.ToUpper(strings.TrimSpace(service.HTTPMethod)); configured != "" {
 		base.HTTPMethod = configured
 	}
-	base.ReqBody = encodeBody(outboundBody)
+	base.ReqBody = encodeBody(maskAuditBody(outboundBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type")))
 	breakerOutcome := false
 	breakerRecord := false
 	defer func() {
@@ -205,7 +241,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
 			responseBody, truncated, bodyErr := readLimited(response.Body, h.cfg.MaxBodyBytes)
 			_ = response.Body.Close()
-			base.RespBody = encodeBody(responseBody)
+			base.RespBody = encodeBody(maskAuditBody(responseBody, h.cfg.AuditMaskFields, headerValue(response.Header, "Content-Type")))
 			if truncated {
 				base.ErrorMsg += "; response body truncated at configured limit"
 			}
@@ -226,7 +262,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if bodyErr != nil {
 		base.RespStatus = response.StatusCode
 		base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-		base.RespBody = encodeBody(responseBody)
+		base.RespBody = encodeBody(maskAuditBody(responseBody, h.cfg.AuditMaskFields, headerValue(response.Header, "Content-Type")))
 		if truncated {
 			base.ErrorMsg = "upstream response exceeded configured body limit"
 		}
@@ -251,7 +287,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			base.ESBStatus = "UPSTREAM_ERROR"
 			base.RespStatus = response.StatusCode
 			base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-			base.RespBody = encodeBody(rawResponseBody)
+			base.RespBody = encodeBody(maskAuditBody(rawResponseBody, h.cfg.AuditMaskFields, headerValue(response.Header, "Content-Type")))
 			breakerRecord = false
 			base.ErrorMsg = "transform response: " + err.Error()
 			h.insertAudit(r.Context(), &base)
@@ -264,7 +300,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	base.RespStatus = response.StatusCode
 	base.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-	base.RespBody = encodeBody(responseBody)
+	base.RespBody = encodeBody(maskAuditBody(responseBody, h.cfg.AuditMaskFields, headerValue(response.Header, "Content-Type")))
+	if truncated {
+		// Never return a truncated payload with the upstream's original status:
+		// callers would treat incomplete data as a complete success.
+		base.ESBStatus = "UPSTREAM_ERROR"
+		base.ErrorMsg = "upstream response exceeded configured body limit"
+		base.DurationMS = time.Since(started).Milliseconds()
+		h.insertAudit(r.Context(), &base)
+		recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
+		finishSpan("UPSTREAM_ERROR", http.StatusBadGateway)
+		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "upstream response exceeded configured body limit", requestID)
+		return
+	}
 	breakerOutcome = response.StatusCode < 500
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		base.ESBStatus = "OK"
@@ -272,14 +320,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		base.ESBStatus = "UPSTREAM_ERROR"
 		base.ErrorMsg = fmt.Sprintf("upstream returned HTTP %d", response.StatusCode)
 	}
-	if truncated {
-		if base.ErrorMsg != "" {
-			base.ErrorMsg += "; "
-		}
-		base.ErrorMsg += "response body truncated at configured limit"
-	}
 	base.DurationMS = time.Since(started).Milliseconds()
 	h.insertAudit(r.Context(), &base)
+	if base.ESBStatus == "OK" {
+		completeClaim("OK")
+	}
 	recordForward(system.SystemCode, serviceID, base.ESBStatus, time.Since(started).Seconds())
 	finishSpan(base.ESBStatus, response.StatusCode)
 	copyResponse(w, response.Header, response.StatusCode, responseBody, requestID)

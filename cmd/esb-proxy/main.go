@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -30,6 +31,33 @@ func (noopAuditRepo) ExistsSuccessfulRequest(context.Context, string) (bool, err
 }
 func (noopAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64, error) {
 	return nil, 0, nil
+}
+
+const auditDSNRequiredMessage = "MySQL audit DSN is required; set ESB_MYSQL_DSN or ESB_ALLOW_NO_AUDIT=true for explicit degradation"
+
+// resolveAuditRepo enforces fail-closed audit startup: an empty ESB_MYSQL_DSN
+// is a configuration error unless ESB_ALLOW_NO_AUDIT=true explicitly opts into
+// running without audit logging and request_id replay protection.
+func resolveAuditRepo(cfg proxyConfig, logger *slog.Logger) (esb.AuditRepo, *auditstore.AsyncStore, error) {
+	if strings.TrimSpace(cfg.MySQLDSN) == "" {
+		if !envBool("ESB_ALLOW_NO_AUDIT", false) {
+			return nil, nil, errors.New(auditDSNRequiredMessage)
+		}
+		logger.Warn("AUDIT DISABLED: ESB_ALLOW_NO_AUDIT=true with empty ESB_MYSQL_DSN; " +
+			"full auditing and request_id idempotency protection are OFF, " +
+			"and /healthz/ready reports degraded=true")
+		syncproxy.SetAuditDisabled(true)
+		return noopAuditRepo{}, nil, nil
+	}
+	asyncStore, err := auditstore.NewAsync(auditstore.AsyncConfig{
+		DSN: cfg.MySQLDSN, QueueSize: cfg.QueueSize,
+		BatchSize: cfg.BatchSize, FlushInterval: time.Duration(cfg.FlushMS) * time.Millisecond,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize async audit writer: %w", err)
+	}
+	syncproxy.SetAuditDisabled(false)
+	return asyncStore, asyncStore, nil
 }
 
 type proxyConfig struct {
@@ -165,6 +193,8 @@ func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 			}
 		} else {
 			body["audit_async"] = "disabled"
+			body["audit_disabled"] = true
+			body["degraded"] = true
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if !healthy {
@@ -200,19 +230,13 @@ func main() {
 	}
 	defer cfgRepo.Close()
 
-	var auditRepo esb.AuditRepo = noopAuditRepo{}
-	var asyncStore *auditstore.AsyncStore
-	if cfg.MySQLDSN != "" {
-		asyncStore, err = auditstore.NewAsync(auditstore.AsyncConfig{
-			DSN: cfg.MySQLDSN, QueueSize: cfg.QueueSize,
-			BatchSize: cfg.BatchSize, FlushInterval: time.Duration(cfg.FlushMS) * time.Millisecond,
-		})
-		if err != nil {
-			logger.Error("proxy cannot initialize async audit writer", "error", err)
-			os.Exit(1)
-		}
+	auditRepo, asyncStore, err := resolveAuditRepo(cfg, logger)
+	if err != nil {
+		logger.Error("proxy cannot start: audit repository misconfigured", "error", err)
+		os.Exit(1)
+	}
+	if asyncStore != nil {
 		defer asyncStore.Close()
-		auditRepo = asyncStore
 	}
 
 	server := &http.Server{
@@ -231,8 +255,13 @@ func main() {
 		defer shutdownCancel()
 		_ = server.Shutdown(shutdownCtx)
 	}()
+	tlsCfg, err := tlsSettingsFromEnv("ESB_PROXY_TLS_CERT", "ESB_PROXY_TLS_KEY")
+	if err != nil {
+		logger.Error("esb-proxy invalid TLS configuration", "error", err)
+		os.Exit(1)
+	}
 	logger.Info("esb-proxy listening", "addr", cfg.Addr, "strict_ssrf", cfg.StrictSSRF, "async_audit", cfg.MySQLDSN != "")
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := listenAndServe(server, tlsCfg, logger, "esb-proxy"); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("esb-proxy stopped", "error", err)
 		os.Exit(1)
 	}

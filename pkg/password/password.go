@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -72,6 +73,34 @@ func Verify(stored, plaintext string) bool {
 	}
 	derived := pbkdf2([]byte(plaintext), salt, rounds, len(expected))
 	return subtle.ConstantTimeCompare(derived, expected) == 1
+}
+
+var (
+	dummyOnce      sync.Once
+	dummyHashValue string
+)
+
+// DummyHash returns a fixed, well-formed PBKDF2 hash with the same algorithm
+// and work factor as Hash. It lets a login path perform equivalent work when
+// an account does not exist, closing the timing side channel that would
+// otherwise reveal valid usernames.
+func DummyHash() string {
+	dummyOnce.Do(func() {
+		salt := []byte("openesb-dummy-salt")
+		derived := pbkdf2([]byte("openesb-dummy-password"), salt, iterations, keyLength)
+		dummyHashValue = fmt.Sprintf("pbkdf2-sha256$%d$%s$%s",
+			iterations,
+			base64.RawStdEncoding.EncodeToString(salt),
+			base64.RawStdEncoding.EncodeToString(derived),
+		)
+	})
+	return dummyHashValue
+}
+
+// VerifyDummy burns the same PBKDF2 verification work as Verify against a
+// dummy hash and always returns false.
+func VerifyDummy(plaintext string) bool {
+	return Verify(DummyHash(), plaintext)
 }
 
 // pbkdf2 derives a key using PBKDF2-HMAC-SHA256 as described by RFC 8018.

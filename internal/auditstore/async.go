@@ -63,12 +63,22 @@ type AsyncStore struct {
 	dropped       atomic.Int64
 	written       atomic.Int64
 	failed        atomic.Int64
+	windowMu      sync.Mutex
+	window        []failureTick
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	once          sync.Once
 }
 
-var _ esb.AuditRepo = (*AsyncStore)(nil)
+type failureTick struct {
+	at time.Time
+	n  int64
+}
+
+var (
+	_ esb.AuditRepo      = (*AsyncStore)(nil)
+	_ esb.RequestClaimer = (*AsyncStore)(nil)
+)
 
 func NewAsync(cfg AsyncConfig) (*AsyncStore, error) {
 	cfg = cfg.withDefaults()
@@ -113,6 +123,7 @@ func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error)
 		// Drop silently and count: logging per request would turn a MySQL outage
 		// into a stderr flood that slows down the forwarding path.
 		s.dropped.Add(1)
+		s.recordFailures(1)
 		return 0, nil
 	}
 }
@@ -138,9 +149,9 @@ func (s *AsyncStore) remember(requestID string) {
 // MySQL so multiple proxy replicas share replay protection. Any MySQL error or
 // timeout fails open: a missing audit database must never block forwarding.
 //
-// Race boundary: two replicas receiving the same request_id at the same instant
-// before the audit row is flushed can still both forward it. Closing that window
-// requires a unique index plus an upfront claim (deferred to L2).
+// Race boundary: this cache/lookup path remains for repositories that do not
+// implement esb.RequestClaimer. Repositories backed by AsyncStore claim the
+// (system_code, request_id) key atomically before forwarding instead.
 func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error) {
 	if requestID == "" {
 		return false, nil
@@ -184,6 +195,91 @@ func (s *AsyncStore) DedupFallbacks() int64 {
 	return s.dedupFallback.Load()
 }
 
+// ClaimRequest delegates to the unique (system_code, request_id) claim table.
+// Like ExistsSuccessfulRequest, any database error fails open and is counted as
+// a dedup fallback so an audit outage never blocks the forwarding path.
+func (s *AsyncStore) ClaimRequest(ctx context.Context, systemCode, requestID string) (bool, error) {
+	if systemCode == "" || requestID == "" {
+		return true, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
+	defer cancel()
+	claimed, err := s.mysql.ClaimRequest(lookupCtx, systemCode, requestID)
+	if err != nil {
+		s.dedupFallback.Add(1)
+		return true, nil
+	}
+	return claimed, nil
+}
+
+func (s *AsyncStore) CompleteRequest(ctx context.Context, systemCode, requestID, status string) error {
+	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
+	defer cancel()
+	if err := s.mysql.CompleteRequest(lookupCtx, systemCode, requestID, status); err != nil {
+		s.dedupFallback.Add(1)
+		return err
+	}
+	return nil
+}
+
+func (s *AsyncStore) ReleaseRequest(ctx context.Context, systemCode, requestID string) error {
+	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
+	defer cancel()
+	if err := s.mysql.ReleaseRequest(lookupCtx, systemCode, requestID); err != nil {
+		s.dedupFallback.Add(1)
+		return err
+	}
+	return nil
+}
+
+func (s *AsyncStore) dedupLookupTimeout() time.Duration {
+	if s.cfg.DedupLookupTimeout > 0 {
+		return s.cfg.DedupLookupTimeout
+	}
+	return 200 * time.Millisecond
+}
+
+// recordFailures appends a failure sample for sliding-window readiness.
+func (s *AsyncStore) recordFailures(n int64) {
+	if n <= 0 {
+		return
+	}
+	now := time.Now()
+	s.windowMu.Lock()
+	defer s.windowMu.Unlock()
+	s.window = append(s.window, failureTick{at: now, n: n})
+	s.pruneFailuresLocked(now)
+}
+
+// RecentFailures returns the number of audit drops/failures within the given
+// window. Readiness uses this sliding window instead of the monotonic totals
+// so a transient MySQL outage cannot make a process permanently not_ready.
+func (s *AsyncStore) RecentFailures(window time.Duration) int64 {
+	now := time.Now()
+	s.windowMu.Lock()
+	defer s.windowMu.Unlock()
+	s.pruneFailuresLocked(now)
+	var total int64
+	for _, tick := range s.window {
+		if now.Sub(tick.at) <= window {
+			total += tick.n
+		}
+	}
+	return total
+}
+
+func (s *AsyncStore) pruneFailuresLocked(now time.Time) {
+	const maxAge = 10 * time.Minute
+	cutoff := now.Add(-maxAge)
+	i := 0
+	for i < len(s.window) && s.window[i].at.Before(cutoff) {
+		i++
+	}
+	if i > 0 {
+		s.window = append([]failureTick(nil), s.window[i:]...)
+	}
+}
+
 func (s *AsyncStore) GetByID(ctx context.Context, id int64) (*esb.CallLog, error) {
 	return s.mysql.GetByID(ctx, id)
 }
@@ -213,6 +309,7 @@ func (s *AsyncStore) worker(ctx context.Context) {
 		}
 		if err := s.flushBatch(ctx, batch); err != nil {
 			s.failed.Add(int64(len(batch)))
+			s.recordFailures(int64(len(batch)))
 			select {
 			case <-ctx.Done():
 			case <-time.After(500 * time.Millisecond):
@@ -252,6 +349,7 @@ func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error
 	s.once.Do(func() {
 		initCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		_, _ = s.mysql.db.ExecContext(initCtx, auditSchema)
+		_, _ = s.mysql.db.ExecContext(initCtx, requestClaimSchema)
 		cancel()
 	})
 	if len(batch) == 1 {

@@ -12,13 +12,14 @@ import (
 )
 
 var (
-	metricOnce   sync.Once
-	metricMu     sync.Mutex
-	forwardCount *expvar.Map
-	forwardTime  *expvar.Map
-	rejectCount  *expvar.Map
-	auditErrors  *expvar.Int
-	retryCount   *expvar.Int
+	metricOnce    sync.Once
+	metricMu      sync.Mutex
+	forwardCount  *expvar.Map
+	forwardTime   *expvar.Map
+	rejectCount   *expvar.Map
+	auditErrors   *expvar.Int
+	retryCount    *expvar.Int
+	auditDisabled *expvar.Int
 )
 
 func initMetrics() {
@@ -28,7 +29,29 @@ func initMetrics() {
 		rejectCount = metricMap("esb_reject_total")
 		auditErrors = metricInt("esb_audit_error_total")
 		retryCount = metricInt("esb_retry_total")
+		auditDisabled = metricInt("esb_audit_disabled")
 	})
+}
+
+// SetAuditDisabled publishes whether this proxy instance is running with
+// auditing explicitly degraded (1 = no async audit writer configured).
+func SetAuditDisabled(disabled bool) {
+	initMetrics()
+	value := int64(0)
+	if disabled {
+		value = 1
+	}
+	metricMu.Lock()
+	defer metricMu.Unlock()
+	auditDisabled.Set(value)
+}
+
+// AuditDisabled reports the last published audit degradation state.
+func AuditDisabled() bool {
+	initMetrics()
+	metricMu.Lock()
+	defer metricMu.Unlock()
+	return auditDisabled.Value() != 0
 }
 
 func metricMap(name string) *expvar.Map {
@@ -182,7 +205,19 @@ func WritePrometheus(w io.Writer) error {
 	if _, err := fmt.Fprintln(w, "# TYPE esb_retry_total counter"); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(w, "esb_retry_total %d\n", retryCount.Value())
+	if _, err := fmt.Fprintf(w, "esb_retry_total %d\n", retryCount.Value()); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(w, "# TYPE esb_otel_export_failure_total counter"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "esb_otel_export_failure_total %d\n", ExportFailureCount()); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(w, "# TYPE esb_audit_disabled gauge"); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(w, "esb_audit_disabled %d\n", auditDisabled.Value())
 	return err
 }
 

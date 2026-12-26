@@ -87,10 +87,19 @@ func PingRepository(ctx context.Context, repo any) bool {
 	return pinger.Ping(pingCtx) == nil
 }
 
+// readyFailureWindow bounds the audit failure predicate so a transient MySQL
+// outage cannot make a process permanently not_ready.
+const readyFailureWindow = 60 * time.Second
+
 // ProxyReadyCheck implements the esb-proxy readiness contract: SQLite must be
-// reachable and optional audit queue failures must stay within the configured
-// threshold. MySQL reachability is intentionally not probed so an audit
+// reachable and audit queue failures must stay within the configured threshold.
+// Running with no async audit writer is an explicit degraded state (audit
+// disabled). MySQL reachability is intentionally not probed so an audit
 // database outage never takes the forwarding path out of service.
+//
+// When the stats provider exposes RecentFailures, readiness compares against a
+// sliding window rather than monotonic cumulative counters; providers without
+// that capability fall back to cumulative totals for compatibility.
 func ProxyReadyCheck(cfgRepo esb.ConfigRepo, stats AuditStatsProvider, maxAuditFailures int64) ReadyCheck {
 	return func(ctx context.Context) ReadyResult {
 		sqliteOK := PingRepository(ctx, cfgRepo)
@@ -100,19 +109,40 @@ func ProxyReadyCheck(cfgRepo esb.ConfigRepo, stats AuditStatsProvider, maxAuditF
 			"sqlite": sqliteOK,
 			"mysql":  mysqlConfigured,
 		}
+		windowed, hasWindow := stats.(interface{ RecentFailures(time.Duration) int64 })
+		var recent int64
 		if mysqlConfigured {
 			written, dropped, failed, queued = stats.Stats()
+			if hasWindow {
+				recent = windowed.RecentFailures(readyFailureWindow)
+				body["audit_failures_window"] = recent
+			}
 			body["audit_async"] = map[string]any{
 				"written": written, "dropped": dropped, "failed": failed, "queued": queued,
 			}
 			body["degraded"] = (dropped + failed) > 0
+			body["audit_disabled"] = false
+			SetAuditDisabled(false)
 		} else {
-			body["degraded"] = false
+			// No async audit writer means full auditing and request_id replay
+			// protection are off; never report that state as fully healthy.
+			body["degraded"] = true
+			body["audit_disabled"] = true
 			body["audit_async"] = "disabled"
+			SetAuditDisabled(true)
+		}
+		failures := dropped + failed
+		if hasWindow {
+			failures = recent
 		}
 		ready := sqliteOK
-		if maxAuditFailures > 0 && mysqlConfigured && (dropped+failed) > maxAuditFailures {
+		if maxAuditFailures > 0 && mysqlConfigured && failures > maxAuditFailures {
 			ready = false
+		}
+		otelFailures := ExportFailureCount()
+		body["otel_export_failures"] = otelFailures
+		if otelFailures > 0 {
+			body["degraded"] = true
 		}
 		return ReadyResult{Ready: ready, Body: body}
 	}

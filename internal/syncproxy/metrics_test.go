@@ -35,6 +35,8 @@ func TestWritePrometheusEmitsDeterministicEscapedMetrics(t *testing.T) {
 		`esb_audit_error_total `,
 		`# TYPE esb_retry_total counter`,
 		`esb_retry_total `,
+		`# TYPE esb_audit_disabled gauge`,
+		`esb_audit_disabled `,
 	} {
 		if !strings.Contains(output, expected) {
 			t.Errorf("metrics output missing %q:\n%s", expected, output)

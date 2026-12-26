@@ -2,9 +2,9 @@
 
 [中文](README.md) | [English](README_EN.md)
 
-OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系统调用统一入口 `/Esb/Service/{system_code}`，携带系统名、服务编号与请求标识；OpenESB 校验归属、查 SQLite 配置台账、同步调用 B 系统并原样回传响应；请求/响应头、参数与报文全量异步落 MySQL 审计。系统**不自动重试**，失败仅记录，由运维在管理台手动重试。
+OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系统调用统一入口 `/Esb/Service/{system_code}`，携带系统名、服务编号与请求标识；OpenESB 校验归属、查 SQLite 配置台账、同步调用 B 系统并原样回传响应；在配置 `ESB_MYSQL_DSN` 的前提下，请求/响应头、参数与报文经脱敏后全量异步落 MySQL 审计。系统**不自动重试**，失败仅记录，由运维在管理台手动重试。
 
-> **当前状态**：已发布 `v2.2.0`；`master` 已合流 L1 P0（限流、熔断、共享幂等）与 L1 P1（live/ready、OTel trace、登录限流、会话哈希、凭据密钥环、启动期安全策略）并通过真库全流程回归。
+> **当前状态**：已发布 `v2.3.0`；`master` 已合流 L1 P0（限流、熔断、共享幂等）、L1 P1（live/ready、OTel trace、登录限流、会话哈希、凭据密钥环、启动期安全策略）与外部评审修复第一至三批（入站 HMAC 认证、可选 TLS、登录计时均衡、审计脱敏与角色裁剪、审计 DSN 必填、原子去重占位）并通过真库全流程回归。
 > v1.0 的异步 WAL 消息队列基线保留在 `cmd/forwardmq` 与 `internal/gateway`、`internal/queue`、`internal/dispatcher`、`internal/forwarder`、`internal/retry` 中，不参与同步主链路。
 
 ## 目录
@@ -20,6 +20,7 @@ OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系
 - [校验、错误码与弹性策略](#校验错误码与弹性策略)
 - [可观测性与安全策略](#可观测性与安全策略)
 - [主要端点](#主要端点)
+- [升级与迁移说明](#升级与迁移说明)
 - [测试与文档](#测试与文档)
 - [许可证](#许可证)
 
@@ -29,19 +30,19 @@ OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系
 |---|---|
 | **统一入口与归属校验** | `ANY /Esb/Service/{system_code}`，必填 `X-ESB-System-Name`、`X-ESB-Service-Id`、`X-ESB-Request-Id`，严格校验系统与服务配对关系 |
 | **同步转发** | 支持 5 种 HTTP 方法，B 的状态码、响应头与响应体原样回传；可选 JSON 报文转换 |
-| **全量异步审计** | 请求/响应头与参数转 JSON，连同报文经有界队列批量落 MySQL；MySQL 不可达不阻断转发 |
+| **全量异步审计** | 需配置 `ESB_MYSQL_DSN`：请求/响应头与参数转 JSON，连同报文经脱敏后有界队列批量落 MySQL；MySQL 配置后不可达不阻断转发。未配置 DSN 默认拒绝启动，仅 `ESB_ALLOW_NO_AUDIT=true` 可显式降级 |
 | **入站弹性（P0）** | 全局 + 租户双令牌桶限流（429 / `ESB_42901` + `Retry-After`）；按服务维度熔断（503 / `ESB_50301`）；拒绝均写审计并计指标；默认关闭 |
-| **跨实例防重放（P0）** | 本地 TTL 命中优先，未命中带 200ms 超时回查 MySQL `esb_status='OK'`；DB 不可达 fail-open 降级 |
-| **可观测性（P1）** | `/healthz/live` 与 `/healthz/ready` 分离、官方 OpenTelemetry + OTLP HTTP trace、Prometheus `/metrics`、`trace_id` 贯通日志与链路 |
-| **安全治理（P1）** | RBAC 三角色、登录失败限流、会话令牌 SHA-256 哈希落库、AES-GCM 凭据加密与密钥环轮换、启动期弱口令检测、严格 SSRF |
+| **跨实例原子去重（P0/三批）** | 转发前在 MySQL `esb_request_claim` 以 `(system_code, request_id)` 联合主键原子占位（409 / `ESB_40901`），失败释放占位；DB 不可达 fail-open 并回退本地 TTL + `esb_status='OK'` 回查 |
+| **可观测性（P1）** | `/healthz/live` 与 `/healthz/ready` 分离、官方 OpenTelemetry + OTLP HTTP trace、Prometheus `/metrics`、`trace_id` 贯通日志与链路；OTLP 导出失败与审计禁用均可在指标与健康检查中观测 |
+| **安全治理（P1/二批）** | 可选数据面 HMAC-SHA256 入站认证（401 / `ESB_40101`）、三进程可选 TLS 1.2+、管理端默认仅监听回环、RBAC 三角色与 `viewer` 日志裁剪、登录失败限流与计时均衡、敏感头与 JSON 字段级脱敏、会话令牌 SHA-256 哈希落库、AES-GCM 凭据密钥环、启动期弱口令检测、严格 SSRF |
 | **运维友好** | Vue 3 管理台、同源 `/api` 反向代理（无需 CORS）、运维手动重试、Windows 一键部署脚本 |
 
 ## 架构与故障隔离
 
 | 进程 | 入口 | 端口默认 | 依赖 | 职责 |
 |---|---|---|---|---|
-| `esb-proxy` | `cmd/esb-proxy` | `:8080` | SQLite 配置库（必需）；MySQL 审计库（可选，异步） | `/Esb/Service/{code}` 同步转发、校验链、限流熔断、OTel trace、内部重试执行 |
-| `esb-admin` | `cmd/esb-admin` | `:8081` | SQLite + MySQL（懒连接） | 系统/服务/日志/账号管理 API、RBAC、安全策略、手动重试经内部 HTTP 调 proxy |
+| `esb-proxy` | `cmd/esb-proxy` | `:8080` | SQLite 配置库（必需）；MySQL 审计库（默认必填，异步） | `/Esb/Service/{code}` 同步转发、校验链、入站 HMAC 认证、限流熔断、原子去重占位、OTel trace、内部重试执行 |
+| `esb-admin` | `cmd/esb-admin` | `127.0.0.1:8081` | SQLite + MySQL（懒连接） | 系统/服务/日志/账号管理 API、RBAC、安全策略、手动重试经内部 HTTP 调 proxy |
 | `esb-web` | `cmd/esb-web` | `:8082` | `web/dist` 静态产物 | Vue 3 管理界面托管与 SPA 回退；同源反代 `/api/` 到 admin |
 
 | 共享层 | 目录 | 说明 |
@@ -51,7 +52,7 @@ OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系
 | 配置库 / 审计库 | `internal/configstore`、`internal/auditstore` | SQLite 台账与账号会话；`AsyncStore` 有界队列 + 批量写 MySQL + 共享幂等回查 |
 | 管理面 | `internal/admin` | 管理 API、RBAC、登录限流、启动期安全策略 |
 
-**故障隔离**：MySQL 不可达时 `esb-proxy` 照常启动与转发，审计进有界队列异步重试，`/healthz/ready` 仍为 `ready` 并标注 `degraded=true`；`esb-admin` 不可用时转发不受影响，管理界面仍可打开但 `/api/` 返回 502；`esb-web` 故障不影响后端。三进程共享同一份 SQLite 配置库（WAL 模式），配置热生效。
+**故障隔离**：`ESB_MYSQL_DSN` 必须配置（未配置默认拒绝启动，见 A-03）；**配置后** MySQL 不可达时 `esb-proxy` 照常启动与转发，审计进有界队列异步重试，`/healthz/ready` 仍为 `ready` 并标注 `degraded=true`；`esb-admin` 不可用时转发不受影响，管理界面仍可打开但 `/api/` 返回 502；`esb-web` 故障不影响后端。三进程共享同一份 SQLite 配置库（WAL 模式），配置热生效。
 
 **同源访问**：浏览器只访问 `esb-web`（`:8082`），页面使用相对路径 `/api/...`，由 `esb-web` 反向代理到 `esb-admin`（默认 `http://127.0.0.1:8081`，可用 `ESB_ADMIN_UPSTREAM` 覆盖或设为 `off` 关闭）。默认部署**无需 CORS，也无需设置 `VITE_API_BASE`**。
 
@@ -89,20 +90,20 @@ go build -o bin/esb-web ./cmd/esb-web
 分别启动三个进程（顺序任意，无启动强依赖）：
 
 ```powershell
-# 1) 转发引擎：MySQL 未启动时依然可转发
+# 1) 转发引擎：ESB_MYSQL_DSN 必填；配置后 MySQL 不可达时依然可转发
 $env:ESB_SQLITE_PATH = "./data/esb_config.db"
 $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true&charset=utf8mb4"
 $env:ESB_INTERNAL_TOKEN = "<32 字节以上强随机串>"
 $env:ESB_STRICT_SSRF = "true"
 .\bin\esb-proxy.exe
 
-# 2) 管理后端
-$env:ESB_ADMIN_ADDR = ":8081"
+# 2) 管理后端（默认只监听 127.0.0.1:8081）
+$env:ESB_ADMIN_ADDR = "127.0.0.1:8081"
 $env:ESB_SQLITE_PATH = "./data/esb_config.db"
 $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true&charset=utf8mb4"
 $env:ESB_PROXY_URL = "http://127.0.0.1:8080"
 $env:ESB_INTERNAL_TOKEN = "<与 proxy 一致>"
-$env:ESB_ADMIN_TOKEN = "<自动化调用用强令牌>"   # 可选
+$env:ESB_ADMIN_TOKEN = "<自动化调用用强令牌>"   # 可选，等同超管
 $env:ESB_ADMIN_USERNAME = "admin"               # 空库中创建初始管理员
 $env:ESB_ADMIN_PASSWORD = "<12 位以上强密码>"
 $env:ESB_CREDENTIAL_KEY = "<base64 32 字节>"    # 下游鉴权凭据主密钥
@@ -137,7 +138,7 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 .\scripts\deploy.ps1 -Stop      # 仅停止本脚本启动的实例
 ```
 
-二进制输出到 `bin/`，日志到 `logs/`，PID 与进程启动时间签名写入 `run/*.pid`；`-Stop` 只结束签名匹配的实例，不会按进程名批量杀进程。启动后轮询三进程健康端点（默认 30 秒），任一失败自动回滚本次启动的进程并打印 stderr 尾部。未配置 `ESB_MYSQL_DSN` 时，`esb-admin` 的 `/healthz` 返回 503（`mysql: false`），脚本将其识别为降级存活并提示，不影响启动。
+二进制输出到 `bin/`，日志到 `logs/`，PID 与进程启动时间签名写入 `run/*.pid`；`-Stop` 只结束签名匹配的实例，不会按进程名批量杀进程。启动后轮询三进程健康端点（默认 30 秒），任一失败自动回滚本次启动的进程并打印 stderr 尾部。`ESB_MYSQL_DSN` 为 `esb-proxy` 必填项（未配置将拒绝启动）；若配置后 MySQL 不可达，`esb-admin` 的 `/healthz` 返回 503（`mysql: false`），脚本将其识别为降级存活并提示，不影响启动。
 
 ## 环境变量
 
@@ -146,10 +147,15 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `ESB_PROXY_ADDR` | `:8080` | 转发监听地址 |
-| `ESB_SQLITE_PATH` | `./data/esb_config.db` | 配置库路径（唯一必需依赖） |
-| `ESB_MYSQL_DSN` | 空 | 异步审计目标，可留空；不可达时仅告警不阻断转发 |
+| `ESB_SQLITE_PATH` | `./data/esb_config.db` | 配置库路径 |
+| `ESB_MYSQL_DSN` | 空（**默认必填**） | 异步审计目标；为空时默认拒绝启动并报错 `MySQL audit DSN is required...`。配置后不可达时仅告警不阻断转发 |
+| `ESB_ALLOW_NO_AUDIT` | `false` | 仅当设为 `true` 且 `ESB_MYSQL_DSN` 为空时允许以 noop 审计启动（打印 WARN，全量审计与 `request_id` 幂等保护关闭，`/healthz/ready` 报 `degraded: true`、`audit_disabled: true`，`/metrics` 输出 `esb_audit_disabled 1`） |
 | `ESB_INTERNAL_TOKEN` | 空 | 内部重试端点 `X-Internal-Token` 共享密钥 |
 | `ESB_STRICT_SSRF` | `true` | 严格 SSRF；私网默认拒绝，可按服务勾选「允许此服务访问私有网段」放行 RFC1918 / IPv6 ULA，localhost、链路本地与元数据地址始终拒绝 |
+| `ESB_DATA_AUTH_SECRET` | 空 | 数据面入站 HMAC-SHA256 签名密钥（按系统派生），调用方需携带 `X-ESB-Timestamp`（±300s 窗口）与 `X-ESB-Signature: sha256=<hex>`；签名覆盖 `request_id`、系统码、服务编号、时间戳与请求体 |
+| `ESB_DATA_AUTH_REQUIRED` | `false` | 设为 `true` 时强制入站签名校验，未配置密钥则拒绝请求；校验失败返回 `401 / ESB_40101` 并写审计 |
+| `ESB_AUDIT_MASK_FIELDS` | `password,token,secret,api_key,card_no,id_card,mobile,phone` | JSON 审计报文字段级脱敏列表（逗号分隔，递归掩码为 `***`）；敏感头掩码始终生效 |
+| `ESB_PROXY_TLS_CERT` / `ESB_PROXY_TLS_KEY` | 空 | 同时设置时启用 TLS（最低 TLS 1.2），未设置则明文监听 |
 | `ESB_REQUEST_TIMEOUT_MS` | `10000` | 同步转发默认超时（上限 300000） |
 | `ESB_MAX_BODY_BYTES` | `1048576` | 请求/响应报文上限 |
 | `ESB_AUDIT_QUEUE_SIZE` / `ESB_AUDIT_BATCH_SIZE` / `ESB_AUDIT_FLUSH_MS` | `8192` / `64` / `200` | 异步审计队列容量、批量条数、刷盘间隔 |
@@ -159,22 +165,23 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 | `ESB_CIRCUIT_ERROR_RATE` | `0` | 按服务熔断的错误率阈值（如 `0.5`）；设为大于 0 时启用熔断 |
 | `ESB_CIRCUIT_WINDOW_SEC` / `ESB_CIRCUIT_MIN_SAMPLES` | `10` / `10` | 熔断统计窗口（秒）与触发最小样本数 |
 | `ESB_CIRCUIT_COOLDOWN_SEC` / `ESB_CIRCUIT_PROBES` | `30` / `3` | 熔断冷却时间（秒）与半开探测请求数 |
-| `ESB_READY_MAX_AUDIT_FAILURES` | `0` | ready 的审计失败计数阈值，0 表示不因审计失败摘除就绪 |
+| `ESB_READY_MAX_AUDIT_FAILURES` | `0` | **60s 滑动窗口**内审计失败数阈值（非累计计数），故障恢复后窗口滑过即可恢复 ready；0 表示不因审计失败摘除就绪 |
 | `ESB_OTEL_ENABLED` | `false` | 启用 OpenTelemetry trace 与 OTLP HTTP 导出 |
 | `ESB_OTEL_ENDPOINT` | `http://127.0.0.1:4318` | OTLP HTTP Collector 地址 |
 | `ESB_OTEL_SERVICE_NAME` | `esb-proxy` | OTel 服务名 |
-| `ESB_OTEL_SAMPLE_RATE` | `1.0` | 采样率 `0.0–1.0` |
+| `ESB_OTEL_SAMPLE_RATE` | `1.0` | 采样率 `0.0–1.0`（由本地策略决定，不受上游 `sampled` 位放大） |
 
 ### esb-admin
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `ESB_ADMIN_ADDR` | `:8081` | 管理 API 监听地址 |
+| `ESB_ADMIN_ADDR` | `127.0.0.1:8081` | 管理 API 监听地址（默认仅回环，不再监听全部网卡） |
 | `ESB_SQLITE_PATH` | `./data/esb_config.db` | 与 proxy 共享的配置库 |
 | `ESB_MYSQL_DSN` | 空 | MySQL 审计读库（懒连接，故障不阻断启动） |
 | `ESB_PROXY_URL` | `http://127.0.0.1:8080` | proxy 地址，用于手动重试 |
 | `ESB_INTERNAL_TOKEN` | 空 | 需与 proxy 一致 |
-| `ESB_ADMIN_TOKEN` | 空 | 非空时管理 API 额外接受 `X-Admin-Token` 或 Bearer Token，校验通过即拥有全部权限 |
+| `ESB_ADMIN_TOKEN` | 空 | 非空时管理 API 额外接受 `X-Admin-Token` 或 Bearer Token；**等同超级管理员，完全绕过 RBAC 与登录限流**，仅供受信任的自动化调用，不得下发给只读用户 |
+| `ESB_ADMIN_TLS_CERT` / `ESB_ADMIN_TLS_KEY` | 空 | 同时设置时启用 TLS（最低 TLS 1.2） |
 | `ESB_ADMIN_USERNAME` / `ESB_ADMIN_PASSWORD` | 空 | 配置库中尚无账号时创建初始管理员；密码建议 ≥12 位 |
 | `ESB_ADMIN_DISPLAY_NAME` | `Administrator` | 初始管理员的显示名称 |
 | `ESB_CREDENTIAL_KEY` | 空 | 下游鉴权凭据主密钥（Base64 编码 32 字节）；未配置时禁止保存含凭据的服务 |
@@ -192,11 +199,12 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 | `ESB_WEB_ADDR` | `:8082` | 静态站监听地址 |
 | `ESB_WEB_DIR` | `./web/dist` | Vue 构建产物目录 |
 | `ESB_ADMIN_UPSTREAM` | `http://127.0.0.1:8081` | `/api/` 反向代理目标（仅 http/https 根地址，不含路径/凭据/查询串）；设为 `off` 关闭反代 |
+| `ESB_WEB_TLS_CERT` / `ESB_WEB_TLS_KEY` | 空 | 同时设置时启用 TLS（最低 TLS 1.2） |
 | `ESB_OTEL_ENABLED` / `ESB_OTEL_ENDPOINT` / `ESB_OTEL_SERVICE_NAME` | `false` / `http://127.0.0.1:4318` / `esb-web` | 前端服务 OTel 配置 |
 
 ## 快速上手
 
-1. 首次启动前设置 `ESB_ADMIN_USERNAME`、`ESB_ADMIN_PASSWORD` 与强 `ESB_INTERNAL_TOKEN`、`ESB_ADMIN_TOKEN`；如需下游鉴权，另设 `ESB_CREDENTIAL_KEY`（Base64 编码的 32 字节，可用 `secretbox.GenerateMasterKey` 生成）
+1. 首次启动前设置 `ESB_MYSQL_DSN`（`esb-proxy` 必填）、`ESB_ADMIN_USERNAME`、`ESB_ADMIN_PASSWORD` 与强 `ESB_INTERNAL_TOKEN`、`ESB_ADMIN_TOKEN`；如需下游鉴权，另设 `ESB_CREDENTIAL_KEY`（Base64 编码的 32 字节，可用 `secretbox.GenerateMasterKey` 生成）。管理面不再允许「无 token 且无账号」的开放模式，必须至少配置其中一项
 2. 打开管理界面 → **登录**：使用初始管理员账号登录；连续 5 次密码错误将触发 429 限流
 3. **系统管理**：新增系统，填系统 `A`（即统一入口标识）与可选描述，界面自动生成入口 `/Esb/Service/A`
 4. **服务配置**：为该系统新增服务，填服务编号 `SVC_ORDER_CREATE` 与 B 系统接口地址 `https://b.example.com/api/order`。若 B 系统在内网（RFC1918 / IPv6 ULA），勾选「允许此服务访问私有网段」；`localhost`、链路本地与元数据地址无论是否勾选都会被严格 SSRF 拒绝
@@ -223,12 +231,12 @@ B 系统的状态码、响应头与响应体原样返回给 A 系统；同时 `X
 |---|---|
 | 管理员 admin | 全部权限，含账号管理 |
 | 运维 operator | 系统与服务配置、日志查看与重试 |
-| 只读 viewer | 系统、服务与日志的只读查看 |
+| 只读 viewer | 系统、服务与元数据日志的只读查看；日志详情不返回请求/响应报文与头/参数明细 |
 
 - 修改账号角色或停用账号会立即撤销该账号的登录会话
 - 会话令牌为 32 字节随机值，落库前做 SHA-256 哈希，数据库泄露不会直接暴露可用会话
-- 登录接口按 `(客户端 IP, 用户名)` 做失败限流（默认 60s / 5 次），成功清零，超限时返回 `429 / TOO_MANY_ATTEMPTS` 与 `Retry-After`
-- `ESB_ADMIN_TOKEN` 共享令牌机制保留，自动化调用不受角色与登录限流限制
+- 登录接口按 `(客户端 IP, 用户名)` 做失败限流（默认 60s / 5 次），成功清零，超限时返回 `429 / TOO_MANY_ATTEMPTS` 与 `Retry-After`；账号不存在时亦执行等价口令校验以消除计时侧信道
+- `ESB_ADMIN_TOKEN` 共享令牌机制保留，**等同超级管理员、完全绕过 RBAC 与登录限流**，仅供受信任的自动化调用
 
 ## 鉴权、凭据与密钥轮换
 
@@ -240,7 +248,9 @@ B 系统的状态码、响应头与响应体原样返回给 A 系统；同时 `X
 2. 备份 `esb_config.db` 后，将存量 `v1` 或旧 `kid` 密文重封为 `v2:<新kid>:<base64>` 格式
 3. 确认无旧密文后从 `ESB_CREDENTIAL_KEYS` 移除旧密钥，重启完成轮换
 
-服务还可声明允许透传至下游的请求头白名单。白名单只能收窄部署级允许范围，无法绕过全局限制；`X-ESB-*` 与逐跳头部始终拒绝转发。
+凭据解密不可用时错误文案会同时提示 `ESB_CREDENTIAL_KEY` 与 `ESB_CREDENTIAL_KEYS`；proxy 首次读取密钥后由 `sync.Once` 缓存，密钥轮换后需重启 proxy 进程。历史未加密明文凭据不再兼容放行，会直接解密失败。
+
+服务还可声明允许透传至下游的请求头白名单。白名单只能收窄部署级允许范围，无法绕过全局限制；`X-ESB-*`、逐跳头部与 W3C `baggage` 始终拒绝转发。
 
 ## 校验、错误码与弹性策略
 
@@ -252,6 +262,7 @@ B 系统的状态码、响应头与响应体原样返回给 A 系统；同时 `X
 | 场景 | HTTP | 错误码 |
 |---|---|---|
 | 缺少必填头或使用了简写头 | 400 | `ESB_40001` |
+| 数据面入站签名校验失败 | 401 | `ESB_40101` |
 | 系统标识与服务编号不匹配 | 403 | `ESB_40301` |
 | 服务未配置或停用 | 404 | `ESB_40401` |
 | 请求标识重复 | 409 | `ESB_40901` |
@@ -264,18 +275,26 @@ B 系统的状态码、响应头与响应体原样返回给 A 系统；同时 `X
 
 **入站弹性（P0）**：限流与熔断默认关闭（阈值设为 0 时完全旁路）；启用后拒绝均写 `REJECTED` 审计并计入 `esb_reject_total{code}`。熔断仅统计上游 5xx、超时与网络错误，业务 4xx 不计入；运维手动重试绕过限流与熔断。
 
-**跨实例防重放（P0）**：先查本地 TTL 缓存，未命中时带 200ms 超时回查 MySQL（仅认 `esb_status='OK'` 的记录）；MySQL 不可达或超时则 fail-open 降级为本地缓存，不阻断转发。
+**跨实例原子去重（P0/三批）**：转发前在 MySQL 的 `esb_request_claim` 表以 `(system_code, request_id)` 联合主键原子占位，唯一键冲突即返 `409 / ESB_40901`；转发成功标记 `OK`，失败释放占位以便手动重试，不同系统的相同 `request_id` 互不干扰。若审计库不支持该接口，退回「本地 TTL + 200ms 超时回查 MySQL（`esb_status='OK'`）」；MySQL 不可达则 fail-open 并计入 `dedupFallback`，不阻断转发。
 
 ## 可观测性与安全策略
 
 **健康检查**（三进程均提供）：
 - `/healthz/live`：进程存活，无 IO 依赖，恒定 200
-- `/healthz/ready`：流量准入。proxy 检查 SQLite 与审计队列丢弃计数（MySQL 不可达仍判 ready，附 `degraded=true`）；admin 要求 SQLite 可用、MySQL 降级标注；web 检查静态资源存在
-- `/healthz`：向后兼容别名，保持既有行为（admin 无 MySQL 时返回 503）
+- `/healthz/ready`：流量准入。proxy 检查 SQLite 与 60s 滑动窗口内的审计失败数（MySQL 配置后不可达仍判 ready，附 `degraded=true`；显式 `ESB_ALLOW_NO_AUDIT=true` 降级时返回 `degraded: true`、`audit_disabled: true`）；admin 要求 SQLite 可用、MySQL 降级标注；web 检查静态资源存在
+- `/healthz`：向后兼容别名（部署脚本仍轮询此端点），保持既有行为（admin 无 MySQL 时返回 503；proxy 显式无审计降级时标注 `degraded: true`）
 
-**指标与链路**：`GET /metrics` 输出 Prometheus 文本格式（`esb_forward_total`、`esb_forward_duration_seconds`、`esb_reject_total`、`esb_audit_error_total`、`esb_retry_total`）。启用 OTel 后自动提取/注入 W3C `traceparent`，错误与拒绝日志携带 `trace_id`，与 OTLP span 双向可查；`X-ESB-Request-Id` 作为业务侧 correlation ID 贯通请求、响应与审计。
+**指标与链路**：`GET /metrics` 输出 Prometheus 文本格式（`esb_forward_total`、`esb_forward_duration_seconds`、`esb_reject_total`、`esb_audit_error_total`、`esb_audit_disabled`、`esb_otel_export_failure_total`、`esb_retry_total`）。OTLP 导出失败与审计失败滑动窗口均反映在 ready 的 `degraded` 标注中。启用 OTel 后自动提取/注入 W3C `traceparent`（采样由本地 `ESB_OTEL_SAMPLE_RATE` 决定，不传播 `baggage`），错误与拒绝日志携带 `trace_id`，与 OTLP span 双向可查；`X-ESB-Request-Id` 作为业务侧 correlation ID 贯通请求、响应与审计。
 
 **启动期安全策略**（`ESB_SECURITY_POLICY`，默认 `warn`）：检测弱管理员口令、弱共享令牌、示例/低熵凭据密钥、开放模式与 `ESB_STRICT_SSRF=false`。`warn` 逐条输出告警日志；`fail` 在监听端口前拒绝启动；`off` 完全关闭。
+
+## 升级与迁移说明
+
+- **会话一次性失效**：会话令牌已改为 SHA-256 哈希落库且不做明文双读兼容，从旧版本升级后所有管理台会话立即失效，需重新登录
+- **审计库新表**：原子去重会创建 `esb_request_claim` 表（联合主键 `(system_code, request_id)`），升级时需确保审计库账号具备 `CREATE TABLE` 权限，或提前执行建表
+- **审计 DSN 必填**：`esb-proxy` 从 `v2.3.0` 起默认要求 `ESB_MYSQL_DSN`；无 MySQL 演示环境须显式设置 `ESB_ALLOW_NO_AUDIT=true`，并知悉全量审计与 `request_id` 幂等保护关闭
+- **管理面监听收敛**：`ESB_ADMIN_ADDR` 默认改为 `127.0.0.1:8081`；如需对外暴露请显式配置地址并开启 TLS
+- **开放模式关闭**：`esb-admin` 必须配置 `ESB_ADMIN_TOKEN` 或至少一个已启用管理员账号，否则所有请求返回 401
 
 ## 主要端点
 
@@ -315,6 +334,9 @@ go vet ./...
 - `docs/tests/e2e-p0-full-flow-v1.0.md` — P0 真库全流程端到端测试报告
 - `docs/tests/e2e-p1-full-regression-v1.0.md` — P1 真库全流程回归测试报告
 - `docs/tests/unit-p1-*.md` — P1 七个小项的单元测试文档
+- `docs/tests/review-issues-v2.0.md` — 外部评审待修问题清单 v2.0
+- `docs/tests/unit-fix-*.md` — 评审修复各小项的单元测试文档（第一至三批）
+- `docs/tests/fix-d04-n09-readme-notes-v1.0.md` — README 口径与升级说明核对清单
 - `docs/tests/v2-self-check-v2.1.md` — v2 自检、500 并发压测基线与已知缺口
 
 ## 许可证
