@@ -1,0 +1,130 @@
+package syncproxy
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	inboundTimestampHeader = "X-ESB-Timestamp"
+	inboundSignatureHeader = "X-ESB-Signature"
+	inboundSignaturePrefix = "sha256="
+	defaultInboundSkew     = 300 * time.Second
+)
+
+// DataAuthConfig controls data-plane inbound authentication.
+//
+// A per-system key is derived from Secret with HMAC-SHA256(secret, system_code),
+// so a signature issued for one calling system cannot be replayed as another.
+// When Required is false the whole check is bypassed, keeping existing
+// deployments and deploy.ps1 regressions unchanged.
+type DataAuthConfig struct {
+	Secret    string
+	Required  bool
+	ClockSkew time.Duration
+	Now       func() time.Time
+}
+
+// DataAuthConfigFromEnv reads ESB_DATA_AUTH_SECRET and ESB_DATA_AUTH_REQUIRED.
+func DataAuthConfigFromEnv() DataAuthConfig {
+	return DataAuthConfig{
+		Secret:   strings.TrimSpace(os.Getenv("ESB_DATA_AUTH_SECRET")),
+		Required: parseEnvBool("ESB_DATA_AUTH_REQUIRED", false),
+	}
+}
+
+func (c DataAuthConfig) withDefaults() DataAuthConfig {
+	if c.ClockSkew <= 0 {
+		c.ClockSkew = defaultInboundSkew
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	return c
+}
+
+// deriveDataAuthKey returns the HMAC key bound to one system code.
+func deriveDataAuthKey(secret, systemCode string) []byte {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(systemCode))
+	return mac.Sum(nil)
+}
+
+// inboundSignaturePayload builds the canonical string covered by a signature:
+// request_id + "\n" + system_code + "\n" + service_id + "\n" + timestamp + "\n" + body.
+func inboundSignaturePayload(requestID, systemCode, serviceID, timestamp string, body []byte) []byte {
+	var builder strings.Builder
+	builder.Grow(len(requestID) + len(systemCode) + len(serviceID) + len(timestamp) + len(body) + 4)
+	builder.WriteString(requestID)
+	builder.WriteByte('\n')
+	builder.WriteString(systemCode)
+	builder.WriteByte('\n')
+	builder.WriteString(serviceID)
+	builder.WriteByte('\n')
+	builder.WriteString(timestamp)
+	builder.WriteByte('\n')
+	builder.Write(body)
+	return []byte(builder.String())
+}
+
+func computeInboundSignature(secret, requestID, systemCode, serviceID, timestamp string, body []byte) []byte {
+	mac := hmac.New(sha256.New, deriveDataAuthKey(secret, systemCode))
+	_, _ = mac.Write(inboundSignaturePayload(requestID, systemCode, serviceID, timestamp, body))
+	return mac.Sum(nil)
+}
+
+func signInboundRequest(secret, requestID, systemCode, serviceID, timestamp string, body []byte) string {
+	return inboundSignaturePrefix + hex.EncodeToString(
+		computeInboundSignature(secret, requestID, systemCode, serviceID, timestamp, body))
+}
+
+// authenticateInbound verifies the timestamp window and constant-time HMAC
+// signature of an inbound request. It is a no-op unless Required is true.
+func authenticateInbound(header http.Header, requestID, systemCode, serviceID string, body []byte, cfg DataAuthConfig) error {
+	if !cfg.Required {
+		return nil
+	}
+	if cfg.Secret == "" {
+		return errors.New("ESB_DATA_AUTH_SECRET is not configured")
+	}
+	cfg = cfg.withDefaults()
+	timestamp := strings.TrimSpace(header.Get(inboundTimestampHeader))
+	if timestamp == "" {
+		return errors.New("missing X-ESB-Timestamp")
+	}
+	unix, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return errors.New("invalid X-ESB-Timestamp")
+	}
+	now := cfg.Now().Unix()
+	var delta int64
+	if unix > now {
+		delta = unix - now
+	} else {
+		delta = now - unix
+	}
+	maxSkewSeconds := int64(cfg.ClockSkew / time.Second)
+	if delta > maxSkewSeconds {
+		return errors.New("X-ESB-Timestamp outside allowed window")
+	}
+	signature := strings.TrimSpace(header.Get(inboundSignatureHeader))
+	if !strings.HasPrefix(signature, inboundSignaturePrefix) {
+		return errors.New("missing or invalid X-ESB-Signature")
+	}
+	provided, err := hex.DecodeString(strings.TrimPrefix(signature, inboundSignaturePrefix))
+	if err != nil || len(provided) != sha256.Size {
+		return errors.New("invalid X-ESB-Signature")
+	}
+	expected := computeInboundSignature(cfg.Secret, requestID, systemCode, serviceID, timestamp, body)
+	if !hmac.Equal(provided, expected) {
+		return errors.New("inbound signature mismatch")
+	}
+	return nil
+}

@@ -124,6 +124,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
+	if err := authenticateInbound(r.Header, requestID, system.SystemCode, serviceID, requestBody, *h.cfg.DataAuth); err != nil {
+		base.ErrorMsg = "inbound authentication failed: " + err.Error()
+		reject(http.StatusUnauthorized, "ESB_40101", "inbound authentication failed")
+		return
+	}
 	service, err := h.cfgRepo.GetService(r.Context(), system.ID, serviceID)
 	if errors.Is(err, esb.ErrNotFound) || (err == nil && (service == nil || !service.Enabled)) {
 		base.ErrorMsg = "service not found or disabled"

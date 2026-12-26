@@ -27,6 +27,9 @@ type HandlerConfig struct {
 	CircuitCooldown       time.Duration
 	CircuitProbes         int
 	Logger                *slog.Logger
+	// DataAuth optionally injects inbound authentication settings. When nil
+	// the settings are read from ESB_DATA_AUTH_SECRET / ESB_DATA_AUTH_REQUIRED.
+	DataAuth *DataAuthConfig
 	// TraceIDFromContext optionally extracts an infrastructure trace ID from
 	// the request context. When nil, log fields carry an empty trace_id.
 	TraceIDFromContext func(context.Context) string
@@ -64,6 +67,14 @@ func (c HandlerConfig) withDefaults() HandlerConfig {
 			},
 		}))
 	}
+	if c.DataAuth == nil {
+		auth := DataAuthConfigFromEnv()
+		c.DataAuth = &auth
+	} else {
+		copied := *c.DataAuth
+		c.DataAuth = &copied
+	}
+	*c.DataAuth = c.DataAuth.withDefaults()
 	return c
 }
 
