@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -8,11 +9,43 @@ import (
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
+// viewerHiddenLogFields are the payload-bearing audit fields withheld from the
+// read-only viewer role. Both the JSON tag names and the conceptual names are
+// removed so no payload variant can slip through.
+var viewerHiddenLogFields = []string{
+	"req_body", "resp_body", "req_headers", "resp_headers", "req_params",
+	"req_headers_json", "resp_headers_json", "req_params_json",
+}
+
+// viewerOnlyLogs reports whether the caller is a named account with the
+// viewer role. operator/admin accounts and X-Admin-Token super admins keep
+// full log access.
+func (h *handler) viewerOnlyLogs(r *http.Request) bool {
+	caller, err := h.authenticate(r)
+	return err == nil && caller != nil && !caller.staticToken && caller.role() == esb.RoleViewer
+}
+
+func viewerLogPayload(call esb.CallLog) map[string]any {
+	raw, err := json.Marshal(call)
+	if err != nil {
+		return map[string]any{}
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return map[string]any{}
+	}
+	for _, field := range viewerHiddenLogFields {
+		delete(payload, field)
+	}
+	return payload
+}
+
 func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if h.auditRepo == nil {
 		writeError(w, http.StatusServiceUnavailable, "REPOSITORY_UNAVAILABLE", "audit repository unavailable")
 		return
 	}
+	viewerOnly := h.viewerOnlyLogs(r)
 	id, isCollection := parseResourceID(r.URL.Path, "/api/logs")
 	if r.Method == http.MethodGet && isCollection {
 		startTime, err := parseOptionalInt64(r.URL.Query().Get("start_time"))
@@ -50,6 +83,14 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "INTERNAL", "could not query logs")
 			return
 		}
+		if viewerOnly {
+			payloads := make([]map[string]any, 0, len(items))
+			for _, item := range items {
+				payloads = append(payloads, viewerLogPayload(item))
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": payloads, "total": total})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
 		return
 	}
@@ -61,6 +102,10 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		log, err := h.auditRepo.GetByID(r.Context(), id)
 		if err != nil {
 			mapRepoError(w, err)
+			return
+		}
+		if viewerOnly && log != nil {
+			writeJSON(w, http.StatusOK, viewerLogPayload(*log))
 			return
 		}
 		writeJSON(w, http.StatusOK, log)

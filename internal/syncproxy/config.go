@@ -9,6 +9,13 @@ import (
 	"github.com/openesb/forwardmq/internal/retry"
 )
 
+// defaultSensitiveHeaders are masked in every audited request/response header
+// unless a caller supplies an explicit SensitiveHeaders list.
+var defaultSensitiveHeaders = []string{
+	"Authorization", "Cookie", "X-Api-Key",
+	"Set-Cookie", "Proxy-Authorization", "X-CSRF-Token", "X-Auth-Token",
+}
+
 type HandlerConfig struct {
 	StrictSSRF            bool
 	MaxBodyBytes          int64
@@ -16,6 +23,7 @@ type HandlerConfig struct {
 	ConnectTimeout        time.Duration
 	ResponseHeaderTimeout time.Duration
 	SensitiveHeaders      []string
+	AuditMaskFields       []string
 	PassThroughHeaders    []string
 	GlobalQPS             int
 	TenantQPS             int
@@ -49,7 +57,10 @@ func (c HandlerConfig) withDefaults() HandlerConfig {
 		c.ResponseHeaderTimeout = 5 * time.Second
 	}
 	if c.SensitiveHeaders == nil {
-		c.SensitiveHeaders = []string{"Authorization", "Cookie", "X-Api-Key"}
+		c.SensitiveHeaders = append([]string(nil), defaultSensitiveHeaders...)
+	}
+	if c.AuditMaskFields == nil {
+		c.AuditMaskFields = auditMaskFieldsFromEnv()
 	}
 	if c.RateLimitTenants <= 0 {
 		c.RateLimitTenants = 4096

@@ -8,6 +8,9 @@ import (
 )
 
 func auditHeaders(header http.Header, sensitive []string) map[string]string {
+	if sensitive == nil {
+		sensitive = defaultSensitiveHeaders
+	}
 	result := make(map[string]string, len(header))
 	for name, values := range header {
 		value := strings.Join(values, ", ")
