@@ -63,9 +63,16 @@ type AsyncStore struct {
 	dropped       atomic.Int64
 	written       atomic.Int64
 	failed        atomic.Int64
+	windowMu      sync.Mutex
+	window        []failureTick
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	once          sync.Once
+}
+
+type failureTick struct {
+	at time.Time
+	n  int64
 }
 
 var _ esb.AuditRepo = (*AsyncStore)(nil)
@@ -113,6 +120,7 @@ func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error)
 		// Drop silently and count: logging per request would turn a MySQL outage
 		// into a stderr flood that slows down the forwarding path.
 		s.dropped.Add(1)
+		s.recordFailures(1)
 		return 0, nil
 	}
 }
@@ -184,6 +192,47 @@ func (s *AsyncStore) DedupFallbacks() int64 {
 	return s.dedupFallback.Load()
 }
 
+// recordFailures appends a failure sample for sliding-window readiness.
+func (s *AsyncStore) recordFailures(n int64) {
+	if n <= 0 {
+		return
+	}
+	now := time.Now()
+	s.windowMu.Lock()
+	defer s.windowMu.Unlock()
+	s.window = append(s.window, failureTick{at: now, n: n})
+	s.pruneFailuresLocked(now)
+}
+
+// RecentFailures returns the number of audit drops/failures within the given
+// window. Readiness uses this sliding window instead of the monotonic totals
+// so a transient MySQL outage cannot make a process permanently not_ready.
+func (s *AsyncStore) RecentFailures(window time.Duration) int64 {
+	now := time.Now()
+	s.windowMu.Lock()
+	defer s.windowMu.Unlock()
+	s.pruneFailuresLocked(now)
+	var total int64
+	for _, tick := range s.window {
+		if now.Sub(tick.at) <= window {
+			total += tick.n
+		}
+	}
+	return total
+}
+
+func (s *AsyncStore) pruneFailuresLocked(now time.Time) {
+	const maxAge = 10 * time.Minute
+	cutoff := now.Add(-maxAge)
+	i := 0
+	for i < len(s.window) && s.window[i].at.Before(cutoff) {
+		i++
+	}
+	if i > 0 {
+		s.window = append([]failureTick(nil), s.window[i:]...)
+	}
+}
+
 func (s *AsyncStore) GetByID(ctx context.Context, id int64) (*esb.CallLog, error) {
 	return s.mysql.GetByID(ctx, id)
 }
@@ -213,6 +262,7 @@ func (s *AsyncStore) worker(ctx context.Context) {
 		}
 		if err := s.flushBatch(ctx, batch); err != nil {
 			s.failed.Add(int64(len(batch)))
+			s.recordFailures(int64(len(batch)))
 			select {
 			case <-ctx.Done():
 			case <-time.After(500 * time.Millisecond):
