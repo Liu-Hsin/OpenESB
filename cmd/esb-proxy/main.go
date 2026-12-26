@@ -231,8 +231,13 @@ func main() {
 		defer shutdownCancel()
 		_ = server.Shutdown(shutdownCtx)
 	}()
+	tlsCfg, err := tlsSettingsFromEnv("ESB_PROXY_TLS_CERT", "ESB_PROXY_TLS_KEY")
+	if err != nil {
+		logger.Error("esb-proxy invalid TLS configuration", "error", err)
+		os.Exit(1)
+	}
 	logger.Info("esb-proxy listening", "addr", cfg.Addr, "strict_ssrf", cfg.StrictSSRF, "async_audit", cfg.MySQLDSN != "")
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := listenAndServe(server, tlsCfg, logger, "esb-proxy"); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("esb-proxy stopped", "error", err)
 		os.Exit(1)
 	}
