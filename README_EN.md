@@ -238,11 +238,15 @@ go test -race ./...
 
 ## Documentation
 
-- `docs/requirements.md` — Full requirements document (v2.0)
-- `docs/agent-a-dev.md` — Synchronous forwarding engine design
-- `docs/agent-b-dev.md` — Dual-store and management API design
-- `docs/agent-c-dev.md` — Vue admin UI design
-- `docs/v2-self-check.md` — v2 self-check, 500-concurrency benchmark baseline, and known gaps
+Documents are organized under `requirements/`, `development/`, and `tests/`; new requirements and tests always get a new versioned file instead of overwriting existing ones. See [docs/README.md](docs/README.md).
+
+- `docs/requirements/requirements-v2.0.md` — Full requirements document (v2.0)
+- `docs/development/agent-a-dev-v2.0.md` — Synchronous forwarding engine design
+- `docs/development/agent-b-dev-v2.0.md` — Dual-store and management API design
+- `docs/development/agent-c-dev-v2.0.md` — Vue admin UI design
+- `docs/development/l1-roadmap-v1.0.md` — L1 production-grade roadmap and dual-agent briefs index
+- `docs/tests/e2e-p0-full-flow-v1.0.md` — L1 P0 end-to-end test report against real MySQL
+- `docs/tests/v2-self-check-v2.1.md` — v2 self-check, 500-concurrency benchmark baseline, and known gaps
 
 ## License
 

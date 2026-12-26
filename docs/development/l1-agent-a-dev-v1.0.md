@@ -1,6 +1,6 @@
 # L1 开发者 A 任务书：入站弹性（限流 + 熔断）
 
-> 母文档：`docs/l1-roadmap.md` 第 4.1、4.2、5、6 节。
+> 母文档：`docs/development/l1-roadmap-v1.0.md` 第 4.1、4.2、5、6 节。
 > 状态：**任务书，尚未实施**。基线 `master` `39794fe`（v2.2.0 + Apache-2.0 + 双语 README）。
 
 ## 1. 角色与边界

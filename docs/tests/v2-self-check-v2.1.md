@@ -5,7 +5,7 @@
 | 报告版本 | v2.1（对应 master `d4672af`，PR #12、#13 合并后） |
 | 日期 | 2026-12-25 |
 | 范围 | v2.0 同步服务总线 + v2.1 三进程故障域拆分 |
-| 关联文档 | `docs/requirements.md`、`docs/agent-a-dev.md`、`docs/agent-b-dev.md`、`docs/agent-c-dev.md` |
+| 关联文档 | `docs/requirements/requirements-v2.0.md`、`docs/development/agent-a-dev-v2.0.md`、`docs/development/agent-b-dev-v2.0.md`、`docs/development/agent-c-dev-v2.0.md` |
 
 ---
 
@@ -93,5 +93,5 @@
 
 ## 6. 历史记录
 
-- `docs/agent-a-selfcheck.md`、`docs/agent-b-self-check.md`：v1.0 异步队列阶段自检
-- `docs/agent-b-esb-v2-self-check.md`：v2.0 存储与管理 API 阶段自检
+- `docs/tests/agent-a-selfcheck-v1.0.md`、`docs/tests/agent-b-self-check-v1.0.md`：v1.0 异步队列阶段自检
+- `docs/tests/agent-b-esb-v2-self-check-v2.0.md`：v2.0 存储与管理 API 阶段自检

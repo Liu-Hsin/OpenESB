@@ -8,7 +8,7 @@
 | 读者 | 项目负责人、Agent A、Agent B、Agent C、测试与运维 |
 | 后端语言 | Go 1.22+ |
 | 前端框架 | Vue 3 + Vite，构建产物由 Go 服务托管 |
-| 关联文档 | `docs/agent-a-dev.md`、`docs/agent-b-dev.md`、`docs/agent-c-dev.md` |
+| 关联文档 | `docs/development/agent-a-dev-v2.0.md`、`docs/development/agent-b-dev-v2.0.md`、`docs/development/agent-c-dev-v2.0.md` |
 
 ---
 

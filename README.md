@@ -238,11 +238,15 @@ go test -race ./...
 
 ## 文档
 
-- `docs/requirements.md` — 完整需求文档（v2.0）
-- `docs/agent-a-dev.md` — Agent A 同步转发引擎开发文档
-- `docs/agent-b-dev.md` — Agent B 双库与管理 API 开发文档
-- `docs/agent-c-dev.md` — Agent C Vue 管理界面开发文档
-- `docs/v2-self-check.md` — v2 自检、500 并发压测基线与已知缺口
+文档按 `requirements/`、`development/`、`tests/` 分类，后续新需求与测试一律新建带版本号的文件，不覆盖旧文档；详见 [docs/README.md](docs/README.md)。
+
+- `docs/requirements/requirements-v2.0.md` — 完整需求文档（v2.0）
+- `docs/development/agent-a-dev-v2.0.md` — Agent A 同步转发引擎开发文档
+- `docs/development/agent-b-dev-v2.0.md` — Agent B 双库与管理 API 开发文档
+- `docs/development/agent-c-dev-v2.0.md` — Agent C Vue 管理界面开发文档
+- `docs/development/l1-roadmap-v1.0.md` — L1 生产级改造路线图与双人任务书索引
+- `docs/tests/e2e-p0-full-flow-v1.0.md` — L1 P0 真库全流程端到端测试报告
+- `docs/tests/v2-self-check-v2.1.md` — v2 自检、500 并发压测基线与已知缺口
 
 ## 许可证
 

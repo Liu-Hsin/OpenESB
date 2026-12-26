@@ -5,7 +5,7 @@
 | 文档版本 | v2.1（同步 v2.1 三进程拆分架构） |
 | 目标读者 | Agent A |
 | 开发语言 | Go 1.22+ |
-| 需求依据 | `docs/requirements.md`（第 2、3、4、6.1、7、8、11 节） |
+| 需求依据 | `docs/requirements/requirements-v2.0.md`（第 2、3、4、6.1、7、8、11 节） |
 | 职责范围 | 统一入口、必填头与归属校验、配置查表、可选转换 Filter、同步转发与响应回传、异步审计投递、手动重试执行器与内部重试端点、`cmd/esb-proxy` 装配 |
 
 ---
@@ -72,7 +72,7 @@ cmd/esb-proxy/                 # 独立转发进程装配
 
 ## 3. 共享契约速查
 
-完整定义见 `docs/requirements.md` 第 5 节，Go 类型由 `pkg/esb` 提供：
+完整定义见 `docs/requirements/requirements-v2.0.md` 第 5 节，Go 类型由 `pkg/esb` 提供：
 
 - `ConfigRepo.GetSystemByCode(ctx, code)` / `GetSystemByName(ctx, name)` / `GetService(ctx, systemID, serviceID)`
 - `AuditRepo.Insert(ctx, *CallLog) (int64, error)` / `ExistsSuccessfulRequest(ctx, requestID) (bool, error)`

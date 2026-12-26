@@ -1,6 +1,6 @@
 # L1 开发者 B 任务书：跨实例共享幂等
 
-> 母文档：`docs/l1-roadmap.md` 第 4.3、5、6 节。
+> 母文档：`docs/development/l1-roadmap-v1.0.md` 第 4.3、5、6 节。
 > 状态：**任务书，尚未实施**。基线 `master` `39794fe`（v2.2.0 + Apache-2.0 + 双语 README）。
 
 ## 1. 角色与边界
