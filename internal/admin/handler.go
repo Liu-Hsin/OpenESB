@@ -18,12 +18,13 @@ type Retryer interface {
 }
 
 type handler struct {
-	cfg         AdminConfig
-	cfgRepo     esb.ConfigRepo
-	auditRepo   esb.AuditRepo
-	accountRepo esb.AccountRepo
-	retryer     Retryer
-	sealer      *secretbox.Box
+	cfg          AdminConfig
+	cfgRepo      esb.ConfigRepo
+	auditRepo    esb.AuditRepo
+	accountRepo  esb.AccountRepo
+	retryer      Retryer
+	sealer       *secretbox.Box
+	loginLimiter *loginLimiter
 }
 
 func NewHandler(cfg AdminConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo, retryer Retryer) http.Handler {
@@ -42,6 +43,7 @@ func NewHandlerWithAccounts(
 	h := &handler{
 		cfg: cfg.withDefaults(), cfgRepo: cfgRepo, auditRepo: auditRepo,
 		accountRepo: accountRepo, retryer: retryer,
+		loginLimiter: loginLimiterFromEnv(),
 	}
 	sealer, err := secretbox.FromEnv()
 	if err != nil {
