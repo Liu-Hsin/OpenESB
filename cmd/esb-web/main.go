@@ -11,7 +11,13 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/openesb/forwardmq/internal/syncproxy"
 )
+
+func newWebHealthHandler(dir string, next http.Handler) http.Handler {
+	return syncproxy.HealthRoutes(next, "web", syncproxy.WebReadyCheck(dir))
+}
 
 func newStaticHandler(root string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +58,17 @@ func envString(key, fallback string) string {
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	tp, traceErr := syncproxy.InitTracer(syncproxy.TraceConfigFromEnv("esb-web"))
+	if traceErr != nil {
+		logger.Warn("esb-web OTel tracer unavailable", "error", traceErr)
+	}
+	if tp != nil {
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = syncproxy.ShutdownTracer(shutdownCtx, tp)
+		}()
+	}
 	addr := envString("ESB_WEB_ADDR", ":8082")
 	dir := envString("ESB_WEB_DIR", "./web/dist")
 	upstream, err := parseAdminUpstream(envString("ESB_ADMIN_UPSTREAM", defaultAdminUpstream))
@@ -65,7 +82,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           newWebHandler(dir, upstream, logger),
+		Handler:           syncproxy.TraceMiddleware(newWebHealthHandler(dir, newWebHandler(dir, upstream, logger)), "Esb/Web/HTTP"),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}

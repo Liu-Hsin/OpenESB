@@ -3,6 +3,7 @@ package admin
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,16 +79,31 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	username := strings.TrimSpace(input.Username)
-	if username == "" || input.Password == "" {
+	limiter := h.loginLimiter
+	if limiter == nil {
+		limiter = newLoginLimiter(defaultLoginLimiterConfig())
+	}
+	clientIP := limiter.clientIP(r)
+	if blocked, retryAfter := limiter.blocked(clientIP, username); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", "too many failed login attempts")
+		return
+	}
+	fail := func() {
+		limiter.recordFailure(clientIP, username)
 		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid username or password")
+	}
+	if username == "" || input.Password == "" {
+		fail()
 		return
 	}
 	account, err := h.accountRepo.GetAccountByUsername(r.Context(), username)
 	if err != nil || account == nil || !account.Enabled ||
 		!password.Verify(account.PasswordHash, input.Password) {
-		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid username or password")
+		fail()
 		return
 	}
+	limiter.recordSuccess(clientIP, username)
 	token, err := newSessionToken()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "could not issue session")

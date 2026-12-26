@@ -1,0 +1,318 @@
+package syncproxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/openesb/forwardmq/pkg/esb"
+)
+
+const inboundTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+func useTestTracerProvider(t *testing.T, tp trace.TracerProvider) {
+	t.Helper()
+	prevProvider := otel.GetTracerProvider()
+	prevPropagator := otel.GetTextMapPropagator()
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevProvider)
+		otel.SetTextMapPropagator(prevPropagator)
+	})
+}
+
+func attributeMap(attrs []attribute.KeyValue) map[string]string {
+	out := make(map[string]string, len(attrs))
+	for _, attr := range attrs {
+		out[string(attr.Key)] = attr.Value.Emit()
+	}
+	return out
+}
+
+func TestTraceConfigFromEnv(t *testing.T) {
+	for _, key := range []string{"ESB_OTEL_ENABLED", "ESB_OTEL_ENDPOINT", "ESB_OTEL_SERVICE_NAME", "ESB_OTEL_SAMPLE_RATE"} {
+		t.Setenv(key, "")
+	}
+	def := TraceConfigFromEnv("esb-web")
+	if def.Enabled || def.Endpoint != defaultOTLPEndpoint || def.ServiceName != "esb-web" || def.SampleRate != 1.0 {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	t.Setenv("ESB_OTEL_ENABLED", "true")
+	t.Setenv("ESB_OTEL_ENDPOINT", "http://collector:4318")
+	t.Setenv("ESB_OTEL_SERVICE_NAME", "custom-proxy")
+	t.Setenv("ESB_OTEL_SAMPLE_RATE", "0.25")
+	got := TraceConfigFromEnv("esb-proxy")
+	if !got.Enabled || got.Endpoint != "http://collector:4318" || got.ServiceName != "custom-proxy" || got.SampleRate != 0.25 {
+		t.Fatalf("unexpected overrides: %+v", got)
+	}
+	t.Setenv("ESB_OTEL_SAMPLE_RATE", "2.5")
+	if rate := TraceConfigFromEnv("esb-proxy").SampleRate; rate != 1.0 {
+		t.Fatalf("rate should clamp to 1.0, got %v", rate)
+	}
+	t.Setenv("ESB_OTEL_SAMPLE_RATE", "-1")
+	if rate := TraceConfigFromEnv("esb-proxy").SampleRate; rate != 0 {
+		t.Fatalf("rate should clamp to 0, got %v", rate)
+	}
+	if got := normalizeOTLPEndpoint("http://127.0.0.1:4318"); got != "http://127.0.0.1:4318/v1/traces" {
+		t.Fatalf("normalized endpoint = %q", got)
+	}
+}
+
+func TestDisabledTracerIsZeroOverheadBypass(t *testing.T) {
+	prevProvider := otel.GetTracerProvider()
+	prevPropagator := otel.GetTextMapPropagator()
+	defer func() {
+		otel.SetTracerProvider(prevProvider)
+		otel.SetTextMapPropagator(prevPropagator)
+	}()
+
+	t.Setenv("ESB_OTEL_ENABLED", "false")
+	tp, err := InitTracer(TraceConfigFromEnv("esb-proxy"))
+	if err != nil || tp != nil {
+		t.Fatalf("disabled InitTracer = %v, %v; want nil, nil", tp, err)
+	}
+	inbound := http.Header{"Traceparent": {"00-" + inboundTraceID + "-00f067aa0ba902b7-01"}}
+	ctx := ExtractTraceContext(context.Background(), inbound)
+	ctx, span := StartServiceSpan(ctx, "A", "req-1", "SVC")
+	defer span.End()
+	if TraceIDFromContext(ctx) != "" {
+		t.Fatalf("disabled trace should have empty trace ID, got %q", TraceIDFromContext(ctx))
+	}
+	outbound := make(http.Header)
+	InjectTraceHeaders(ctx, outbound)
+	if outbound.Get("Traceparent") != "" || outbound.Get("Tracestate") != "" {
+		t.Fatalf("disabled bypass must not inject trace headers: %v", outbound)
+	}
+	if err := ShutdownTracer(context.Background(), tp); err != nil {
+		t.Fatalf("nil provider shutdown: %v", err)
+	}
+}
+
+func TestContextExtractInjectAndSpanAttributes(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	useTestTracerProvider(t, tp)
+
+	inbound := http.Header{
+		"Traceparent": {"00-" + inboundTraceID + "-00f067aa0ba902b7-01"},
+		"Tracestate":  {"vendor=value"},
+	}
+	ctx := ExtractTraceContext(context.Background(), inbound)
+	ctx, span := StartServiceSpan(ctx, "A", "req-corr-1", "SVC-1")
+	SetSpanResult(span, "OK", http.StatusCreated)
+	span.End()
+
+	if got := TraceIDFromContext(ctx); got != inboundTraceID {
+		t.Fatalf("trace id = %q, want %q", got, inboundTraceID)
+	}
+	outbound := make(http.Header)
+	InjectTraceHeaders(ctx, outbound)
+	if !strings.Contains(outbound.Get("Traceparent"), inboundTraceID) {
+		t.Fatalf("outbound traceparent missing trace ID: %q", outbound.Get("Traceparent"))
+	}
+	if outbound.Get("Tracestate") != "vendor=value" {
+		t.Fatalf("outbound tracestate = %q", outbound.Get("Tracestate"))
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("span count = %d, want 1", len(spans))
+	}
+	got := spans[0]
+	if got.Name != "Esb/Service/A" {
+		t.Fatalf("span name = %q", got.Name)
+	}
+	if got.SpanContext.TraceID().String() != inboundTraceID {
+		t.Fatalf("span trace id = %q", got.SpanContext.TraceID().String())
+	}
+	attrs := attributeMap(got.Attributes)
+	for key, want := range map[string]string{
+		"esb.request_id":   "req-corr-1",
+		"esb.system_code":  "A",
+		"esb.service_id":   "SVC-1",
+		"esb.outcome":      "OK",
+		"http.status_code": "201",
+	} {
+		if attrs[key] != want {
+			t.Fatalf("attribute %s = %q, want %q (all=%v)", key, attrs[key], want, attrs)
+		}
+	}
+}
+
+type failingExporter struct{}
+
+func (failingExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error {
+	return errors.New("collector unreachable")
+}
+func (failingExporter) Shutdown(context.Context) error { return nil }
+
+func TestExportFailureIsCountedSilently(t *testing.T) {
+	before := ExportFailureCount()
+	e := countingExporter{inner: failingExporter{}}
+	if err := e.ExportSpans(context.Background(), nil); err != nil {
+		t.Fatalf("export error must be swallowed, got %v", err)
+	}
+	if got := ExportFailureCount(); got != before+1 {
+		t.Fatalf("export failure count = %d, want %d", got, before+1)
+	}
+}
+
+func TestInitTracerExportsToOTLPHTTPCollector(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	var bodies []string
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+
+	cfg := TraceConfig{Enabled: true, Endpoint: collector.URL, ServiceName: "esb-proxy", SampleRate: 1.0}
+	tp, err := InitTracer(cfg)
+	if err != nil || tp == nil {
+		t.Fatalf("InitTracer = %v, %v", tp, err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = ShutdownTracer(ctx, tp)
+	}()
+	useTestTracerProvider(t, tp)
+
+	_, span := StartServiceSpan(context.Background(), "A", "req-otlp-1", "SVC-1")
+	SetSpanResult(span, "OK", http.StatusOK)
+	span.End()
+	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := tp.ForceFlush(flushCtx); err != nil {
+		t.Fatalf("ForceFlush: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) == 0 || paths[0] != "/v1/traces" {
+		t.Fatalf("collector paths = %v, want /v1/traces", paths)
+	}
+	if len(bodies) == 0 || bodies[0] == "" {
+		t.Fatal("collector received empty OTLP payload")
+	}
+	if !strings.Contains(bodies[0], inboundTraceID) && !strings.Contains(bodies[0], "Esb/Service/A") {
+		t.Fatalf("OTLP payload missing span name/trace id")
+	}
+}
+
+func TestServeHTTPInjectsOutboundTraceAfterHeaderFilter(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	useTestTracerProvider(t, tp)
+
+	var gotUpstreamTraceparent, gotUpstreamRequestID string
+	var gotLogBytes bytes.Buffer
+	var logMu sync.Mutex
+	logWriter := &lockedWriter{mu: &logMu, buf: &gotLogBytes}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUpstreamTraceparent = r.Header.Get("Traceparent")
+		gotUpstreamRequestID = r.Header.Get("X-ESB-Request-Id")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	cfgRepo := &testConfigRepo{
+		system: esb.System{ID: 11, SystemCode: "A", Enabled: true},
+		service: esb.Service{
+			ID: 12, SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL,
+			HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+			// Traceparent is intentionally excluded so injection must happen
+			// after the outbound header filter.
+			PassThroughHeaders: []string{"Content-Type"},
+		},
+	}
+	h := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(logWriter, nil))}, cfgRepo, &testAuditRepo{insertErr: errors.New("audit down")})
+
+	req := requestFor(upstream.URL)
+	req.Header.Set("Traceparent", "00-"+inboundTraceID+"-00f067aa0ba902b7-01")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("response = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotUpstreamRequestID != "req-1" {
+		t.Fatalf("X-ESB-Request-Id = %q, want req-1", gotUpstreamRequestID)
+	}
+	if !strings.Contains(gotUpstreamTraceparent, inboundTraceID) {
+		t.Fatalf("B did not receive injected traceparent: %q", gotUpstreamTraceparent)
+	}
+	if rec.Header().Get("X-ESB-Request-Id") != "req-1" {
+		t.Fatalf("response X-ESB-Request-Id = %q", rec.Header().Get("X-ESB-Request-Id"))
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 || spans[0].Name != "Esb/Service/A" {
+		t.Fatalf("unexpected spans: %+v", spans)
+	}
+	attrs := attributeMap(spans[0].Attributes)
+	if attrs["esb.request_id"] != "req-1" || attrs["esb.outcome"] != "OK" || attrs["http.status_code"] != "200" {
+		t.Fatalf("unexpected span attributes: %v", attrs)
+	}
+	if spans[0].SpanContext.TraceID().String() != inboundTraceID {
+		t.Fatalf("span trace ID = %q, want %q", spans[0].SpanContext.TraceID().String(), inboundTraceID)
+	}
+
+	// Log trace_id emitted by the A2 correlation field must match the span.
+	found := false
+	for _, line := range strings.Split(strings.TrimSpace(gotLogBytes.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("invalid log line %q: %v", line, err)
+		}
+		if entry["request_id"] == "req-1" {
+			if entry["trace_id"] != inboundTraceID {
+				t.Fatalf("log trace_id = %v, want %q", entry["trace_id"], inboundTraceID)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no log entry with request_id=req-1: %s", gotLogBytes.String())
+	}
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}

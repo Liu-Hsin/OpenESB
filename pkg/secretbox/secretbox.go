@@ -1,66 +1,53 @@
 // Package secretbox encrypts and decrypts short-lived secrets such as the
 // credentials used to authenticate against a downstream system.
 //
-// The master key is supplied through the environment so that it never
-// reaches the configuration database. Secrets are sealed with AES-GCM which
+// The master key(s) are supplied through the environment so that they never
+// reach the configuration database. Secrets are sealed with AES-GCM which
 // authenticates the ciphertext, so a tampered value fails to open instead of
 // silently decrypting to garbage.
+//
+// ESB_CREDENTIAL_KEYS configures a keyring of kid:base64key pairs whose first
+// entry is the primary sealing key, producing v2:<kid>:<base64> ciphertext.
+// ESB_CREDENTIAL_KEY remains the legacy single-key entry for prefixless v1
+// ciphertext.
 package secretbox
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"strings"
 )
 
 // MasterKeyEnv names the environment variable that holds the base64 encoded
-// 32 byte master key.
+// 32 byte legacy master key.
 const MasterKeyEnv = "ESB_CREDENTIAL_KEY"
 
-// Box seals and opens secrets with a single master key.
+// Box seals and opens secrets, delegating to a Keyring so callers keep the
+// original single-key API while gaining key rotation support.
 type Box struct {
-	aead cipher.AEAD
+	ring *Keyring
 }
 
 // New builds a Box from a base64 encoded master key.
 func New(masterKey string) (*Box, error) {
-	trimmed := strings.TrimSpace(masterKey)
-	if trimmed == "" {
-		return nil, errors.New("credential master key is required")
-	}
-	raw, err := base64.StdEncoding.DecodeString(trimmed)
+	ring, err := NewKeyring("", masterKey)
 	if err != nil {
-		return nil, fmt.Errorf("decode credential master key: %w", err)
+		return nil, err
 	}
-	if len(raw) != 32 {
-		return nil, fmt.Errorf("credential master key must decode to 32 bytes, got %d", len(raw))
-	}
-	block, err := aes.NewCipher(raw)
-	if err != nil {
-		return nil, fmt.Errorf("create AES cipher: %w", err)
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("create GCM: %w", err)
-	}
-	return &Box{aead: aead}, nil
+	return &Box{ring: ring}, nil
 }
 
-// FromEnv builds a Box from the master key environment variable. It returns
-// a nil Box when the variable is absent, which lets the administrative
-// service run without downstream authentication configured.
+// FromEnv builds a Box from the credential key environment variables. It
+// returns a nil Box when neither variable is set, which lets the
+// administrative service run without downstream authentication configured.
 func FromEnv() (*Box, error) {
-	value := strings.TrimSpace(os.Getenv(MasterKeyEnv))
-	if value == "" {
-		return nil, nil
+	ring, err := KeyringFromEnv()
+	if err != nil || ring == nil {
+		return nil, err
 	}
-	return New(value)
+	return &Box{ring: ring}, nil
 }
 
 // Seal encrypts a secret and returns a base64 encoded ciphertext.
@@ -68,15 +55,7 @@ func (b *Box) Seal(plaintext string) (string, error) {
 	if b == nil {
 		return "", errors.New("credential encryption is not configured")
 	}
-	if plaintext == "" {
-		return "", nil
-	}
-	nonce := make([]byte, b.aead.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", fmt.Errorf("generate nonce: %w", err)
-	}
-	sealed := b.aead.Seal(nonce, nonce, []byte(plaintext), nil)
-	return base64.StdEncoding.EncodeToString(sealed), nil
+	return b.ring.SealWithKeyID(plaintext)
 }
 
 // Open decrypts a value produced by Seal.
@@ -84,24 +63,7 @@ func (b *Box) Open(sealed string) (string, error) {
 	if b == nil {
 		return "", errors.New("credential decryption is not configured")
 	}
-	trimmed := strings.TrimSpace(sealed)
-	if trimmed == "" {
-		return "", nil
-	}
-	raw, err := base64.StdEncoding.DecodeString(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("decode sealed credential: %w", err)
-	}
-	nonceSize := b.aead.NonceSize()
-	if len(raw) < nonceSize {
-		return "", errors.New("sealed credential is too short")
-	}
-	nonce, payload := raw[:nonceSize], raw[nonceSize:]
-	plaintext, err := b.aead.Open(nil, nonce, payload, nil)
-	if err != nil {
-		return "", fmt.Errorf("open sealed credential: %w", err)
-	}
-	return string(plaintext), nil
+	return b.ring.OpenWithKeyID(sealed)
 }
 
 // GenerateMasterKey produces a fresh base64 encoded master key. It exists

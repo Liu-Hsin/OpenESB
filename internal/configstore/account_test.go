@@ -1,8 +1,12 @@
 package configstore
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -91,6 +95,9 @@ func TestAccountSessionLifecycle(t *testing.T) {
 	if err != nil || found.AccountID != account.ID {
 		t.Fatalf("GetSession = %+v, %v", found, err)
 	}
+	if want := hashSessionToken("token-1"); found.Token != want {
+		t.Fatalf("GetSession token = %q, want digest %q", found.Token, want)
+	}
 	if _, err := store.GetSession(ctx, "missing"); !errors.Is(err, esb.ErrNotFound) {
 		t.Fatalf("missing session error = %v", err)
 	}
@@ -164,5 +171,142 @@ func TestAccountDeletionRemovesSessions(t *testing.T) {
 	}
 	if _, err := store.GetSession(ctx, "token-1"); !errors.Is(err, esb.ErrNotFound) {
 		t.Fatalf("session survived account deletion: %v", err)
+	}
+}
+
+func TestSessionTokenIsHashedInDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	store, err := NewSQLite(SQLiteConfig{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	account := &esb.Account{Username: "alice", Role: esb.RoleAdmin, Enabled: true, PasswordHash: "hash"}
+	if err := store.CreateAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	const plaintext = "plain-session-token-never-stored-123"
+	session := &esb.Session{
+		Token: plaintext, AccountID: account.ID,
+		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
+	}
+	if err := store.CreateSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Token != plaintext {
+		t.Fatalf("CreateSession mutated the plaintext input: %q", session.Token)
+	}
+
+	var stored string
+	if err := store.db.QueryRowContext(ctx, `SELECT token FROM sys_account_session WHERE account_id = ?`, account.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(plaintext))
+	want := hex.EncodeToString(sum[:])
+	if stored != want {
+		t.Fatalf("stored token = %q, want sha256 hex %q", stored, want)
+	}
+	if stored == plaintext {
+		t.Fatal("plaintext token was stored in the database")
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(plaintext)) {
+		t.Fatal("plaintext session token found in the SQLite database file")
+	}
+
+	found, err := store.GetSession(ctx, plaintext)
+	if err != nil || found.AccountID != account.ID || found.Token != want {
+		t.Fatalf("GetSession by plaintext = %+v, %v; want token %q", found, err, want)
+	}
+	if err := store.DeleteSession(ctx, plaintext); err != nil {
+		t.Fatal(err)
+	}
+	var remaining int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_account_session`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Fatalf("session survived DeleteSession by plaintext: %d rows", remaining)
+	}
+}
+
+func TestLegacyPlaintextSessionIsInvalidated(t *testing.T) {
+	store, err := NewSQLite(SQLiteConfig{Path: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	account := &esb.Account{Username: "alice", Role: esb.RoleAdmin, Enabled: true, PasswordHash: "hash"}
+	if err := store.CreateAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	const legacy = "legacy-plaintext-token"
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO sys_account_session
+		(token, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)`,
+		legacy, account.ID, time.Now().UnixMilli(), time.Now().Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetSession(ctx, legacy); !errors.Is(err, esb.ErrNotFound) {
+		t.Fatalf("legacy plaintext session was accepted: %v", err)
+	}
+	if err := store.DeleteSession(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	var remaining int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_account_session WHERE token = ?`, legacy).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 1 {
+		t.Fatalf("legacy plaintext row was touched by hashed DeleteSession: %d remaining", remaining)
+	}
+}
+
+func TestPurgeExpiredSessionsUsesHashedTokens(t *testing.T) {
+	store, err := NewSQLite(SQLiteConfig{Path: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	account := &esb.Account{Username: "alice", Role: esb.RoleAdmin, Enabled: true, PasswordHash: "hash"}
+	if err := store.CreateAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession(ctx, &esb.Session{
+		Token: "expired-token", AccountID: account.ID,
+		ExpiresAt: time.Now().Add(-time.Hour).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession(ctx, &esb.Session{
+		Token: "valid-token", AccountID: account.ID,
+		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PurgeExpiredSessions(ctx, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetSession(ctx, "expired-token"); !errors.Is(err, esb.ErrNotFound) {
+		t.Fatalf("expired hashed session survived purge: %v", err)
+	}
+	if _, err := store.GetSession(ctx, "valid-token"); err != nil {
+		t.Fatalf("valid session was purged: %v", err)
+	}
+	var stored string
+	if err := store.db.QueryRowContext(ctx, `SELECT token FROM sys_account_session`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != hashSessionToken("valid-token") {
+		t.Fatalf("remaining token is not hashed: %q", stored)
 	}
 }
