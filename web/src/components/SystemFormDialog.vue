@@ -43,7 +43,7 @@ defineExpose({ resetBusy })
         <span>统一入口预览</span>
         <code>{{ preview }}</code>
         <small>
-          必需请求头：X-ESB-System-Name（取系统标识 {{ form.system_code || '{系统标识}' }}）、X-ESB-Request-Id、Service-Id
+          必需请求头：X-ESB-System-Name（取系统标识 {{ form.system_code || '{系统标识}' }}）、X-ESB-Request-Id、X-ESB-Service-Id
         </small>
       </div>
       <div class="modal-actions"><button type="button" class="button secondary" @click="emit('close')">取消</button><button class="button primary" :disabled="busy">{{ busy ? '保存中…' : '保存系统' }}</button></div>

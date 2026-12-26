@@ -9,20 +9,10 @@ import (
 )
 
 func validateRequiredHeaders(header mapHeader) error {
-	systemName := strings.TrimSpace(headerValue(header, "X-ESB-System-Name"))
-	requestID := strings.TrimSpace(headerValue(header, "X-ESB-Request-Id"))
-	serviceID := strings.TrimSpace(headerValue(header, "Service-Id"))
-	alternate := strings.TrimSpace(headerValue(header, "X-ESB-Service-Id"))
-	if serviceID != "" && alternate != "" && serviceID != alternate {
-		return errors.New("Service-Id and X-ESB-Service-Id do not match")
-	}
-	if serviceID == "" {
-		serviceID = alternate
-	}
 	for name, value := range map[string]string{
-		"X-ESB-System-Name": systemName,
-		"Service-Id":        serviceID,
-		"X-ESB-Request-Id":  requestID,
+		"X-ESB-System-Name": strings.TrimSpace(headerValue(header, "X-ESB-System-Name")),
+		"X-ESB-Service-Id":  strings.TrimSpace(headerValue(header, "X-ESB-Service-Id")),
+		"X-ESB-Request-Id":  strings.TrimSpace(headerValue(header, "X-ESB-Request-Id")),
 	} {
 		if value == "" {
 			return fmt.Errorf("required header %s is missing", name)
@@ -38,9 +28,9 @@ func validateRequiredHeaders(header mapHeader) error {
 // does not accept.
 //
 // The contract names three headers exactly: X-ESB-System-Name,
-// X-ESB-Request-Id and Service-Id. Shorter spellings are refused with an
-// explicit message so that a caller is told which header to use instead of
-// being left with a confusing "missing" complaint.
+// X-ESB-Request-Id and X-ESB-Service-Id. Shorter or legacy spellings are
+// refused with an explicit message so that a caller is told which header to
+// use instead of being left with a confusing "missing" complaint.
 func rejectAbbreviatedHeaders(header mapHeader) error {
 	abbreviations := []struct {
 		used   string
@@ -50,7 +40,8 @@ func rejectAbbreviatedHeaders(header mapHeader) error {
 		{"Request-Id", "X-ESB-Request-Id"},
 		{"X-System-Name", "X-ESB-System-Name"},
 		{"System-Name", "X-ESB-System-Name"},
-		{"X-Service-Id", "Service-Id"},
+		{"X-Service-Id", "X-ESB-Service-Id"},
+		{"Service-Id", "X-ESB-Service-Id"},
 	}
 	for _, abbreviation := range abbreviations {
 		if strings.TrimSpace(headerValue(header, abbreviation.used)) != "" {
@@ -70,9 +61,6 @@ func headerValue(header mapHeader, name string) string {
 }
 
 func serviceIDFromHeader(header mapHeader) string {
-	if value := strings.TrimSpace(headerValue(header, "Service-Id")); value != "" {
-		return value
-	}
 	return strings.TrimSpace(headerValue(header, "X-ESB-Service-Id"))
 }
 

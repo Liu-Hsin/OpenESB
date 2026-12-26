@@ -39,7 +39,7 @@ const credentialHint = computed(() => {
 const curlExample = computed(() => {
   const system = props.systems.find((item) => item.id === form.system_id)
   const url = `${window.location.origin}/Esb/Service/${system?.system_code ?? '{系统标识}'}`
-  return `curl -X ${form.http_method} '${url}' \\\n  -H 'X-ESB-System-Name: ${system?.system_code ?? '<系统标识>'}' \\\n  -H 'X-ESB-Request-Id: <unique-request-id>' \\\n  -H 'Service-Id: ${form.service_id || '<service_id>'}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{}'`
+  return `curl -X ${form.http_method} '${url}' \\\n  -H 'X-ESB-System-Name: ${system?.system_code ?? '<系统标识>'}' \\\n  -H 'X-ESB-Request-Id: <unique-request-id>' \\\n  -H 'X-ESB-Service-Id: ${form.service_id || '<service_id>'}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{}'`
 })
 
 watch(() => [props.modelValue, props.service, props.systems] as const, ([open, service, systems]) => {

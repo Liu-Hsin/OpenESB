@@ -88,7 +88,7 @@ cmd/esb-proxy/                 # 独立转发进程装配
 
 ```
 1. 解析路径 /Esb/Service/{system_code}，仅允许 GET/POST/PUT/DELETE/PATCH
-2. 读取必填头：X-ESB-System-Name、Service-Id（兼容 X-ESB-Service-Id）、X-ESB-Request-Id
+2. 读取必填头：X-ESB-System-Name、X-ESB-Service-Id、X-ESB-Request-Id（旧头 Service-Id 一律拒绝并提示正确头名）
 3. 校验头与路径 → 查 ConfigRepo.GetSystemByCode / GetSystemByName / GetService
 4. 检查 request_id 是否已成功调用过（防重放）
 5. 构造出站请求：透传头白名单 + 追加 X-ESB-* 头 + 查询参数 + 请求体
@@ -105,7 +105,7 @@ cmd/esb-proxy/                 # 独立转发进程装配
 | 顺序 | 检查 | 失败响应 |
 |---|---|---|
 | 1 | 三个必填头非空、长度合法（≤ 128） | `400 / ESB_40001` |
-| 2 | `Service-Id` 与 `X-ESB-Service-Id` 同时存在且不一致 | `400 / ESB_40001` |
+| 2 | 使用了旧头 `Service-Id` 或简写头 `X-Service-Id` | `400 / ESB_40001` |
 | 3 | 路径 `system_code` 在配置中存在且启用 | `404 / ESB_40401` |
 | 4 | `X-ESB-System-Name` 与路径系统的 `SystemName` 一致 | `403 / ESB_40301` |
 | 5 | `(system.ID, serviceID)` 存在、启用、`target_url` 有效 | `404 / ESB_40401` |

@@ -100,7 +100,7 @@ func newTestHandler(target string, audit *testAuditRepo) *Handler {
 func requestFor(target string) *http.Request {
 	request := httptest.NewRequest(http.MethodPost, "/Esb/Service/A?x=1&x=2", strings.NewReader(`{"hello":"world"}`))
 	request.Header.Set("X-ESB-System-Name", "A")
-	request.Header.Set("Service-Id", "SVC")
+	request.Header.Set("X-ESB-Service-Id", "SVC")
 	request.Header.Set("X-ESB-Request-Id", "req-1")
 	request.Header.Set("Authorization", "secret")
 	request.Header.Set("Content-Type", "application/json")
@@ -116,7 +116,7 @@ func TestServeHTTPForwardsAndAuditsFullExchange(t *testing.T) {
 		if r.Header.Get("X-ESB-Untrusted") != "" || r.Header.Get("Authorization") != "secret" {
 			t.Errorf("unexpected forwarded headers: %v", r.Header)
 		}
-		if r.Header.Get("X-ESB-Request-Id") != "req-1" || r.Header.Get("Service-Id") != "SVC" {
+		if r.Header.Get("X-ESB-Request-Id") != "req-1" || r.Header.Get("X-ESB-Service-Id") != "SVC" {
 			t.Errorf("ESB headers not added: %v", r.Header)
 		}
 		body, _ := io.ReadAll(r.Body)
@@ -183,9 +183,12 @@ func TestServeHTTPRejectsDuplicateAndMissingHeaders(t *testing.T) {
 		status int
 		code   string
 	}{
-		{name: "missing header", mutate: func(r *http.Request) { r.Header.Del("Service-Id") }, status: 400, code: "ESB_40001"},
+		{name: "missing header", mutate: func(r *http.Request) { r.Header.Del("X-ESB-Service-Id") }, status: 400, code: "ESB_40001"},
 		{name: "duplicate request", exists: true, mutate: func(*http.Request) {}, status: 409, code: "ESB_40901"},
-		{name: "conflicting service aliases", mutate: func(r *http.Request) { r.Header.Set("X-ESB-Service-Id", "OTHER") }, status: 400, code: "ESB_40001"},
+		{name: "legacy service header", mutate: func(r *http.Request) {
+			r.Header.Set("Service-Id", "SVC")
+			r.Header.Del("X-ESB-Service-Id")
+		}, status: 400, code: "ESB_40001"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			audit := &testAuditRepo{exists: test.exists}

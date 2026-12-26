@@ -64,11 +64,11 @@ A 系统
   │  POST /Esb/Service/A
   │  X-ESB-System-Name: A
   │  X-ESB-Request-Id:  req-20261225-0001
-  │  Service-Id:        SVC_ORDER_CREATE
+  │  X-ESB-Service-Id:  SVC_ORDER_CREATE
   ▼
 OpenESB 同步引擎
   1. 校验必填头，request_id 唯一性检查
-  2. 校验 X-ESB-System-Name + Service-Id 在台账中配对且归属正确
+  2. 校验 X-ESB-System-Name + X-ESB-Service-Id 在台账中配对且归属正确
   3. 校验路径 system_code 与该系统绑定关系
   4. 查 target_url；若配置了转换规则则执行可选转换
   5. 同步调用 B 系统，透传允许的头部与全部请求参数/报文
@@ -94,15 +94,15 @@ B 系统
 |---|---|---|
 | `X-ESB-System-Name` | 是 | 调用方系统标识；与配置台账 `sys_system.system_code` 匹配 |
 | `X-ESB-Request-Id` | 是 | 接口唯一标识，用于全链路追踪与审计主键 |
-| `Service-Id` | 是 | 接口编号或服务名称；亦兼容 `X-ESB-Service-Id` 头（二选一，同时存在且不一致时拒绝） |
+| `X-ESB-Service-Id` | 是 | 接口编号或服务名称；旧头 `Service-Id` 已弃用，携带时返回 400 并提示正确头名称 |
 | `Content-Type` | 视请求体 | 原样透传至 B 系统 |
 | 其他自定义头 | 否 | 按白名单/黑名单策略透传，见 3.4 |
 
-请求头只接受上述完整写法。`X-Request-Id`、`Request-Id`、`X-System-Name` 等简写形式一律拒绝，并在错误信息中指明应当使用的完整头名称。
+请求头只接受上述完整写法。`Service-Id`、`X-Service-Id`、`X-Request-Id`、`Request-Id`、`X-System-Name` 等旧写法或简写形式一律拒绝，并在错误信息中指明应当使用的完整头名称。
 
 ### 3.2 校验规则（全部通过才允许转发）
 
-1. `X-ESB-System-Name`、`Service-Id`、`X-ESB-Request-Id` 非空
+1. `X-ESB-System-Name`、`X-ESB-Service-Id`、`X-ESB-Request-Id` 非空
 2. 路径 `/Esb/Service/{system_code}` 中的 `system_code` 在 `sys_system` 中存在且启用
 3. `X-ESB-System-Name` 对应的系统与路径 `system_code` 指向同一系统
 4. `(system_id, service_id)` 在 `sys_service` 中存在、启用且 `target_url` 非空
@@ -123,7 +123,7 @@ B 系统
 
 - 透传：业务自定义头、`Content-Type`、`Accept`、`Authorization`（可配置）
 - 不透传：`Host`、`Content-Length`、`Connection`、`Transfer-Encoding`、`X-ESB-*`（由总线重新生成）
-- 出站追加：`X-ESB-Request-Id`、`X-ESB-System-Name`、`Service-Id`
+- 出站追加：`X-ESB-Request-Id`、`X-ESB-System-Name`、`X-ESB-Service-Id`
 
 ---
 
@@ -246,7 +246,7 @@ CREATE TABLE esb_call_log (
 | 编号 | 优先级 | 需求 | 验收标准 |
 |---|---|---|---|
 | FR-A1 | P0 | 提供 `ANY /Esb/Service/{system_code}` 统一入口 | 支持 GET/POST/PUT/DELETE/PATCH；提取路径系统标识 |
-| FR-A2 | P0 | 必填头与格式校验 | 校验 `X-ESB-System-Name`、`Service-Id`、`X-ESB-Request-Id`；缺失返回 `400 / ESB_40001`；简写头形式一并拒绝并指明正确名称 |
+| FR-A2 | P0 | 必填头与格式校验 | 校验 `X-ESB-System-Name`、`X-ESB-Service-Id`、`X-ESB-Request-Id`；缺失返回 `400 / ESB_40001`；旧头 `Service-Id` 与简写头形式一并拒绝并指明正确名称 |
 | FR-A3 | P0 | 归属校验 | 系统标识与服务编号配对且归属路径系统；不匹配返回 `403 / ESB_40301` |
 | FR-A4 | P0 | 路由查表 | 从配置 Repository 读取 `target_url`、`timeout_ms`、`http_method`；未配置返回 `404 / ESB_40401` |
 | FR-A5 | P0 | 同步转发与响应回传 | 按目标地址调用 B，透传请求参数与报文，B 的响应状态码、响应头、响应体原路返回 A |
