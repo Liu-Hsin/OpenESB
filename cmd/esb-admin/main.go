@@ -17,6 +17,7 @@ import (
 	"github.com/openesb/forwardmq/internal/configstore"
 	"github.com/openesb/forwardmq/pkg/esb"
 	"github.com/openesb/forwardmq/pkg/password"
+	"github.com/openesb/forwardmq/pkg/secretbox"
 )
 
 type adminConfig struct {
@@ -135,6 +136,24 @@ func main() {
 
 	if err := ensureBootstrapAccount(ctx, cfgRepo, logger); err != nil {
 		logger.Error("esb-admin could not prepare the administrator account", "error", err)
+		os.Exit(1)
+	}
+
+	accounts, err := cfgRepo.ListAccounts(ctx)
+	if err != nil {
+		logger.Error("esb-admin could not verify administrator accounts", "error", err)
+		os.Exit(1)
+	}
+	if err := admin.ApplySecurityPolicy(logger, admin.SecurityConfig{
+		AdminPassword:  cfg.BootstrapPass,
+		AdminToken:     cfg.APIToken,
+		InternalToken:  cfg.InternalToken,
+		CredentialKey:  os.Getenv(secretbox.MasterKeyEnv),
+		CredentialKeys: os.Getenv(secretbox.KeyringEnv),
+		StrictSSRF:     cfg.StrictSSRF,
+		HasAccountRepo: len(accounts) > 0,
+	}); err != nil {
+		logger.Error("esb-admin refused to start by security policy", "error", err)
 		os.Exit(1)
 	}
 
