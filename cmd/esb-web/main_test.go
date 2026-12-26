@@ -163,6 +163,59 @@ func TestWebHandlerWithoutUpstreamServesStaticOnly(t *testing.T) {
 	}
 }
 
+func TestWebLiveAndReadyEndpoints(t *testing.T) {
+	dir := newStaticTestDir(t)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL, err := url.Parse(closed.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+
+	// An unreachable admin upstream must not affect web readiness.
+	h := newWebHealthHandler(dir, newWebHandler(dir, closedURL, discardLogger()))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz/live", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("live=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var live map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &live); err != nil {
+		t.Fatal(err)
+	}
+	if live["status"] != "alive" || live["role"] != "web" {
+		t.Fatalf("unexpected live body: %v", live)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz/ready", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ready=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var ready map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &ready); err != nil {
+		t.Fatal(err)
+	}
+	if ready["status"] != "ready" || ready["role"] != "web" || ready["static"] != true || ready["degraded"] != false {
+		t.Fatalf("unexpected ready body: %v", ready)
+	}
+
+	missing := newWebHealthHandler(filepath.Join(t.TempDir(), "absent"), http.NotFoundHandler())
+	rec = httptest.NewRecorder()
+	missing.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz/ready", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing index.html: want 503, got %d", rec.Code)
+	}
+	var notReady map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &notReady); err != nil {
+		t.Fatal(err)
+	}
+	if notReady["status"] != "not_ready" {
+		t.Fatalf("unexpected not_ready body: %v", notReady)
+	}
+}
+
 func TestParseAdminUpstream(t *testing.T) {
 	valid := map[string]string{
 		"http://127.0.0.1:8081":      "http://127.0.0.1:8081",

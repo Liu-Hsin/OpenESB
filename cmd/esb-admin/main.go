@@ -15,6 +15,7 @@ import (
 	"github.com/openesb/forwardmq/internal/admin"
 	"github.com/openesb/forwardmq/internal/auditstore"
 	"github.com/openesb/forwardmq/internal/configstore"
+	"github.com/openesb/forwardmq/internal/syncproxy"
 	"github.com/openesb/forwardmq/pkg/esb"
 	"github.com/openesb/forwardmq/pkg/password"
 )
@@ -132,6 +133,7 @@ func main() {
 	handler := admin.NewHandlerWithAccounts(admin.AdminConfig{
 		APIToken: cfg.APIToken, StrictSSRF: cfg.StrictSSRF, StrictSSRFSet: true, DisableStatic: true,
 	}, cfgRepo, auditRepo, cfgRepo, admin.NewHTTPRetryer(cfg.ProxyURL, cfg.InternalToken))
+	handler = syncproxy.HealthRoutes(handler, "admin", syncproxy.AdminReadyCheck(cfgRepo, auditRepo))
 
 	if err := ensureBootstrapAccount(ctx, cfgRepo, logger); err != nil {
 		logger.Error("esb-admin could not prepare the administrator account", "error", err)
