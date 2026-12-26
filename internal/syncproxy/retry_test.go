@@ -64,3 +64,46 @@ func TestRetryReplaysAndLinksNewAttempt(t *testing.T) {
 		t.Fatal("retry ID reused old request ID")
 	}
 }
+
+func TestRetryIgnoresSubmittedTargetURL(t *testing.T) {
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	forgedHits := 0
+	forged := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forgedHits++
+		_, _ = io.WriteString(w, "forged")
+	}))
+	defer forged.Close()
+
+	audit := &testAuditRepo{}
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{ID: 12, SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL,
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true},
+		}, audit)
+	old := &esb.CallLog{
+		RequestID: "original", SystemCode: "A", ServiceID: "SVC", SrcPath: "/Esb/Service/A",
+		TargetURL: forged.URL, HTTPMethod: http.MethodPost,
+		ReqHeaders: map[string]string{"Content-Type": "application/json"},
+		ReqParams:  map[string][]string{},
+		ReqBody:    `{"value":1}`, AttemptNo: 1,
+	}
+	retried, err := handler.Retry(context.Background(), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forgedHits != 0 {
+		t.Fatalf("retry sent %d request(s) to the submitted target_url", forgedHits)
+	}
+	if upstreamHits != 1 {
+		t.Fatalf("configured target received %d request(s), want 1", upstreamHits)
+	}
+	if retried.TargetURL != upstream.URL {
+		t.Fatalf("audited target_url = %q, want configured %q", retried.TargetURL, upstream.URL)
+	}
+}

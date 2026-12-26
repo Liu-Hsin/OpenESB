@@ -150,7 +150,7 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 | `ESB_SQLITE_PATH` | `./data/esb_config.db` | 配置库路径 |
 | `ESB_MYSQL_DSN` | 空（**默认必填**） | 异步审计目标；为空时默认拒绝启动并报错 `MySQL audit DSN is required...`。配置后不可达时仅告警不阻断转发 |
 | `ESB_ALLOW_NO_AUDIT` | `false` | 仅当设为 `true` 且 `ESB_MYSQL_DSN` 为空时允许以 noop 审计启动（打印 WARN，全量审计与 `request_id` 幂等保护关闭，`/healthz/ready` 报 `degraded: true`、`audit_disabled: true`，`/metrics` 输出 `esb_audit_disabled 1`） |
-| `ESB_INTERNAL_TOKEN` | 空 | 内部重试端点 `X-Internal-Token` 共享密钥 |
+| `ESB_INTERNAL_TOKEN` | 空 | 内部重试端点 `X-Internal-Token` 共享密钥；**为空时 `/internal/retry` 不注册（404）且手动重试不可用**（直接构造 handler 时 fail-closed 返 `503 / ESB_50302`） |
 | `ESB_STRICT_SSRF` | `true` | 严格 SSRF；私网默认拒绝，可按服务勾选「允许此服务访问私有网段」放行 RFC1918 / IPv6 ULA，localhost、链路本地与元数据地址始终拒绝 |
 | `ESB_DATA_AUTH_SECRET` | 空 | 数据面入站 HMAC-SHA256 签名密钥（按系统派生），调用方需携带 `X-ESB-Timestamp`（±300s 窗口）与 `X-ESB-Signature: sha256=<hex>`；签名覆盖 `request_id`、系统码、服务编号、时间戳与请求体 |
 | `ESB_DATA_AUTH_REQUIRED` | `false` | 设为 `true` 时强制入站签名校验，未配置密钥则拒绝请求；校验失败返回 `401 / ESB_40101` 并写审计 |
@@ -179,7 +179,7 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 | `ESB_SQLITE_PATH` | `./data/esb_config.db` | 与 proxy 共享的配置库 |
 | `ESB_MYSQL_DSN` | 空 | MySQL 审计读库（懒连接，故障不阻断启动） |
 | `ESB_PROXY_URL` | `http://127.0.0.1:8080` | proxy 地址，用于手动重试 |
-| `ESB_INTERNAL_TOKEN` | 空 | 需与 proxy 一致 |
+| `ESB_INTERNAL_TOKEN` | 空 | 需与 proxy 一致；proxy 未配置时内部重试端点关闭，手动重试不可用 |
 | `ESB_ADMIN_TOKEN` | 空 | 非空时管理 API 额外接受 `X-Admin-Token` 或 Bearer Token；**等同超级管理员，完全绕过 RBAC 与登录限流**，仅供受信任的自动化调用，不得下发给只读用户 |
 | `ESB_ADMIN_TLS_CERT` / `ESB_ADMIN_TLS_KEY` | 空 | 同时设置时启用 TLS（最低 TLS 1.2） |
 | `ESB_ADMIN_USERNAME` / `ESB_ADMIN_PASSWORD` | 空 | 配置库中尚无账号时创建初始管理员；密码建议 ≥12 位 |
@@ -268,6 +268,7 @@ B 系统的状态码、响应头与响应体原样返回给 A 系统；同时 `X
 | 请求标识重复 | 409 | `ESB_40901` |
 | 触发限流 | 429 | `ESB_42901`（附 `Retry-After`） |
 | 下游熔断打开 | 503 | `ESB_50301` |
+| 内部重试端点未启用（handler 直接构造） | 503 | `ESB_50302` |
 | 目标不可达/超时 | 502 | `ESB_50201` |
 | 目标返回非 2xx | 透传 B 的状态码与响应体 | — |
 
@@ -295,13 +296,14 @@ B 系统的状态码、响应头与响应体原样返回给 A 系统；同时 `X
 - **审计 DSN 必填**：`esb-proxy` 从 `v2.3.0` 起默认要求 `ESB_MYSQL_DSN`；无 MySQL 演示环境须显式设置 `ESB_ALLOW_NO_AUDIT=true`，并知悉全量审计与 `request_id` 幂等保护关闭
 - **管理面监听收敛**：`ESB_ADMIN_ADDR` 默认改为 `127.0.0.1:8081`；如需对外暴露请显式配置地址并开启 TLS
 - **开放模式关闭**：`esb-admin` 必须配置 `ESB_ADMIN_TOKEN` 或至少一个已启用管理员账号，否则所有请求返回 401
+- **内部重试端点收敛**：`ESB_INTERNAL_TOKEN` 为空时 `esb-proxy` 不再注册 `/internal/retry`（404），手动重试不可用；且重放目标一律从配置的 `service.TargetURL` 解析，忽略提交记录中的 `target_url`
 
 ## 主要端点
 
 | 进程 | 路径 | 说明 |
 |---|---|---|
 | proxy | `ANY /Esb/Service/{system_code}` | 同步转发统一入口 |
-| proxy | `POST /internal/retry` | 供 admin 调用的内部重试端点（`X-Internal-Token`） |
+| proxy | `POST /internal/retry` | 供 admin 调用的内部重试端点（`X-Internal-Token`；仅配置 `ESB_INTERNAL_TOKEN` 时注册） |
 | proxy | `GET /healthz/live`、`/healthz/ready`、`/healthz`、`/metrics` | 存活/就绪/兼容健康检查与 Prometheus 指标 |
 | admin | `POST /api/auth/login`、`POST /api/auth/logout` | 登录签发会话、登出撤销会话 |
 | admin | `GET /api/auth/session`、`GET /api/auth/roles` | 当前账号与权限、内置角色列表 |

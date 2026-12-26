@@ -172,3 +172,20 @@ func TestInternalRetryRequiresToken(t *testing.T) {
 		t.Fatal("valid token should pass authentication")
 	}
 }
+
+func TestInternalRetryRouteAbsentWithoutToken(t *testing.T) {
+	cfgRepo, err := configstore.NewSQLite(configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cfgRepo.Close()
+
+	h := newHandler(proxyConfig{StrictSSRF: true}, cfgRepo, noopAuditRepo{}, nil)
+	req := httptest.NewRequest(http.MethodPost, "/internal/retry", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("X-Internal-Token", "anything")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("want 404 when ESB_INTERNAL_TOKEN is unset, got %d", rec.Code)
+	}
+}
