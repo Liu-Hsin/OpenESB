@@ -11,7 +11,13 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/openesb/forwardmq/internal/syncproxy"
 )
+
+func newWebHealthHandler(dir string, next http.Handler) http.Handler {
+	return syncproxy.HealthRoutes(next, "web", syncproxy.WebReadyCheck(dir))
+}
 
 func newStaticHandler(root string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,7 +71,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           newWebHandler(dir, upstream, logger),
+		Handler:           newWebHealthHandler(dir, newWebHandler(dir, upstream, logger)),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
