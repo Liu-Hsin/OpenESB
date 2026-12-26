@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/openesb/forwardmq/pkg/esb"
 )
@@ -176,5 +177,26 @@ func TestHealthRoutesDelegatesLegacyPath(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != "legacy:/healthz" {
 		t.Fatalf("legacy path changed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+type windowedAuditStats struct {
+	stubAuditStats
+	recent int64
+}
+
+func (s windowedAuditStats) RecentFailures(time.Duration) int64 { return s.recent }
+
+func TestProxyReadyRecoversWithSlidingWindow(t *testing.T) {
+	stats := &windowedAuditStats{stubAuditStats: stubAuditStats{dropped: 100, failed: 100}, recent: 10}
+	check := ProxyReadyCheck(pingConfigRepo{}, stats, 5)
+	code, body := callHealth(t, ReadyHandler("proxy", check), "/healthz/ready")
+	if code != http.StatusServiceUnavailable || body["audit_failures_window"] != float64(10) {
+		t.Fatalf("during outage: code=%d body=%v", code, body)
+	}
+	stats.recent = 0
+	code, body = callHealth(t, ReadyHandler("proxy", check), "/healthz/ready")
+	if code != http.StatusOK || body["status"] != "ready" {
+		t.Fatalf("after window slide: code=%d body=%v", code, body)
 	}
 }
