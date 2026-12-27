@@ -2,10 +2,12 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/openesb/forwardmq/internal/syncproxy"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -132,6 +134,10 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		retried, err := h.retryer.Retry(r.Context(), log)
 		if err != nil {
+			if errors.Is(err, syncproxy.ErrMaskedRecordRetryRefused) {
+				writeError(w, http.StatusConflict, "RETRY_NOT_ALLOWED", "record contains masked fields and cannot be retried")
+				return
+			}
 			writeError(w, http.StatusBadGateway, "RETRY_FAILED", err.Error())
 			return
 		}

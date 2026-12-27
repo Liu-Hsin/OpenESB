@@ -3,6 +3,7 @@ package syncproxy
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/openesb/forwardmq/pkg/esb"
@@ -43,6 +44,10 @@ func (h *internalRetryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	created, err := h.proxy.Retry(r.Context(), &old)
 	if err != nil {
+		if errors.Is(err, ErrMaskedRecordRetryRefused) {
+			writeErrorResponse(w, http.StatusConflict, "RETRY_NOT_ALLOWED", "record contains masked fields and cannot be retried", old.RequestID)
+			return
+		}
 		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", err.Error(), old.RequestID)
 		return
 	}

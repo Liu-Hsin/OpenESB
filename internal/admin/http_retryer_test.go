@@ -3,10 +3,13 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/openesb/forwardmq/internal/syncproxy"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -49,5 +52,21 @@ func TestHTTPRetryerRejectsProxyError(t *testing.T) {
 	defer server.Close()
 	if _, err := NewHTTPRetryer(server.URL, "").Retry(context.Background(), &esb.CallLog{}); err == nil {
 		t.Fatal("expected error on non-200 response")
+	}
+}
+
+func TestHTTPRetryerMapsMaskedRefusal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"RETRY_NOT_ALLOWED","message":"secret body detail","request_id":"old-1"}`))
+	}))
+	defer server.Close()
+	_, err := NewHTTPRetryer(server.URL, "").Retry(context.Background(), &esb.CallLog{})
+	if !errors.Is(err, syncproxy.ErrMaskedRecordRetryRefused) {
+		t.Fatalf("err=%v, want ErrMaskedRecordRetryRefused", err)
+	}
+	if strings.Contains(err.Error(), "secret body detail") {
+		t.Fatalf("error leaked response body: %q", err.Error())
 	}
 }

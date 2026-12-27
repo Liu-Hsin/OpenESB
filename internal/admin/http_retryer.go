@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openesb/forwardmq/internal/syncproxy"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
@@ -51,6 +52,9 @@ func (r *HTTPRetryer) Retry(ctx context.Context, log *esb.CallLog) (*esb.CallLog
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusConflict && retryErrorCode(body) == "RETRY_NOT_ALLOWED" {
+			return nil, fmt.Errorf("proxy retry returned HTTP %d: %w", resp.StatusCode, syncproxy.ErrMaskedRecordRetryRefused)
+		}
 		return nil, fmt.Errorf("proxy retry returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var created esb.CallLog
@@ -58,4 +62,16 @@ func (r *HTTPRetryer) Retry(ctx context.Context, log *esb.CallLog) (*esb.CallLog
 		return nil, fmt.Errorf("decode retry response: %w", err)
 	}
 	return &created, nil
+}
+
+// retryErrorCode extracts only the machine-readable error code from a proxy
+// error response; the rest of the body is ignored.
+func retryErrorCode(body []byte) string {
+	var payload struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	return payload.Code
 }

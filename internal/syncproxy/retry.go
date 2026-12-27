@@ -1,8 +1,10 @@
 package syncproxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +15,13 @@ import (
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
+// ErrMaskedRecordRetryRefused is returned when a historical audit record
+// carries audit-masked "***" placeholders (in headers or a masked JSON body
+// field) and therefore cannot be replayed safely: forwarding the placeholder
+// would corrupt upstream data, and the original value is not recoverable from
+// the audit record.
+var ErrMaskedRecordRetryRefused = errors.New("record contains masked fields and cannot be retried")
+
 func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, error) {
 	if old == nil {
 		return nil, errors.New("call log is required")
@@ -20,6 +29,9 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	recordRetry()
 	if h.cfgRepo == nil || h.auditRepo == nil {
 		return nil, errors.New("configuration and audit repositories are required")
+	}
+	if h.recordContainsMaskedData(old) {
+		return nil, fmt.Errorf("%w (request %s)", ErrMaskedRecordRetryRefused, old.RequestID)
 	}
 	system, err := h.cfgRepo.GetSystemByCode(ctx, old.SystemCode)
 	if err != nil || system == nil || !system.Enabled {
@@ -47,13 +59,14 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	if call.HTTPMethod == "" {
 		call.HTTPMethod = strings.ToUpper(service.HTTPMethod)
 	}
+	requestContentType := retryHeaderValue(old.ReqHeaders, "Content-Type")
 	requestBody, err := decodeBody(old.ReqBody)
 	if err != nil {
 		call.ErrorMsg = "decode historical request body: " + err.Error()
 		h.insertAudit(ctx, call)
 		return call, err
 	}
-	call.ReqBody = encodeBody(requestBody)
+	call.ReqBody = encodeBody(maskAuditBody(requestBody, h.cfg.AuditMaskFields, requestContentType))
 	if int64(len(requestBody)) > h.cfg.MaxBodyBytes {
 		call.ErrorMsg = "historical request body exceeds configured limit"
 		h.insertAudit(ctx, call)
@@ -103,7 +116,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 			call.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
 			body, _, readErr := readLimited(response.Body, h.cfg.MaxBodyBytes)
 			_ = response.Body.Close()
-			call.RespBody = encodeBody(body)
+			call.RespBody = encodeBody(maskAuditBody(body, h.cfg.AuditMaskFields, response.Header.Get("Content-Type")))
 			if readErr != nil {
 				call.ErrorMsg += "; read response body: " + readErr.Error()
 			}
@@ -117,7 +130,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	if err != nil {
 		call.RespStatus = response.StatusCode
 		call.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-		call.RespBody = encodeBody(responseBody)
+		call.RespBody = encodeBody(maskAuditBody(responseBody, h.cfg.AuditMaskFields, response.Header.Get("Content-Type")))
 		call.ErrorMsg = "read upstream response: " + err.Error()
 		h.insertAudit(ctx, call)
 		return call, err
@@ -128,7 +141,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 		if err != nil {
 			call.RespStatus = response.StatusCode
 			call.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-			call.RespBody = encodeBody(rawResponseBody)
+			call.RespBody = encodeBody(maskAuditBody(rawResponseBody, h.cfg.AuditMaskFields, response.Header.Get("Content-Type")))
 			call.ErrorMsg = "transform response: " + err.Error()
 			h.insertAudit(ctx, call)
 			return call, err
@@ -136,7 +149,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	}
 	call.RespStatus = response.StatusCode
 	call.RespHeaders = auditHeaders(response.Header, h.cfg.SensitiveHeaders)
-	call.RespBody = encodeBody(responseBody)
+	call.RespBody = encodeBody(maskAuditBody(responseBody, h.cfg.AuditMaskFields, response.Header.Get("Content-Type")))
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		call.ESBStatus = "OK"
 	} else {
@@ -155,6 +168,79 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 		return call, errors.New(call.ErrorMsg)
 	}
 	return call, nil
+}
+
+// recordContainsMaskedData reports whether a historical CallLog still carries
+// audit-masked "***" placeholders that make a faithful replay impossible.
+func (h *Handler) recordContainsMaskedData(old *esb.CallLog) bool {
+	for _, value := range old.ReqHeaders {
+		if value == auditMaskValue {
+			return true
+		}
+	}
+	body, err := decodeBody(old.ReqBody)
+	if err != nil || len(body) == 0 {
+		return false
+	}
+	return jsonContainsMaskedField(body, h.cfg.AuditMaskFields)
+}
+
+// jsonContainsMaskedField walks a JSON document looking for a field whose name
+// matches the configured audit mask fields and whose value is "***".
+func jsonContainsMaskedField(body []byte, fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var parsed any
+	if err := decoder.Decode(&parsed); err != nil {
+		return false
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err == nil {
+		return false
+	}
+	return jsonValueHasMaskedField(parsed, fields)
+}
+
+func jsonValueHasMaskedField(value any, fields []string) bool {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			if matchesAuditMaskField(key, fields) {
+				if text, ok := child.(string); ok && text == auditMaskValue {
+					return true
+				}
+			}
+			if jsonValueHasMaskedField(child, fields) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range typed {
+			if jsonValueHasMaskedField(child, fields) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func retryHeaderValue(headers map[string]string, name string) string {
+	if value, ok := headers[name]; ok {
+		return value
+	}
+	for key, value := range headers {
+		if strings.EqualFold(key, name) {
+			return value
+		}
+	}
+	return ""
 }
 
 func errOrNotFound(err error) error {
