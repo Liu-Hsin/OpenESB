@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -17,8 +18,27 @@ const (
 	SecurityPolicyEnv = "ESB_SECURITY_POLICY"
 
 	minAdminPasswordLength = 12
+	maxAdminPasswordLength = 1024
 	minServiceTokenLength  = 16
 )
+
+// ValidatePasswordStrength applies the administrator password policy shared
+// by the startup checks and the runtime account API: at least 12 characters,
+// at most 1024 characters (bounding hashing cost) and not a common weak
+// password.
+func ValidatePasswordStrength(secret string) error {
+	length := utf8.RuneCountInString(secret)
+	if length < minAdminPasswordLength {
+		return fmt.Errorf("password must be at least %d characters", minAdminPasswordLength)
+	}
+	if length > maxAdminPasswordLength {
+		return fmt.Errorf("password must be at most %d characters", maxAdminPasswordLength)
+	}
+	if weakPasswords[strings.ToLower(strings.TrimSpace(secret))] {
+		return errors.New("password is a common weak password")
+	}
+	return nil
+}
 
 // SecurityPolicy is the enforcement level for startup checks.
 type SecurityPolicy string
@@ -92,8 +112,8 @@ func CheckSecurity(cfg SecurityConfig) []SecurityFinding {
 	}
 
 	if secret := strings.TrimSpace(cfg.AdminPassword); secret != "" {
-		if utf8.RuneCountInString(secret) < minAdminPasswordLength || weakPasswords[strings.ToLower(secret)] {
-			add("weak_admin_password", "ESB_ADMIN_PASSWORD is shorter than 12 characters or a common weak password")
+		if err := ValidatePasswordStrength(secret); err != nil {
+			add("weak_admin_password", "ESB_ADMIN_PASSWORD is shorter than 12 characters, longer than 1024 characters or a common weak password")
 		}
 	}
 
@@ -118,7 +138,7 @@ func CheckSecurity(cfg SecurityConfig) []SecurityFinding {
 	}
 
 	if cfg.AdminToken == "" && !cfg.HasAccountRepo {
-		add("open_mode", "no ESB_ADMIN_TOKEN and no administrator account repository; admin API runs in open mode")
+		add("no_admin_credentials", "no ESB_ADMIN_TOKEN and no administrator account repository; the management console has no way to sign in and every admin API request will be rejected")
 	}
 	if !cfg.StrictSSRF {
 		add("ssrf_relaxed", "ESB_STRICT_SSRF=false relaxes SSRF protection")

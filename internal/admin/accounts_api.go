@@ -16,6 +16,11 @@ import (
 // account.
 var errInvalidAccount = errors.New("invalid account")
 
+// errWeakPassword reports a password rejected by the runtime strength policy.
+// The message is deliberately generic so callers do not learn which rule
+// matched.
+var errWeakPassword = errors.New("password does not meet the required strength")
+
 // loginRequest carries the credentials of a sign-in attempt.
 type loginRequest struct {
 	Username string `json:"username"`
@@ -390,6 +395,9 @@ func (h *handler) buildAccount(input *accountInput, existing *esb.Account) (*esb
 		return nil, changes, errInvalidAccount
 	}
 	if secret := input.Password; secret != "" {
+		if err := ValidatePasswordStrength(secret); err != nil {
+			return nil, changes, errWeakPassword
+		}
 		hashed, err := password.Hash(secret)
 		if err != nil {
 			return nil, changes, errInvalidAccount

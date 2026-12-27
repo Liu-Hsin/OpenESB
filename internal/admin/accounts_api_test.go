@@ -279,7 +279,7 @@ func TestOperatorCannotManageAccounts(t *testing.T) {
 	token := login(t, handler, "op", "secret-pw")
 
 	request := httptest.NewRequest(http.MethodPost, "/api/accounts",
-		strings.NewReader(`{"username":"new","display_name":"new","role":"admin","enabled":true,"password":"pw"}`))
+		strings.NewReader(`{"username":"new","display_name":"new","role":"admin","enabled":true,"password":"Str0ng-Pass-1"}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -308,7 +308,7 @@ func TestAdminCanManageAccounts(t *testing.T) {
 	token := login(t, handler, "root", "secret-pw")
 
 	create := httptest.NewRequest(http.MethodPost, "/api/accounts",
-		strings.NewReader(`{"username":"bob","display_name":"Bob","role":"operator","enabled":true,"password":"bob-pw"}`))
+		strings.NewReader(`{"username":"bob","display_name":"Bob","role":"operator","enabled":true,"password":"bob-Str0ng-Pass-1"}`))
 	create.Header.Set("Authorization", "Bearer "+token)
 	createResponse := httptest.NewRecorder()
 	handler.ServeHTTP(createResponse, create)
@@ -320,7 +320,7 @@ func TestAdminCanManageAccounts(t *testing.T) {
 	}
 
 	// The new account can sign in and inherits its role.
-	bobToken := login(t, handler, "bob", "bob-pw")
+	bobToken := login(t, handler, "bob", "bob-Str0ng-Pass-1")
 	write := httptest.NewRequest(http.MethodPost, "/api/systems",
 		strings.NewReader(`{"system_code":"A","description":"x","enabled":true}`))
 	write.Header.Set("Authorization", "Bearer "+bobToken)
@@ -401,8 +401,8 @@ func TestAccountCreationRejectsInvalidRoleAndMissingPassword(t *testing.T) {
 	token := login(t, handler, "root", "secret-pw")
 
 	for _, payload := range []string{
-		`{"username":"bob","role":"superuser","enabled":true,"password":"pw"}`,
-		`{"username":"","role":"admin","enabled":true,"password":"pw"}`,
+		`{"username":"bob","role":"superuser","enabled":true,"password":"Str0ng-Pass-1"}`,
+		`{"username":"","role":"admin","enabled":true,"password":"Str0ng-Pass-1"}`,
 		`{"username":"bob","role":"admin","enabled":true}`,
 	} {
 		request := httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(payload))
@@ -736,5 +736,58 @@ func TestAdminCanDemoteAndDisableOtherAdmins(t *testing.T) {
 	session := accountWriteRequest(t, handler, http.MethodGet, "/api/auth/session", bobToken, "")
 	if session.Code != http.StatusUnauthorized {
 		t.Fatalf("disabled admin session survived: %d", session.Code)
+	}
+}
+
+func TestAccountWriteRejectsWeakPasswords(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "bob", "secret-pw", esb.RoleViewer, true)
+	handler := accountHandler(repo)
+	token := login(t, handler, "root", "secret-pw")
+
+	for _, secret := range []string{
+		"short",
+		"password123",
+		"qwerty123456",
+		"  password123  ",
+		strings.Repeat("x", 1025),
+	} {
+		payload := `{"username":"new-user","display_name":"New","role":"viewer","password":"` + secret + `"}`
+		request := httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(payload))
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("password %q accepted on create: status=%d body=%s", secret, response.Code, response.Body.String())
+		}
+		var body map[string]string
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code == http.StatusBadRequest && body["code"] != "INVALID_PARAM" {
+			t.Errorf("password %q rejection code = %q, want INVALID_PARAM", secret, body["code"])
+		}
+	}
+	accounts, err := repo.ListAccounts(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 2 {
+		t.Fatalf("weak-password accounts were created: %+v", accounts)
+	}
+
+	// Updates through the API enforce the same policy and leave the old
+	// password intact on rejection.
+	update := httptest.NewRequest(http.MethodPut, "/api/accounts/2",
+		strings.NewReader(`{"username":"bob","display_name":"Bob","role":"viewer","password":"short"}`))
+	update.Header.Set("Authorization", "Bearer "+token)
+	updateResponse := httptest.NewRecorder()
+	handler.ServeHTTP(updateResponse, update)
+	if updateResponse.Code != http.StatusBadRequest {
+		t.Fatalf("weak password accepted on update: status=%d body=%s", updateResponse.Code, updateResponse.Body.String())
+	}
+	if weakToken := login(t, handler, "bob", "secret-pw"); weakToken == "" {
+		t.Fatal("old password was lost after rejected update")
 	}
 }
