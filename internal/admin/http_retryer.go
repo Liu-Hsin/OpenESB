@@ -25,7 +25,14 @@ func NewHTTPRetryer(baseURL, token string) *HTTPRetryer {
 	return &HTTPRetryer{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Token:   token,
-		Client:  &http.Client{Timeout: 30 * time.Second},
+		Client: &http.Client{
+			Timeout: 30 * time.Second,
+			// Never follow redirects: X-Internal-Token must not be forwarded
+			// to whatever host a redirect points at.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
