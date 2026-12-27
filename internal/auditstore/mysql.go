@@ -209,3 +209,21 @@ func (s *MySQLStore) ReleaseRequest(ctx context.Context, systemCode, requestID s
 	}
 	return nil
 }
+
+// ReapStaleClaims deletes claims that are still CLAIMED with an updated_at
+// older than beforeMillis. It lets a background reaper release rows leaked by
+// a crashed process so a request_id is not locked forever. It returns the
+// number of rows removed.
+func (s *MySQLStore) ReapStaleClaims(ctx context.Context, beforeMillis int64) (int64, error) {
+	result, err := s.db.ExecContext(ctx,
+		`DELETE FROM esb_request_claim WHERE claim_status = 'CLAIMED' AND updated_at < ?`,
+		beforeMillis)
+	if err != nil {
+		return 0, fmt.Errorf("reap stale request claims: %w", err)
+	}
+	removed, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("reap stale request claims: %w", err)
+	}
+	return removed, nil
+}

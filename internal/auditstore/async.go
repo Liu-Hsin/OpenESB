@@ -23,7 +23,15 @@ type AsyncConfig struct {
 	DedupCap           int
 	DedupLookupTimeout time.Duration
 	Workers            int
+	ClaimReapInterval  time.Duration
+	ClaimStaleAfter    time.Duration
 }
+
+const (
+	defaultClaimReapInterval = time.Minute
+	defaultClaimStaleAfter   = 15 * time.Minute
+	claimReapTimeout         = 5 * time.Second
+)
 
 func (c AsyncConfig) withDefaults() AsyncConfig {
 	if c.QueueSize <= 0 {
@@ -46,6 +54,12 @@ func (c AsyncConfig) withDefaults() AsyncConfig {
 	}
 	if c.Workers <= 0 {
 		c.Workers = 2
+	}
+	if c.ClaimReapInterval <= 0 {
+		c.ClaimReapInterval = defaultClaimReapInterval
+	}
+	if c.ClaimStaleAfter <= 0 {
+		c.ClaimStaleAfter = defaultClaimStaleAfter
 	}
 	return c
 }
@@ -105,7 +119,50 @@ func NewAsync(cfg AsyncConfig) (*AsyncStore, error) {
 		s.wg.Add(1)
 		go s.worker(ctx)
 	}
+	s.wg.Add(1)
+	go s.reapClaimsLoop(ctx)
 	return s, nil
+}
+
+// reapClaimsLoop periodically deletes stale CLAIMED rows so a process that
+// crashed between ClaimRequest and Complete/Release cannot lock a
+// (system_code, request_id) pair forever. It stops when the store ctx is
+// canceled and is tracked by s.wg so Close waits for it.
+func (s *AsyncStore) reapClaimsLoop(ctx context.Context) {
+	defer s.wg.Done()
+	interval := s.cfg.ClaimReapInterval
+	if interval <= 0 {
+		interval = defaultClaimReapInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.reapStaleClaims(ctx)
+		}
+	}
+}
+
+// reapStaleClaims deletes CLAIMED rows older than ClaimStaleAfter and returns
+// the number removed. Reaper errors are not fatal: the next tick retries.
+func (s *AsyncStore) reapStaleClaims(ctx context.Context) int64 {
+	if s.mysql == nil || s.mysql.db == nil {
+		return 0
+	}
+	staleAfter := s.cfg.ClaimStaleAfter
+	if staleAfter <= 0 {
+		staleAfter = defaultClaimStaleAfter
+	}
+	reapCtx, cancel := context.WithTimeout(ctx, claimReapTimeout)
+	defer cancel()
+	removed, err := s.mysql.ReapStaleClaims(reapCtx, time.Now().Add(-staleAfter).UnixMilli())
+	if err != nil {
+		return 0
+	}
+	return removed
 }
 
 func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error) {
