@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/openesb/forwardmq/pkg/esb"
+	"github.com/openesb/forwardmq/pkg/netguard"
 )
 
 func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
@@ -159,22 +159,10 @@ func (h *handler) validService(service esb.Service) bool {
 		return false
 	}
 	if h.cfg.StrictSSRF {
-		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-		if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-			strings.HasSuffix(host, ".local") || host == "metadata" ||
-			host == "metadata.google.internal" {
+		// Share the data plane's host/IP policy so an admin can only save a
+		// target the proxy would accept at runtime.
+		if err := netguard.ValidateHost(u.Hostname(), service.AllowPrivateTarget); err != nil {
 			return false
-		}
-		if ip := net.ParseIP(host); ip != nil {
-			ip4 := ip.To4()
-			if (ip4 != nil && (ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast() ||
-				ip4.IsUnspecified() || ip4.IsMulticast())) ||
-				(ip4 == nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-					ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())) {
-				if !service.AllowPrivateTarget || !ip.IsPrivate() {
-					return false
-				}
-			}
 		}
 	}
 	if strings.TrimSpace(service.TransformRuleJSON) != "" {
