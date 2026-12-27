@@ -10,7 +10,7 @@ const title = computed(() => String(route.meta.title ?? '管理台'))
 const user = currentUser
 
 const navigation = [
-  { to: '/dashboard', label: '概览仪表盘', icon: '◫', permission: 'dashboard:read' as Permission },
+  { to: '/dashboard', label: '概览仪表盘', icon: '◫', permission: 'logs:read' as Permission },
   { to: '/systems', label: '系统管理', icon: '▦', permission: 'systems:read' as Permission },
   { to: '/services', label: '服务配置', icon: '⌘', permission: 'services:read' as Permission },
   { to: '/logs', label: '调用日志', icon: '≋', permission: 'logs:read' as Permission },
