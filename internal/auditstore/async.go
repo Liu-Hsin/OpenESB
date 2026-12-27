@@ -19,8 +19,6 @@ type AsyncConfig struct {
 	QueueSize          int
 	BatchSize          int
 	FlushInterval      time.Duration
-	DedupTTL           time.Duration
-	DedupCap           int
 	DedupLookupTimeout time.Duration
 	Workers            int
 	ClaimReapInterval  time.Duration
@@ -43,12 +41,6 @@ func (c AsyncConfig) withDefaults() AsyncConfig {
 	if c.FlushInterval <= 0 {
 		c.FlushInterval = 200 * time.Millisecond
 	}
-	if c.DedupTTL <= 0 {
-		c.DedupTTL = 24 * time.Hour
-	}
-	if c.DedupCap <= 0 {
-		c.DedupCap = 200000
-	}
 	if c.DedupLookupTimeout <= 0 {
 		c.DedupLookupTimeout = 200 * time.Millisecond
 	}
@@ -70,8 +62,6 @@ type AsyncStore struct {
 	cfg           AsyncConfig
 	mysql         *MySQLStore
 	ch            chan *esb.CallLog
-	dedupMu       sync.RWMutex
-	dedup         map[string]time.Time
 	dedupLookup   func(context.Context, string) (bool, error)
 	dedupFallback atomic.Int64
 	dropped       atomic.Int64
@@ -112,7 +102,6 @@ func NewAsync(cfg AsyncConfig) (*AsyncStore, error) {
 		cfg:    cfg,
 		mysql:  &MySQLStore{db: db},
 		ch:     make(chan *esb.CallLog, cfg.QueueSize),
-		dedup:  make(map[string]time.Time),
 		cancel: cancel,
 	}
 	for i := 0; i < cfg.Workers; i++ {
@@ -172,9 +161,6 @@ func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error)
 	copyCall := *call
 	select {
 	case s.ch <- &copyCall:
-		if call.ESBStatus == "OK" && call.RequestID != "" {
-			s.remember(call.RequestID)
-		}
 		return 0, nil
 	default:
 		// Drop silently and count: logging per request would turn a MySQL outage
@@ -185,41 +171,17 @@ func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error)
 	}
 }
 
-func (s *AsyncStore) remember(requestID string) {
-	now := time.Now()
-	s.dedupMu.Lock()
-	defer s.dedupMu.Unlock()
-	if len(s.dedup) >= s.cfg.DedupCap {
-		for id, seen := range s.dedup {
-			if now.Sub(seen) > s.cfg.DedupTTL {
-				delete(s.dedup, id)
-			}
-		}
-		if len(s.dedup) >= s.cfg.DedupCap {
-			delete(s.dedup, requestID)
-		}
-	}
-	s.dedup[requestID] = now
-}
-
-// ExistsSuccessfulRequest checks the local TTL cache first, then falls back to
-// MySQL so multiple proxy replicas share replay protection. Any MySQL error or
-// timeout fails open: a missing audit database must never block forwarding.
+// ExistsSuccessfulRequest delegates to the shared MySQL lookup so multiple
+// proxy replicas share replay protection. Any MySQL error or timeout fails
+// open: a missing audit database must never block forwarding.
 //
-// Race boundary: this cache/lookup path remains for repositories that do not
-// implement esb.RequestClaimer. Repositories backed by AsyncStore claim the
-// (system_code, request_id) key atomically before forwarding instead.
+// Repositories backed by AsyncStore claim the (system_code, request_id) key
+// atomically through RequestClaimer before forwarding; this lookup remains for
+// repositories that do not implement esb.RequestClaimer.
 func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error) {
 	if requestID == "" {
 		return false, nil
 	}
-	s.dedupMu.RLock()
-	seen, ok := s.dedup[requestID]
-	s.dedupMu.RUnlock()
-	if ok && time.Since(seen) <= s.cfg.DedupTTL {
-		return true, nil
-	}
-
 	lookup := s.dedupLookup
 	if lookup == nil && s.mysql != nil {
 		lookup = s.mysql.ExistsSuccessfulRequest
@@ -228,23 +190,16 @@ func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID stri
 		return false, nil
 	}
 
-	timeout := s.cfg.DedupLookupTimeout
-	if timeout <= 0 {
-		timeout = 200 * time.Millisecond
-	}
-	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
+	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
 	defer cancel()
 	exists, err := lookup(lookupCtx, requestID)
-	if err != nil || !exists {
-		if err != nil {
-			// Fail open silently and count: per-request logging would turn a
-			// MySQL outage into a stderr flood on the forwarding path.
-			s.dedupFallback.Add(1)
-		}
+	if err != nil {
+		// Fail open silently and count: per-request logging would turn a
+		// MySQL outage into a stderr flood on the forwarding path.
+		s.dedupFallback.Add(1)
 		return false, nil
 	}
-	s.remember(requestID)
-	return true, nil
+	return exists, nil
 }
 
 // DedupFallbacks reports how many shared dedup lookups failed open.
