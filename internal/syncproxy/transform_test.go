@@ -35,3 +35,17 @@ func TestTransformJSONPassesThroughNonJSONAndRejectsInvalidRules(t *testing.T) {
 		t.Fatal("empty rule should fail")
 	}
 }
+
+func TestTransformJSONDoesNotEscapeHTMLCharacters(t *testing.T) {
+	output, err := transformJSON([]byte(`{"raw":"<a>&\"b\""}`), "application/json",
+		`{"request_map":{"raw":"out"}}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(output, []byte(`{"out":"<a>&\"b\""}`)) {
+		t.Fatalf("transformed JSON = %s, want unescaped HTML characters", output)
+	}
+	if bytes.Contains(output, []byte(`\u003c`)) || bytes.Contains(output, []byte(`\u0026`)) {
+		t.Fatalf("output still HTML-escaped: %s", output)
+	}
+}
