@@ -212,13 +212,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	server := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		IdleTimeout:       90 * time.Second,
-	}
+	server := newAdminServer(cfg.Addr, handler)
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -234,6 +228,22 @@ func main() {
 	if err := listenAndServe(server, tlsCfg, logger, "esb-admin"); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("esb-admin stopped", "error", err)
 		os.Exit(1)
+	}
+}
+
+// adminWriteTimeout bounds how long a response may take to be written. It
+// deliberately exceeds the 30s HTTPRetryer client timeout so a slow proxy
+// retry can still produce a complete response before the connection is cut.
+const adminWriteTimeout = 60 * time.Second
+
+func newAdminServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      adminWriteTimeout,
+		IdleTimeout:       90 * time.Second,
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -154,5 +155,22 @@ func TestRunSessionPurgerNoOpsWithoutRepoOrInterval(t *testing.T) {
 	runSessionPurger(context.Background(), fake, 0, nil)
 	if calls := fake.snapshot(); len(calls) != 0 {
 		t.Fatalf("invalid interval still purged: %v", calls)
+	}
+}
+
+func TestAdminServerHasWriteTimeoutAboveRetryTimeout(t *testing.T) {
+	server := newAdminServer("127.0.0.1:0", http.NotFoundHandler())
+	if server.ReadTimeout != 10*time.Second {
+		t.Fatalf("ReadTimeout = %v, want 10s", server.ReadTimeout)
+	}
+	if server.ReadHeaderTimeout <= 0 || server.IdleTimeout <= 0 {
+		t.Fatalf("missing read header or idle timeout: %+v", server)
+	}
+	if server.WriteTimeout != adminWriteTimeout {
+		t.Fatalf("WriteTimeout = %v, want %v", server.WriteTimeout, adminWriteTimeout)
+	}
+	// Must exceed the 30s HTTPRetryer client timeout.
+	if server.WriteTimeout <= 30*time.Second {
+		t.Fatalf("WriteTimeout = %v must exceed the 30s retry timeout", server.WriteTimeout)
 	}
 }
