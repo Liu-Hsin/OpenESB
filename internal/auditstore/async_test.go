@@ -62,8 +62,90 @@ func TestAsyncStoreFlushBatchUsesMultiRowInsert(t *testing.T) {
 		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
 		{RequestID: "r2", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
 	}
-	if err := store.flushBatch(context.Background(), batch); err != nil {
+	written, failed := store.flushBatch(context.Background(), batch)
+	if written != 2 || failed != 0 {
+		t.Fatalf("written=%d failed=%d, want 2/0", written, failed)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAsyncFlushBatchIsolatesPoisonedRow(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &AsyncStore{mysql: &MySQLStore{db: db}}
+	store.once.Do(func() {}) // schema already initialized
+
+	insert := regexp.QuoteMeta("INSERT INTO esb_call_log")
+	// The multi-row INSERT fails because one row is poisoned.
+	mock.ExpectExec(insert).WillReturnError(errors.New("Error 1406: Data too long for column 'src_path'"))
+	// Per-row fallback: row 1 succeeds, row 2 fails, row 3 succeeds.
+	mock.ExpectExec(insert).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(insert).WillReturnError(errors.New("Error 1406: Data too long for column 'src_path'"))
+	mock.ExpectExec(insert).WillReturnResult(sqlmock.NewResult(3, 1))
+
+	batch := []*esb.CallLog{
+		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+		{RequestID: "r2", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+		{RequestID: "r3", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+	}
+	written, failed := store.flushBatch(context.Background(), batch)
+	if written != 2 || failed != 1 {
+		t.Fatalf("written=%d failed=%d, want 2/1", written, failed)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAsyncFlushBatchFallbackSucceedsWhenBatchInsertFails(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &AsyncStore{mysql: &MySQLStore{db: db}}
+	store.once.Do(func() {})
+
+	insert := regexp.QuoteMeta("INSERT INTO esb_call_log")
+	mock.ExpectExec(insert).WillReturnError(errors.New("transient batch error"))
+	mock.ExpectExec(insert).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(insert).WillReturnResult(sqlmock.NewResult(2, 1))
+
+	batch := []*esb.CallLog{
+		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+		{RequestID: "r2", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+	}
+	written, failed := store.flushBatch(context.Background(), batch)
+	if written != 2 || failed != 0 {
+		t.Fatalf("written=%d failed=%d, want 2/0", written, failed)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAsyncFlushBatchSingleRowFailureCountsOne(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &AsyncStore{mysql: &MySQLStore{db: db}}
+	store.once.Do(func() {})
+
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO esb_call_log")).
+		WillReturnError(errors.New("Error 1406: Data too long"))
+	batch := []*esb.CallLog{
+		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+	}
+	written, failed := store.flushBatch(context.Background(), batch)
+	if written != 0 || failed != 1 {
+		t.Fatalf("written=%d failed=%d, want 0/1", written, failed)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -89,8 +171,9 @@ func TestAsyncFlushBatchSchemaInitMigratesClaimTable(t *testing.T) {
 		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
 		{RequestID: "r2", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
 	}
-	if err := store.flushBatch(context.Background(), batch); err != nil {
-		t.Fatal(err)
+	written, failed := store.flushBatch(context.Background(), batch)
+	if written != 2 || failed != 0 {
+		t.Fatalf("written=%d failed=%d, want 2/0", written, failed)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -115,8 +198,9 @@ func TestAsyncFlushBatchSchemaInitToleratesMigrationErrors(t *testing.T) {
 		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
 		{RequestID: "r2", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
 	}
-	if err := store.flushBatch(context.Background(), batch); err != nil {
-		t.Fatal(err)
+	written, failed := store.flushBatch(context.Background(), batch)
+	if written != 2 || failed != 0 {
+		t.Fatalf("written=%d failed=%d, want 2/0", written, failed)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

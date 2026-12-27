@@ -307,15 +307,17 @@ func (s *AsyncStore) worker(ctx context.Context) {
 		if len(batch) == 0 {
 			return
 		}
-		if err := s.flushBatch(ctx, batch); err != nil {
-			s.failed.Add(int64(len(batch)))
-			s.recordFailures(int64(len(batch)))
+		written, failed := s.flushBatch(ctx, batch)
+		if written > 0 {
+			s.written.Add(int64(written))
+		}
+		if failed > 0 {
+			s.failed.Add(int64(failed))
+			s.recordFailures(int64(failed))
 			select {
 			case <-ctx.Done():
 			case <-time.After(500 * time.Millisecond):
 			}
-		} else {
-			s.written.Add(int64(len(batch)))
 		}
 		batch = batch[:0]
 	}
@@ -345,7 +347,41 @@ func (s *AsyncStore) worker(ctx context.Context) {
 	}
 }
 
-func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error {
+// batchFlushTimeout bounds one flush attempt, including the per-row fallback.
+const batchFlushTimeout = 5 * time.Second
+
+// flushBatch persists one batch of audit records. It first attempts a single
+// multi-row INSERT; if that fails (for example because one row exceeds a
+// column width) it falls back to one INSERT per row so a single poisoned row
+// cannot drop the rest of the batch. It reports how many rows were written and
+// how many failed.
+func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) (written, failed int) {
+	if len(batch) == 0 {
+		return 0, 0
+	}
+	s.initSchema(ctx)
+	if len(batch) == 1 {
+		if _, err := s.mysql.Insert(ctx, batch[0]); err != nil {
+			return 0, 1
+		}
+		return 1, 0
+	}
+	flushCtx, cancel := context.WithTimeout(ctx, batchFlushTimeout)
+	defer cancel()
+	if err := s.insertBatch(flushCtx, batch); err == nil {
+		return len(batch), 0
+	}
+	for _, call := range batch {
+		if _, err := s.mysql.Insert(flushCtx, call); err != nil {
+			failed++
+			continue
+		}
+		written++
+	}
+	return written, failed
+}
+
+func (s *AsyncStore) initSchema(ctx context.Context) {
 	s.once.Do(func() {
 		initCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -354,10 +390,9 @@ func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error
 		// Best effort: mocks and restricted schemas must not block flushing.
 		_ = ensureRequestClaimSystemCode(initCtx, s.mysql.db)
 	})
-	if len(batch) == 1 {
-		_, err := s.mysql.Insert(ctx, batch[0])
-		return err
-	}
+}
+
+func (s *AsyncStore) insertBatch(ctx context.Context, batch []*esb.CallLog) error {
 	var sb strings.Builder
 	sb.WriteString(`INSERT INTO esb_call_log
 		(request_id, system_name, service_id, src_path, target_url, http_method,
@@ -372,9 +407,7 @@ func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error
 		sb.WriteString(`(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		args = append(args, callInsertArgs(call)...)
 	}
-	flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	_, err := s.mysql.db.ExecContext(flushCtx, sb.String(), args...)
+	_, err := s.mysql.db.ExecContext(ctx, sb.String(), args...)
 	return err
 }
 
