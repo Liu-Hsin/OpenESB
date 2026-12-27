@@ -128,7 +128,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
-	if err := authenticateInbound(r.Header, requestID, system.SystemCode, serviceID, requestBody, *h.cfg.DataAuth); err != nil {
+	if err := authenticateInbound(r.Header, method, requestID, system.SystemCode, serviceID,
+		r.URL.Path, r.URL.Query().Encode(), requestBody, *h.cfg.DataAuth); err != nil {
 		base.ErrorMsg = "inbound authentication failed: " + err.Error()
 		reject(http.StatusUnauthorized, "ESB_40101", "inbound authentication failed")
 		return
