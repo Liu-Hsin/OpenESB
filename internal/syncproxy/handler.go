@@ -63,7 +63,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		RequestID: requestID, SystemCode: systemName, ServiceID: serviceID,
 		SrcPath: truncateRunes(r.URL.RequestURI(), maxSrcPathRunes), HTTPMethod: method,
 		ReqHeaders: auditHeaders(r.Header, h.cfg.SensitiveHeaders),
-		ReqParams:  cloneValues(r.URL.Query()),
+		ReqParams:  maskAuditParams(r.URL.Query(), h.cfg.AuditMaskFields),
 		ReqBody:    encodeBody(maskAuditBody(requestBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type"))),
 		ESBStatus:  "REJECTED", AttemptNo: 1, CreatedAt: time.Now().UnixMilli(),
 	}
