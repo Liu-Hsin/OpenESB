@@ -151,6 +151,9 @@ func TestRetryRefusesMaskedRecords(t *testing.T) {
 		{"masked header", func(c *esb.CallLog) {
 			c.ReqHeaders = map[string]string{"Authorization": "***", "Content-Type": "application/json"}
 		}},
+		{"masked query param", func(c *esb.CallLog) {
+			c.ReqParams = map[string][]string{"token": {"***"}}
+		}},
 		{"masked json body field", func(c *esb.CallLog) {
 			c.ReqBody = `{"password":"***"}`
 		}},
@@ -199,10 +202,11 @@ func TestRetryRefusesMaskedRecords(t *testing.T) {
 }
 
 func TestRetryMasksAuditBodiesAndParams(t *testing.T) {
-	var gotBody string
+	var gotBody, gotToken string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		gotBody = string(raw)
+		gotToken = r.URL.Query().Get("token")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"token":"resp-secret","ok":true}`)
 	}))
@@ -211,14 +215,14 @@ func TestRetryMasksAuditBodiesAndParams(t *testing.T) {
 	audit := &testAuditRepo{}
 	handler := newRetryTestHandler(HandlerConfig{}, upstream.URL, audit)
 	old := retryCandidate()
-	old.ReqParams = map[string][]string{"page": {"2"}}
+	old.ReqParams = map[string][]string{"token": {"query-secret"}, "page": {"2"}}
 	old.ReqBody = `{"password":"body-secret","note":"hi"}`
 	retried, err := handler.Retry(context.Background(), old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(gotBody, "body-secret") {
-		t.Fatalf("upstream did not receive original request: body=%q", gotBody)
+	if !strings.Contains(gotBody, "body-secret") || gotToken != "query-secret" {
+		t.Fatalf("upstream did not receive original request: body=%q token=%q", gotBody, gotToken)
 	}
 	var gotReq map[string]any
 	if err := json.Unmarshal([]byte(retried.ReqBody), &gotReq); err != nil {
@@ -233,6 +237,9 @@ func TestRetryMasksAuditBodiesAndParams(t *testing.T) {
 	}
 	if gotResp["token"] != "***" || gotResp["ok"] != true {
 		t.Fatalf("retried audit resp body not masked: %v", gotResp)
+	}
+	if values := retried.ReqParams["token"]; len(values) != 1 || values[0] != "***" {
+		t.Fatalf("retried audit params not masked: %v", retried.ReqParams)
 	}
 	if values := retried.ReqParams["page"]; len(values) != 1 || values[0] != "2" {
 		t.Fatalf("non-sensitive param changed: %v", retried.ReqParams)

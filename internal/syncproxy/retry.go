@@ -16,8 +16,8 @@ import (
 )
 
 // ErrMaskedRecordRetryRefused is returned when a historical audit record
-// carries audit-masked "***" placeholders (in headers or a masked JSON body
-// field) and therefore cannot be replayed safely: forwarding the placeholder
+// carries audit-masked "***" placeholders (in headers, query parameters or a
+// masked JSON body field) and therefore cannot be replayed safely: forwarding the placeholder
 // would corrupt upstream data, and the original value is not recoverable from
 // the audit record.
 var ErrMaskedRecordRetryRefused = errors.New("record contains masked fields and cannot be retried")
@@ -52,7 +52,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	call := &esb.CallLog{
 		RequestID: requestID, SystemCode: system.SystemCode, ServiceID: old.ServiceID,
 		SrcPath: old.SrcPath, TargetURL: target, HTTPMethod: strings.ToUpper(old.HTTPMethod),
-		ReqHeaders: cloneHeaders(old.ReqHeaders), ReqParams: cloneValues(old.ReqParams),
+		ReqHeaders: cloneHeaders(old.ReqHeaders), ReqParams: maskRetryParams(old.ReqParams, h.cfg.AuditMaskFields),
 		RetryOfRequestID: old.RequestID, AttemptNo: old.AttemptNo + 1,
 		ESBStatus: "UPSTREAM_ERROR", CreatedAt: time.Now().UnixMilli(),
 	}
@@ -178,6 +178,13 @@ func (h *Handler) recordContainsMaskedData(old *esb.CallLog) bool {
 			return true
 		}
 	}
+	for _, values := range old.ReqParams {
+		for _, value := range values {
+			if value == auditMaskValue {
+				return true
+			}
+		}
+	}
 	body, err := decodeBody(old.ReqBody)
 	if err != nil || len(body) == 0 {
 		return false
@@ -229,6 +236,20 @@ func jsonValueHasMaskedField(value any, fields []string) bool {
 		}
 	}
 	return false
+}
+
+// maskRetryParams masks query parameter values whose names match the audit
+// mask field list before they are stored in the retry audit record.
+func maskRetryParams(values map[string][]string, fields []string) map[string][]string {
+	masked := make(map[string][]string, len(values))
+	for name, items := range values {
+		if matchesAuditMaskField(name, fields) {
+			masked[name] = []string{auditMaskValue}
+			continue
+		}
+		masked[name] = append([]string(nil), items...)
+	}
+	return masked
 }
 
 func retryHeaderValue(headers map[string]string, name string) string {
