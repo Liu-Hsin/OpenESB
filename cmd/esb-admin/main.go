@@ -109,6 +109,44 @@ func ensureBootstrapAccount(ctx context.Context, repo esb.AccountRepo, logger *s
 	return nil
 }
 
+// sessionPurgeInterval is how often expired login sessions are removed from
+// the configuration database.
+const sessionPurgeInterval = time.Hour
+
+// sessionPurger is the subset of esb.AccountRepo required for periodic
+// session cleanup.
+type sessionPurger interface {
+	PurgeExpiredSessions(ctx context.Context, now int64) error
+}
+
+// runSessionPurger removes expired sessions once immediately and then on
+// every interval tick until ctx is cancelled. It is meant to run in a
+// background goroutine so sys_account_session does not grow without bound.
+func runSessionPurger(ctx context.Context, repo sessionPurger, interval time.Duration, logger *slog.Logger) {
+	if repo == nil || interval <= 0 {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	purge := func() {
+		if err := repo.PurgeExpiredSessions(ctx, time.Now().UnixMilli()); err != nil && ctx.Err() == nil {
+			logger.Warn("purge expired sessions failed", "error", err)
+		}
+	}
+	purge()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			purge()
+		}
+	}
+}
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	cfg := loadConfig()
@@ -154,6 +192,7 @@ func main() {
 		logger.Error("esb-admin could not prepare the administrator account", "error", err)
 		os.Exit(1)
 	}
+	go runSessionPurger(ctx, cfgRepo, sessionPurgeInterval, logger)
 
 	accounts, err := cfgRepo.ListAccounts(ctx)
 	if err != nil {
@@ -173,13 +212,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	server := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		IdleTimeout:       90 * time.Second,
-	}
+	server := newAdminServer(cfg.Addr, handler)
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -195,6 +228,22 @@ func main() {
 	if err := listenAndServe(server, tlsCfg, logger, "esb-admin"); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("esb-admin stopped", "error", err)
 		os.Exit(1)
+	}
+}
+
+// adminWriteTimeout bounds how long a response may take to be written. It
+// deliberately exceeds the 30s HTTPRetryer client timeout so a slow proxy
+// retry can still produce a complete response before the connection is cut.
+const adminWriteTimeout = 60 * time.Second
+
+func newAdminServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      adminWriteTimeout,
+		IdleTimeout:       90 * time.Second,
 	}
 }
 

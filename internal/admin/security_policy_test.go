@@ -100,14 +100,18 @@ func TestCheckSecurityDetectsAllWeaknesses(t *testing.T) {
 		t.Errorf("expected 3 weak key findings (legacy + 2 kids), got %d", checks["weak_credential_key"])
 	}
 
-	// Open mode requires no shared token and no account repository.
+	// Without a shared token and without accounts there is no way to sign
+	// in; the old "open mode" no longer exists.
 	cfg.AdminToken = ""
-	if checks := findingChecks(CheckSecurity(cfg)); checks["open_mode"] == 0 {
-		t.Errorf("open mode was not detected: %+v", checks)
+	if checks := findingChecks(CheckSecurity(cfg)); checks["no_admin_credentials"] == 0 {
+		t.Errorf("missing administrator credentials were not detected: %+v", checks)
+	}
+	if checks := findingChecks(CheckSecurity(cfg)); checks["open_mode"] != 0 {
+		t.Errorf("stale open_mode finding was reported: %+v", checks)
 	}
 	cfg.HasAccountRepo = true
-	if checks := findingChecks(CheckSecurity(cfg)); checks["open_mode"] != 0 {
-		t.Errorf("open mode falsely reported with account repository: %+v", checks)
+	if checks := findingChecks(CheckSecurity(cfg)); checks["no_admin_credentials"] != 0 {
+		t.Errorf("no_admin_credentials falsely reported with account repository: %+v", checks)
 	}
 }
 
@@ -202,5 +206,41 @@ func TestApplySecurityPolicyFromEnv(t *testing.T) {
 	t.Setenv(SecurityPolicyEnv, "bogus")
 	if err := ApplySecurityPolicy(slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), cfg); err == nil {
 		t.Fatal("invalid policy env accepted")
+	}
+}
+
+func TestValidatePasswordStrength(t *testing.T) {
+	for _, secret := range []string{
+		"V7!quartz-ridge-2026",
+		"ab12CD34ef56",
+		strings.Repeat("密", 12),
+		strings.Repeat("x", 1024),
+	} {
+		if err := ValidatePasswordStrength(secret); err != nil {
+			t.Errorf("strong password %q rejected: %v", secret, err)
+		}
+	}
+	weak := []string{
+		"",
+		"short",
+		"12345678901",
+		"password123",
+		"P@ssw0rd",
+		"qwerty123456",
+		"  password123  ",
+		strings.Repeat("x", 1025),
+	}
+	for _, secret := range weak {
+		if err := ValidatePasswordStrength(secret); err == nil {
+			t.Errorf("weak password %q was accepted", secret)
+		}
+	}
+}
+
+func TestCheckSecurityFlagsOverlongAdminPassword(t *testing.T) {
+	cfg := secureConfig(t)
+	cfg.AdminPassword = strings.Repeat("x", 1025)
+	if checks := findingChecks(CheckSecurity(cfg)); checks["weak_admin_password"] == 0 {
+		t.Errorf("overlong admin password was not flagged: %+v", checks)
 	}
 }

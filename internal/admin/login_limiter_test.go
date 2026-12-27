@@ -179,6 +179,10 @@ func TestLoginLimiterLRUBoundAndExpiryCleanup(t *testing.T) {
 	limiter := newLoginLimiter(loginLimiterConfig{
 		MaxFailures: 5,
 		Window:      20 * time.Millisecond,
+		// Keep the second-line aggregate caps out of the way so this test
+		// isolates the LRU bound of the per-key entries.
+		UsernameMaxFailures: 1 << 30,
+		PerIPMaxFailures:    1 << 30,
 	})
 	for i := 0; i < loginLimiterCapacity+50; i++ {
 		limiter.recordFailure("192.0.2.1", fmt.Sprintf("user-%d", i))
@@ -209,5 +213,146 @@ func TestParseTrustedProxiesRejectsInvalidCIDR(t *testing.T) {
 	proxies, err := parseTrustedProxies("10.0.0.0/8, , 192.0.2.1")
 	if err != nil || len(proxies) != 2 {
 		t.Fatalf("parseTrustedProxies = %v, %v", proxies, err)
+	}
+}
+
+func TestLoginLimiterFromEnvDefaultsToLoopbackTrustedProxies(t *testing.T) {
+	clientIPFor := func(limiter *loginLimiter, remoteAddr, xff string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+		req.RemoteAddr = remoteAddr
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		return limiter.clientIP(req)
+	}
+
+	// Unset/empty ESB_TRUSTED_PROXIES trusts loopback proxies only, so the
+	// esb-web reverse proxy's X-Forwarded-For is honored out of the box.
+	t.Setenv(TrustedProxiesEnv, "")
+	limiter := loginLimiterFromEnv()
+	for _, tc := range []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		want       string
+	}{
+		{"ipv4 loopback proxy", "127.0.0.1:9000", "203.0.113.7", "203.0.113.7"},
+		{"ipv6 loopback proxy", "[::1]:9000", "203.0.113.8", "203.0.113.8"},
+		{"remote peer cannot spoof xff", "198.51.100.4:9000", "203.0.113.9", "198.51.100.4"},
+	} {
+		if got := clientIPFor(limiter, tc.remoteAddr, tc.xff); got != tc.want {
+			t.Errorf("%s: clientIP = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// "none" explicitly disables proxy trust, including loopback.
+	t.Setenv(TrustedProxiesEnv, "none")
+	limiter = loginLimiterFromEnv()
+	if got := clientIPFor(limiter, "127.0.0.1:9000", "203.0.113.7"); got != "127.0.0.1" {
+		t.Errorf("disabled trust: clientIP = %q, want 127.0.0.1", got)
+	}
+
+	// An explicit proxy list replaces the loopback default.
+	t.Setenv(TrustedProxiesEnv, "10.0.0.0/8")
+	limiter = loginLimiterFromEnv()
+	if got := clientIPFor(limiter, "127.0.0.1:9000", "203.0.113.7"); got != "127.0.0.1" {
+		t.Errorf("explicit list still trusted loopback: clientIP = %q", got)
+	}
+	if got := clientIPFor(limiter, "10.0.0.5:9000", "203.0.113.10"); got != "203.0.113.10" {
+		t.Errorf("explicit list did not trust 10.0.0.0/8: clientIP = %q", got)
+	}
+
+	// Invalid env values fall back to the loopback default instead of
+	// silently trusting nothing.
+	t.Setenv(TrustedProxiesEnv, "not-a-cidr")
+	limiter = loginLimiterFromEnv()
+	if got := clientIPFor(limiter, "127.0.0.1:9000", "203.0.113.7"); got != "203.0.113.7" {
+		t.Errorf("invalid env fallback: clientIP = %q, want 203.0.113.7", got)
+	}
+}
+
+func TestLoginLimiterDefaultLoopbackTrustIsolatesReverseProxyClients(t *testing.T) {
+	t.Setenv(LoginMaxFailuresEnv, "2")
+	t.Setenv(LoginWindowSecEnv, "60")
+	t.Setenv(TrustedProxiesEnv, "")
+
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "alice", "correct-secret", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+
+	// One browser client behind the loopback esb-web proxy exhausts its bucket.
+	for i := 0; i < 2; i++ {
+		rec := loginAttemptRequest(handler, "127.0.0.1:9000", "alice", "wrong", "203.0.113.1")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status=%d", i, rec.Code)
+		}
+	}
+	assertTooManyAttempts(t, loginAttemptRequest(handler, "127.0.0.1:9000", "alice", "correct-secret", "203.0.113.1"))
+
+	// A different browser behind the same loopback proxy keeps its own
+	// (client IP, username) bucket and can still sign in.
+	rec := loginAttemptRequest(handler, "127.0.0.1:9000", "alice", "correct-secret", "203.0.113.2")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second reverse-proxied client was blocked: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLoginLimiterGlobalUsernameCapBlocksDistributedSpray(t *testing.T) {
+	limiter := newLoginLimiter(loginLimiterConfig{MaxFailures: 5, Window: time.Minute})
+
+	// 4 IPs * 5 failures each = 20 failures for the same username.
+	for i := 0; i < 4; i++ {
+		ip := fmt.Sprintf("192.0.2.%d", i+1)
+		for j := 0; j < 5; j++ {
+			limiter.recordFailure(ip, "alice")
+		}
+	}
+
+	// A brand-new IP is blocked by the cross-IP username budget even though
+	// its own (IP, username) counter is zero.
+	blocked, retryAfter := limiter.blocked("198.51.100.200", "alice")
+	if !blocked {
+		t.Fatal("distributed username spraying was not blocked")
+	}
+	if retryAfter < 1 || retryAfter > defaultLoginWindowSec {
+		t.Fatalf("Retry-After = %d, want 1..%d", retryAfter, defaultLoginWindowSec)
+	}
+	if blocked, _ := limiter.blocked("198.51.100.200", "bob"); blocked {
+		t.Fatal("global username cap leaked to another username")
+	}
+
+	// A successful sign-in by the legitimate owner clears the username budget.
+	limiter.recordSuccess("198.51.100.201", "alice")
+	if blocked, _ := limiter.blocked("198.51.100.200", "alice"); blocked {
+		t.Fatal("successful sign-in did not clear the username budget")
+	}
+}
+
+func TestLoginLimiterPerIPCapBlocksUsernameRotation(t *testing.T) {
+	limiter := newLoginLimiter(loginLimiterConfig{
+		MaxFailures:         5,
+		Window:              time.Minute,
+		UsernameMaxFailures: 100,
+	})
+
+	// 50 failures from one IP spread over 50 distinct usernames.
+	for i := 0; i < defaultPerIPMaxFailures; i++ {
+		limiter.recordFailure("192.0.2.50", fmt.Sprintf("user-%d", i))
+	}
+	blocked, retryAfter := limiter.blocked("192.0.2.50", "fresh-user")
+	if !blocked {
+		t.Fatal("per-IP failure cap was not enforced for a fresh username")
+	}
+	if retryAfter < 1 || retryAfter > defaultLoginWindowSec {
+		t.Fatalf("Retry-After = %d, want 1..%d", retryAfter, defaultLoginWindowSec)
+	}
+	if blocked, _ := limiter.blocked("192.0.2.51", "fresh-user"); blocked {
+		t.Fatal("per-IP cap leaked to another IP")
+	}
+	limiter.mu.Lock()
+	count := limiter.order.Len()
+	limiter.mu.Unlock()
+	if count > loginLimiterCapacity {
+		t.Fatalf("limiter entries = %d, exceeds capacity %d", count, loginLimiterCapacity)
 	}
 }
