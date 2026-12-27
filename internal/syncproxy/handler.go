@@ -196,13 +196,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusNotFound, "ESB_40401", "service method is invalid")
 		return
 	}
-	if allowed, wait := h.limiter.allow(system.SystemCode+"/"+serviceID, time.Now()); !allowed {
+	breakerKey := tenantKey(system.SystemCode, serviceID)
+	if allowed, wait := h.limiter.allow(breakerKey, time.Now()); !allowed {
 		base.ErrorMsg = "rate limit exceeded"
 		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(wait), 10))
 		reject(http.StatusTooManyRequests, "ESB_42901", base.ErrorMsg)
 		return
 	}
-	if !h.breakers.allow(serviceID) {
+	if !h.breakers.allow(breakerKey) {
 		base.ErrorMsg = "upstream circuit open"
 		reject(http.StatusServiceUnavailable, "ESB_50301", base.ErrorMsg)
 		return
@@ -225,7 +226,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	breakerRecord := false
 	defer func() {
 		if breakerRecord {
-			h.breakers.record(serviceID, breakerOutcome)
+			h.breakers.record(breakerKey, breakerOutcome)
 		}
 	}()
 	breakerRecord = true

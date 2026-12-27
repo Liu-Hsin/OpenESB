@@ -6,8 +6,15 @@ import (
 	"github.com/openesb/forwardmq/internal/retry"
 )
 
-// serviceBreakers keeps one circuit breaker per service_id by reusing the
-// exported retry.CircuitBreaker state machine. It is inert unless enabled.
+// tenantKey scopes per-service state to its owning system because a
+// service_id is only unique within a system.
+func tenantKey(systemCode, serviceID string) string {
+	return systemCode + "/" + serviceID
+}
+
+// serviceBreakers keeps one circuit breaker per (system_code, service_id)
+// by reusing the exported retry.CircuitBreaker state machine. It is inert
+// unless enabled.
 type serviceBreakers struct {
 	mu       sync.RWMutex
 	enabled  bool
@@ -23,35 +30,35 @@ func newServiceBreakers(cfg HandlerConfig) *serviceBreakers {
 	}
 }
 
-func (b *serviceBreakers) get(service string) *retry.CircuitBreaker {
-	if b == nil || !b.enabled || service == "" {
+func (b *serviceBreakers) get(key string) *retry.CircuitBreaker {
+	if b == nil || !b.enabled || key == "" {
 		return nil
 	}
 	b.mu.RLock()
-	breaker := b.breakers[service]
+	breaker := b.breakers[key]
 	b.mu.RUnlock()
 	if breaker != nil {
 		return breaker
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if breaker = b.breakers[service]; breaker == nil {
+	if breaker = b.breakers[key]; breaker == nil {
 		breaker = retry.NewCircuitBreaker(b.cfg)
-		b.breakers[service] = breaker
+		b.breakers[key] = breaker
 	}
 	return breaker
 }
 
-func (b *serviceBreakers) allow(service string) bool {
-	breaker := b.get(service)
+func (b *serviceBreakers) allow(key string) bool {
+	breaker := b.get(key)
 	if breaker == nil {
 		return true
 	}
 	return breaker.Allow()
 }
 
-func (b *serviceBreakers) record(service string, success bool) {
-	breaker := b.get(service)
+func (b *serviceBreakers) record(key string, success bool) {
+	breaker := b.get(key)
 	if breaker == nil {
 		return
 	}
