@@ -20,7 +20,8 @@ type SQLiteConfig struct {
 }
 
 type SQLiteStore struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
 }
 
 var _ esb.ConfigRepo = (*SQLiteStore)(nil)
@@ -49,7 +50,7 @@ func NewSQLite(cfg SQLiteConfig) (*SQLiteStore, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	store := &SQLiteStore{db: db}
+	store := &SQLiteStore{db: db, path: path}
 	if err := store.initialize(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -104,11 +105,31 @@ CREATE TABLE IF NOT EXISTS sys_system (
 	if !legacy {
 		return nil
 	}
+	backup, err := s.backupBeforeMigration(ctx)
+	if err != nil {
+		return fmt.Errorf("backup SQLite config before system schema migration: %w", err)
+	}
 	if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 		return fmt.Errorf("disable foreign keys for system migration: %w", err)
 	}
-	defer func() { _, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON") }()
+	restoreFK := true
+	defer func() {
+		if restoreFK {
+			_, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
+		}
+	}()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin system config migration: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 	statements := []string{
+		`DROP TABLE IF EXISTS sys_system_migrated`,
 		`CREATE TABLE sys_system_migrated (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			system_code TEXT NOT NULL UNIQUE,
@@ -125,11 +146,52 @@ CREATE TABLE IF NOT EXISTS sys_system (
 		`ALTER TABLE sys_system_migrated RENAME TO sys_system`,
 	}
 	for _, statement := range statements {
-		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			if backup != "" {
+				return fmt.Errorf("migrate system config schema (backup at %s): %w", backup, err)
+			}
 			return fmt.Errorf("migrate system config schema: %w", err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit system config migration: %w", err)
+	}
+	committed = true
+	if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+		return fmt.Errorf("restore foreign keys after system migration: %w", err)
+	}
+	restoreFK = false
 	return s.verifyForeignKeys(ctx)
+}
+
+// backupBeforeMigration writes a consistent copy of the on-disk database with
+// VACUUM INTO before a destructive schema migration. In-memory and URI
+// databases are skipped. An existing backup file is never overwritten; a
+// timestamped name is used instead.
+func (s *SQLiteStore) backupBeforeMigration(ctx context.Context) (string, error) {
+	if s.path == "" || s.path == ":memory:" || strings.HasPrefix(s.path, "file:") {
+		return "", nil
+	}
+	abs, err := filepath.Abs(s.path)
+	if err != nil {
+		return "", fmt.Errorf("resolve SQLite path: %w", err)
+	}
+	backup := abs + ".pre-migration.bak"
+	if _, err := os.Stat(backup); err == nil {
+		stamp := time.Now().UTC().Format("20060102T150405.000000000")
+		backup = abs + ".pre-migration-" + stamp + ".bak"
+		for suffix := 1; ; suffix++ {
+			if _, err := os.Stat(backup); err != nil {
+				break
+			}
+			backup = fmt.Sprintf("%s.pre-migration-%s-%d.bak", abs, stamp, suffix)
+		}
+	}
+	quoted := "'" + strings.ReplaceAll(backup, "'", "''") + "'"
+	if _, err := s.db.ExecContext(ctx, "VACUUM INTO "+quoted); err != nil {
+		return "", err
+	}
+	return backup, nil
 }
 
 // ensureServiceSchema creates the service table and adds columns that older
