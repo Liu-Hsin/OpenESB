@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -251,7 +252,8 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusCreated, newAccountPayload(*account))
 	case r.Method == http.MethodPut && !isCollection:
-		if _, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite); !allowed {
+		caller, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite)
+		if !allowed {
 			return
 		}
 		if id < 1 {
@@ -274,6 +276,23 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		account.ID = id
+		if caller != nil && caller.account != nil && caller.account.ID == existing.ID &&
+			(!account.Enabled || account.Role != esb.RoleAdmin) {
+			writeError(w, http.StatusConflict, "SELF_ACCOUNT", "cannot disable or demote the account used by the current session")
+			return
+		}
+		if existing.Enabled && existing.Role == esb.RoleAdmin &&
+			(!account.Enabled || account.Role != esb.RoleAdmin) {
+			otherAdmin, err := h.hasOtherEnabledAdmin(r.Context(), existing.ID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "INTERNAL", "could not verify administrator accounts")
+				return
+			}
+			if !otherAdmin {
+				writeError(w, http.StatusConflict, "LAST_ADMIN", "at least one enabled administrator account must remain")
+				return
+			}
+		}
 		if err := h.accountRepo.UpdateAccount(r.Context(), account); err != nil {
 			mapRepoError(w, err)
 			return
@@ -286,12 +305,33 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, newAccountPayload(*account))
 	case r.Method == http.MethodDelete && !isCollection:
-		if _, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite); !allowed {
+		caller, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite)
+		if !allowed {
 			return
 		}
 		if id < 1 {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid account id")
 			return
+		}
+		existing, err := h.accountRepo.GetAccountByID(r.Context(), id)
+		if err != nil {
+			mapRepoError(w, err)
+			return
+		}
+		if caller != nil && caller.account != nil && caller.account.ID == existing.ID {
+			writeError(w, http.StatusConflict, "SELF_ACCOUNT", "cannot delete the account used by the current session")
+			return
+		}
+		if existing.Enabled && existing.Role == esb.RoleAdmin {
+			otherAdmin, err := h.hasOtherEnabledAdmin(r.Context(), existing.ID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "INTERNAL", "could not verify administrator accounts")
+				return
+			}
+			if !otherAdmin {
+				writeError(w, http.StatusConflict, "LAST_ADMIN", "at least one enabled administrator account must remain")
+				return
+			}
 		}
 		if err := h.accountRepo.DeleteAccount(r.Context(), id); err != nil {
 			mapRepoError(w, err)
@@ -301,6 +341,21 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
 	}
+}
+
+// hasOtherEnabledAdmin reports whether an enabled administrator other than
+// excludeID exists. It is the invariant behind the LAST_ADMIN guard.
+func (h *handler) hasOtherEnabledAdmin(ctx context.Context, excludeID int64) (bool, error) {
+	accounts, err := h.accountRepo.ListAccounts(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, item := range accounts {
+		if item.ID != excludeID && item.Enabled && item.Role == esb.RoleAdmin {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // buildAccount converts an administrative payload into a persistable

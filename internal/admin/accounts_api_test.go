@@ -590,3 +590,151 @@ func TestAccountCreationDefaultsEnabledWhenOmitted(t *testing.T) {
 		t.Fatalf("omitting enabled on create disabled the account: %+v", payload)
 	}
 }
+
+func accountWriteRequest(t *testing.T, handler http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var request *http.Request
+	if body == "" {
+		request = httptest.NewRequest(method, path, nil)
+	} else {
+		request = httptest.NewRequest(method, path, strings.NewReader(body))
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	return response
+}
+
+func assertErrorCode(t *testing.T, response *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	if response.Code != status {
+		t.Fatalf("status=%d body=%s, want %d %s", response.Code, response.Body.String(), status, code)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["code"] != code {
+		t.Fatalf("code=%q, want %q (body=%s)", payload["code"], code, response.Body.String())
+	}
+}
+
+func TestLastAdminProtectedFromDelete(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "disabled-admin", "secret-pw", esb.RoleAdmin, false)
+	handler := NewHandlerWithAccounts(AdminConfig{APIToken: "shared", StrictSSRF: true},
+		&mockConfigRepo{}, &mockAuditRepo{}, repo, &mockRetryer{})
+
+	// A static-token caller has no account, so only the LAST_ADMIN rule
+	// applies; a disabled admin does not satisfy the invariant.
+	response := accountWriteRequest(t, handler, http.MethodDelete, "/api/accounts/1", "shared", "")
+	assertErrorCode(t, response, http.StatusConflict, "LAST_ADMIN")
+
+	root, err := repo.GetAccountByID(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !root.Enabled || root.Role != esb.RoleAdmin {
+		t.Fatalf("last admin was modified: %+v", root)
+	}
+
+	// Once a second enabled admin exists the same delete succeeds.
+	repo.seedAccount(t, "second-admin", "secret-pw", esb.RoleAdmin, true)
+	response = accountWriteRequest(t, handler, http.MethodDelete, "/api/accounts/1", "shared", "")
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("delete with backup admin status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestLastAdminProtectedFromDisableAndDemotion(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	handler := NewHandlerWithAccounts(AdminConfig{APIToken: "shared", StrictSSRF: true},
+		&mockConfigRepo{}, &mockAuditRepo{}, repo, &mockRetryer{})
+
+	disable := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/1", "shared",
+		`{"username":"root","display_name":"Root","role":"admin","enabled":false}`)
+	assertErrorCode(t, disable, http.StatusConflict, "LAST_ADMIN")
+
+	demote := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/1", "shared",
+		`{"username":"root","display_name":"Root","role":"operator","enabled":true}`)
+	assertErrorCode(t, demote, http.StatusConflict, "LAST_ADMIN")
+
+	root, err := repo.GetAccountByID(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !root.Enabled || root.Role != esb.RoleAdmin {
+		t.Fatalf("last admin was disabled or demoted: %+v", root)
+	}
+
+	// With a second enabled admin either operation is allowed.
+	repo.seedAccount(t, "backup", "secret-pw", esb.RoleAdmin, true)
+	demoteOK := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/1", "shared",
+		`{"username":"root","display_name":"Root","role":"operator","enabled":true}`)
+	if demoteOK.Code != http.StatusOK {
+		t.Fatalf("demote with backup admin status=%d body=%s", demoteOK.Code, demoteOK.Body.String())
+	}
+}
+
+func TestSelfAccountCannotBeDeletedDisabledOrDemoted(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "backup", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+	token := login(t, handler, "root", "secret-pw")
+
+	del := accountWriteRequest(t, handler, http.MethodDelete, "/api/accounts/1", token, "")
+	assertErrorCode(t, del, http.StatusConflict, "SELF_ACCOUNT")
+
+	disable := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/1", token,
+		`{"username":"root","display_name":"Root","role":"admin","enabled":false}`)
+	assertErrorCode(t, disable, http.StatusConflict, "SELF_ACCOUNT")
+
+	demote := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/1", token,
+		`{"username":"root","display_name":"Root","role":"viewer","enabled":true}`)
+	assertErrorCode(t, demote, http.StatusConflict, "SELF_ACCOUNT")
+
+	// Cosmetic edits to the caller's own account remain allowed.
+	rename := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/1", token,
+		`{"username":"root","display_name":"Root Renamed","role":"admin"}`)
+	if rename.Code != http.StatusOK {
+		t.Fatalf("rename self status=%d body=%s", rename.Code, rename.Body.String())
+	}
+	root, err := repo.GetAccountByID(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !root.Enabled || root.Role != esb.RoleAdmin || root.DisplayName != "Root Renamed" {
+		t.Fatalf("self account changed unexpectedly: %+v", root)
+	}
+}
+
+func TestAdminCanDemoteAndDisableOtherAdmins(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "bob", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "carol", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+	rootToken := login(t, handler, "root", "secret-pw")
+	bobToken := login(t, handler, "bob", "secret-pw")
+
+	demote := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/3", rootToken,
+		`{"username":"carol","display_name":"Carol","role":"operator","enabled":true}`)
+	if demote.Code != http.StatusOK {
+		t.Fatalf("demote other admin status=%d body=%s", demote.Code, demote.Body.String())
+	}
+
+	disable := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/2", rootToken,
+		`{"username":"bob","display_name":"Bob","role":"admin","enabled":false}`)
+	if disable.Code != http.StatusOK {
+		t.Fatalf("disable other admin status=%d body=%s", disable.Code, disable.Body.String())
+	}
+
+	// The disabled admin's session is revoked.
+	session := accountWriteRequest(t, handler, http.MethodGet, "/api/auth/session", bobToken, "")
+	if session.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled admin session survived: %d", session.Code)
+	}
+}
