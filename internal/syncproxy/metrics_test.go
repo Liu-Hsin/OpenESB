@@ -43,3 +43,34 @@ func TestWritePrometheusEmitsDeterministicEscapedMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestWritePrometheusEmitsDedupFallbackTotalWhenSourceSet(t *testing.T) {
+	t.Cleanup(func() { SetDedupFallbackSource(nil) })
+
+	SetDedupFallbackSource(func() int64 { return 0 })
+	var out bytes.Buffer
+	if err := WritePrometheus(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "# TYPE esb_dedup_fallback_total counter\nesb_dedup_fallback_total 0\n") {
+		t.Fatalf("metrics output missing zero dedup fallback counter:\n%s", out.String())
+	}
+
+	SetDedupFallbackSource(func() int64 { return 7 })
+	out.Reset()
+	if err := WritePrometheus(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "esb_dedup_fallback_total 7\n") {
+		t.Fatalf("metrics output missing dedup fallback counter:\n%s", out.String())
+	}
+
+	SetDedupFallbackSource(nil)
+	out.Reset()
+	if err := WritePrometheus(&out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "esb_dedup_fallback_total") {
+		t.Fatalf("unset source must not emit dedup fallback counter:\n%s", out.String())
+	}
+}

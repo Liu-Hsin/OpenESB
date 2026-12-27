@@ -12,14 +12,15 @@ import (
 )
 
 var (
-	metricOnce    sync.Once
-	metricMu      sync.Mutex
-	forwardCount  *expvar.Map
-	forwardTime   *expvar.Map
-	rejectCount   *expvar.Map
-	auditErrors   *expvar.Int
-	retryCount    *expvar.Int
-	auditDisabled *expvar.Int
+	metricOnce          sync.Once
+	metricMu            sync.Mutex
+	forwardCount        *expvar.Map
+	forwardTime         *expvar.Map
+	rejectCount         *expvar.Map
+	auditErrors         *expvar.Int
+	retryCount          *expvar.Int
+	auditDisabled       *expvar.Int
+	dedupFallbackSource func() int64
 )
 
 func initMetrics() {
@@ -52,6 +53,18 @@ func AuditDisabled() bool {
 	metricMu.Lock()
 	defer metricMu.Unlock()
 	return auditDisabled.Value() != 0
+}
+
+// SetDedupFallbackSource registers a provider for the number of shared dedup
+// lookups that failed open, surfaced as esb_dedup_fallback_total in
+// WritePrometheus. Passing nil stops emitting the metric. The provider is
+// called while metrics are written, so it must not call back into the metric
+// helpers of this package.
+func SetDedupFallbackSource(fn func() int64) {
+	initMetrics()
+	metricMu.Lock()
+	defer metricMu.Unlock()
+	dedupFallbackSource = fn
 }
 
 func metricMap(name string) *expvar.Map {
@@ -217,8 +230,18 @@ func WritePrometheus(w io.Writer) error {
 	if _, err := fmt.Fprintln(w, "# TYPE esb_audit_disabled gauge"); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(w, "esb_audit_disabled %d\n", auditDisabled.Value())
-	return err
+	if _, err := fmt.Fprintf(w, "esb_audit_disabled %d\n", auditDisabled.Value()); err != nil {
+		return err
+	}
+	if dedupFallbackSource != nil {
+		if _, err := fmt.Fprintln(w, "# TYPE esb_dedup_fallback_total counter"); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "esb_dedup_fallback_total %d\n", dedupFallbackSource()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func snapshotCounters(metric *expvar.Map) map[string]int64 {

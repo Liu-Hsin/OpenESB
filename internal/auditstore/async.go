@@ -19,11 +19,17 @@ type AsyncConfig struct {
 	QueueSize          int
 	BatchSize          int
 	FlushInterval      time.Duration
-	DedupTTL           time.Duration
-	DedupCap           int
 	DedupLookupTimeout time.Duration
 	Workers            int
+	ClaimReapInterval  time.Duration
+	ClaimStaleAfter    time.Duration
 }
+
+const (
+	defaultClaimReapInterval = time.Minute
+	defaultClaimStaleAfter   = 15 * time.Minute
+	claimReapTimeout         = 5 * time.Second
+)
 
 func (c AsyncConfig) withDefaults() AsyncConfig {
 	if c.QueueSize <= 0 {
@@ -35,17 +41,17 @@ func (c AsyncConfig) withDefaults() AsyncConfig {
 	if c.FlushInterval <= 0 {
 		c.FlushInterval = 200 * time.Millisecond
 	}
-	if c.DedupTTL <= 0 {
-		c.DedupTTL = 24 * time.Hour
-	}
-	if c.DedupCap <= 0 {
-		c.DedupCap = 200000
-	}
 	if c.DedupLookupTimeout <= 0 {
 		c.DedupLookupTimeout = 200 * time.Millisecond
 	}
 	if c.Workers <= 0 {
 		c.Workers = 2
+	}
+	if c.ClaimReapInterval <= 0 {
+		c.ClaimReapInterval = defaultClaimReapInterval
+	}
+	if c.ClaimStaleAfter <= 0 {
+		c.ClaimStaleAfter = defaultClaimStaleAfter
 	}
 	return c
 }
@@ -56,23 +62,29 @@ type AsyncStore struct {
 	cfg           AsyncConfig
 	mysql         *MySQLStore
 	ch            chan *esb.CallLog
-	dedupMu       sync.RWMutex
-	dedup         map[string]time.Time
 	dedupLookup   func(context.Context, string) (bool, error)
 	dedupFallback atomic.Int64
 	dropped       atomic.Int64
 	written       atomic.Int64
 	failed        atomic.Int64
 	windowMu      sync.Mutex
-	window        []failureTick
+	buckets       [failureBucketCount]failureBucket
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	once          sync.Once
 }
 
-type failureTick struct {
-	at time.Time
-	n  int64
+const (
+	// failureBucketCount fixed-width buckets cover failureBucketSpan, matching
+	// syncproxy's 60s readiness window. Recording touches one bucket and
+	// querying scans the fixed ring, so neither is O(number of failures).
+	failureBucketCount = 60
+	failureBucketWidth = time.Second
+)
+
+type failureBucket struct {
+	start time.Time
+	n     int64
 }
 
 var (
@@ -98,14 +110,56 @@ func NewAsync(cfg AsyncConfig) (*AsyncStore, error) {
 		cfg:    cfg,
 		mysql:  &MySQLStore{db: db},
 		ch:     make(chan *esb.CallLog, cfg.QueueSize),
-		dedup:  make(map[string]time.Time),
 		cancel: cancel,
 	}
 	for i := 0; i < cfg.Workers; i++ {
 		s.wg.Add(1)
 		go s.worker(ctx)
 	}
+	s.wg.Add(1)
+	go s.reapClaimsLoop(ctx)
 	return s, nil
+}
+
+// reapClaimsLoop periodically deletes stale CLAIMED rows so a process that
+// crashed between ClaimRequest and Complete/Release cannot lock a
+// (system_code, request_id) pair forever. It stops when the store ctx is
+// canceled and is tracked by s.wg so Close waits for it.
+func (s *AsyncStore) reapClaimsLoop(ctx context.Context) {
+	defer s.wg.Done()
+	interval := s.cfg.ClaimReapInterval
+	if interval <= 0 {
+		interval = defaultClaimReapInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.reapStaleClaims(ctx)
+		}
+	}
+}
+
+// reapStaleClaims deletes CLAIMED rows older than ClaimStaleAfter and returns
+// the number removed. Reaper errors are not fatal: the next tick retries.
+func (s *AsyncStore) reapStaleClaims(ctx context.Context) int64 {
+	if s.mysql == nil || s.mysql.db == nil {
+		return 0
+	}
+	staleAfter := s.cfg.ClaimStaleAfter
+	if staleAfter <= 0 {
+		staleAfter = defaultClaimStaleAfter
+	}
+	reapCtx, cancel := context.WithTimeout(ctx, claimReapTimeout)
+	defer cancel()
+	removed, err := s.mysql.ReapStaleClaims(reapCtx, time.Now().Add(-staleAfter).UnixMilli())
+	if err != nil {
+		return 0
+	}
+	return removed
 }
 
 func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error) {
@@ -115,9 +169,6 @@ func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error)
 	copyCall := *call
 	select {
 	case s.ch <- &copyCall:
-		if call.ESBStatus == "OK" && call.RequestID != "" {
-			s.remember(call.RequestID)
-		}
 		return 0, nil
 	default:
 		// Drop silently and count: logging per request would turn a MySQL outage
@@ -128,41 +179,17 @@ func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error)
 	}
 }
 
-func (s *AsyncStore) remember(requestID string) {
-	now := time.Now()
-	s.dedupMu.Lock()
-	defer s.dedupMu.Unlock()
-	if len(s.dedup) >= s.cfg.DedupCap {
-		for id, seen := range s.dedup {
-			if now.Sub(seen) > s.cfg.DedupTTL {
-				delete(s.dedup, id)
-			}
-		}
-		if len(s.dedup) >= s.cfg.DedupCap {
-			delete(s.dedup, requestID)
-		}
-	}
-	s.dedup[requestID] = now
-}
-
-// ExistsSuccessfulRequest checks the local TTL cache first, then falls back to
-// MySQL so multiple proxy replicas share replay protection. Any MySQL error or
-// timeout fails open: a missing audit database must never block forwarding.
+// ExistsSuccessfulRequest delegates to the shared MySQL lookup so multiple
+// proxy replicas share replay protection. Any MySQL error or timeout fails
+// open: a missing audit database must never block forwarding.
 //
-// Race boundary: this cache/lookup path remains for repositories that do not
-// implement esb.RequestClaimer. Repositories backed by AsyncStore claim the
-// (system_code, request_id) key atomically before forwarding instead.
+// Repositories backed by AsyncStore claim the (system_code, request_id) key
+// atomically through RequestClaimer before forwarding; this lookup remains for
+// repositories that do not implement esb.RequestClaimer.
 func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error) {
 	if requestID == "" {
 		return false, nil
 	}
-	s.dedupMu.RLock()
-	seen, ok := s.dedup[requestID]
-	s.dedupMu.RUnlock()
-	if ok && time.Since(seen) <= s.cfg.DedupTTL {
-		return true, nil
-	}
-
 	lookup := s.dedupLookup
 	if lookup == nil && s.mysql != nil {
 		lookup = s.mysql.ExistsSuccessfulRequest
@@ -171,23 +198,16 @@ func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID stri
 		return false, nil
 	}
 
-	timeout := s.cfg.DedupLookupTimeout
-	if timeout <= 0 {
-		timeout = 200 * time.Millisecond
-	}
-	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
+	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
 	defer cancel()
 	exists, err := lookup(lookupCtx, requestID)
-	if err != nil || !exists {
-		if err != nil {
-			// Fail open silently and count: per-request logging would turn a
-			// MySQL outage into a stderr flood on the forwarding path.
-			s.dedupFallback.Add(1)
-		}
+	if err != nil {
+		// Fail open silently and count: per-request logging would turn a
+		// MySQL outage into a stderr flood on the forwarding path.
+		s.dedupFallback.Add(1)
 		return false, nil
 	}
-	s.remember(requestID)
-	return true, nil
+	return exists, nil
 }
 
 // DedupFallbacks reports how many shared dedup lookups failed open.
@@ -239,45 +259,59 @@ func (s *AsyncStore) dedupLookupTimeout() time.Duration {
 	return 200 * time.Millisecond
 }
 
-// recordFailures appends a failure sample for sliding-window readiness.
+// recordFailures adds a failure sample to the fixed bucket ring used for
+// readiness.
 func (s *AsyncStore) recordFailures(n int64) {
+	s.recordFailuresAt(time.Now(), n)
+}
+
+func (s *AsyncStore) recordFailuresAt(now time.Time, n int64) {
 	if n <= 0 {
 		return
 	}
-	now := time.Now()
+	start := now.Truncate(failureBucketWidth)
 	s.windowMu.Lock()
 	defer s.windowMu.Unlock()
-	s.window = append(s.window, failureTick{at: now, n: n})
-	s.pruneFailuresLocked(now)
+	bucket := &s.buckets[failureBucketSlot(start)]
+	if !bucket.start.Equal(start) {
+		bucket.start = start
+		bucket.n = 0
+	}
+	bucket.n += n
 }
 
 // RecentFailures returns the number of audit drops/failures within the given
 // window. Readiness uses this sliding window instead of the monotonic totals
-// so a transient MySQL outage cannot make a process permanently not_ready.
+// so a transient MySQL outage cannot make a process permanently not_ready. The
+// ring retains up to failureBucketCount*failureBucketWidth of history.
 func (s *AsyncStore) RecentFailures(window time.Duration) int64 {
-	now := time.Now()
+	return s.recentFailuresAt(time.Now(), window)
+}
+
+func (s *AsyncStore) recentFailuresAt(now time.Time, window time.Duration) int64 {
+	if window <= 0 {
+		return 0
+	}
+	cutoff := now.Add(-window)
 	s.windowMu.Lock()
 	defer s.windowMu.Unlock()
-	s.pruneFailuresLocked(now)
 	var total int64
-	for _, tick := range s.window {
-		if now.Sub(tick.at) <= window {
-			total += tick.n
+	for i := range s.buckets {
+		bucket := s.buckets[i]
+		if bucket.n > 0 && !bucket.start.Before(cutoff) {
+			total += bucket.n
 		}
 	}
 	return total
 }
 
-func (s *AsyncStore) pruneFailuresLocked(now time.Time) {
-	const maxAge = 10 * time.Minute
-	cutoff := now.Add(-maxAge)
-	i := 0
-	for i < len(s.window) && s.window[i].at.Before(cutoff) {
-		i++
+func failureBucketSlot(start time.Time) int {
+	slot := start.UnixNano() / int64(failureBucketWidth)
+	slot %= failureBucketCount
+	if slot < 0 {
+		slot += failureBucketCount
 	}
-	if i > 0 {
-		s.window = append([]failureTick(nil), s.window[i:]...)
-	}
+	return int(slot)
 }
 
 func (s *AsyncStore) GetByID(ctx context.Context, id int64) (*esb.CallLog, error) {
@@ -303,59 +337,99 @@ func (s *AsyncStore) worker(ctx context.Context) {
 	ticker := time.NewTicker(s.cfg.FlushInterval)
 	defer ticker.Stop()
 	batch := make([]*esb.CallLog, 0, s.cfg.BatchSize)
-	flush := func() {
+	flush := func(flushCtx context.Context) {
 		if len(batch) == 0 {
 			return
 		}
-		if err := s.flushBatch(ctx, batch); err != nil {
-			s.failed.Add(int64(len(batch)))
-			s.recordFailures(int64(len(batch)))
+		written, failed := s.flushBatch(flushCtx, batch)
+		if written > 0 {
+			s.written.Add(int64(written))
+		}
+		if failed > 0 {
+			s.failed.Add(int64(failed))
+			s.recordFailures(int64(failed))
 			select {
 			case <-ctx.Done():
 			case <-time.After(500 * time.Millisecond):
 			}
-		} else {
-			s.written.Add(int64(len(batch)))
 		}
 		batch = batch[:0]
 	}
 	for {
 		select {
 		case <-ctx.Done():
+			// Drain with a live context: ctx is already canceled at shutdown,
+			// so flushing with it would fail every remaining record. flushBatch
+			// applies its own timeout.
 			for {
 				select {
 				case call := <-s.ch:
 					batch = append(batch, call)
 					if len(batch) >= s.cfg.BatchSize {
-						flush()
+						flush(context.Background())
 					}
 				default:
-					flush()
+					flush(context.Background())
 					return
 				}
 			}
 		case call := <-s.ch:
 			batch = append(batch, call)
 			if len(batch) >= s.cfg.BatchSize {
-				flush()
+				flush(ctx)
 			}
 		case <-ticker.C:
-			flush()
+			flush(ctx)
 		}
 	}
 }
 
-func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error {
+// batchFlushTimeout bounds one flush attempt, including the per-row fallback.
+const batchFlushTimeout = 5 * time.Second
+
+// flushBatch persists one batch of audit records. It first attempts a single
+// multi-row INSERT; if that fails (for example because one row exceeds a
+// column width) it falls back to one INSERT per row so a single poisoned row
+// cannot drop the rest of the batch. It reports how many rows were written and
+// how many failed.
+func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) (written, failed int) {
+	if len(batch) == 0 {
+		return 0, 0
+	}
+	s.initSchema(ctx)
+	if len(batch) == 1 {
+		if _, err := s.mysql.Insert(ctx, batch[0]); err != nil {
+			return 0, 1
+		}
+		return 1, 0
+	}
+	flushCtx, cancel := context.WithTimeout(ctx, batchFlushTimeout)
+	defer cancel()
+	if err := s.insertBatch(flushCtx, batch); err == nil {
+		return len(batch), 0
+	}
+	for _, call := range batch {
+		if _, err := s.mysql.Insert(flushCtx, call); err != nil {
+			failed++
+			continue
+		}
+		written++
+	}
+	return written, failed
+}
+
+func (s *AsyncStore) initSchema(ctx context.Context) {
 	s.once.Do(func() {
 		initCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
 		_, _ = s.mysql.db.ExecContext(initCtx, auditSchema)
 		_, _ = s.mysql.db.ExecContext(initCtx, requestClaimSchema)
-		cancel()
+		// Best effort: mocks and restricted schemas must not block flushing.
+		_ = ensureRequestClaimSystemCode(initCtx, s.mysql.db)
 	})
-	if len(batch) == 1 {
-		_, err := s.mysql.Insert(ctx, batch[0])
-		return err
-	}
+}
+
+func (s *AsyncStore) insertBatch(ctx context.Context, batch []*esb.CallLog) error {
 	var sb strings.Builder
 	sb.WriteString(`INSERT INTO esb_call_log
 		(request_id, system_name, service_id, src_path, target_url, http_method,
@@ -370,9 +444,7 @@ func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error
 		sb.WriteString(`(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		args = append(args, callInsertArgs(call)...)
 	}
-	flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	_, err := s.mysql.db.ExecContext(flushCtx, sb.String(), args...)
+	_, err := s.mysql.db.ExecContext(ctx, sb.String(), args...)
 	return err
 }
 
