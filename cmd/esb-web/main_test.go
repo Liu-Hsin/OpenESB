@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newStaticTestDir(t *testing.T) string {
@@ -252,5 +254,74 @@ func TestParseAdminUpstream(t *testing.T) {
 		if got, err := parseAdminUpstream(raw); err == nil {
 			t.Fatalf("parse %q: expected error, got %v", raw, got)
 		}
+	}
+}
+
+func assertWebSecurityHeaders(t *testing.T, label string, header http.Header, wantHSTS bool) {
+	t.Helper()
+	want := map[string]string{
+		"X-Content-Type-Options":  "nosniff",
+		"X-Frame-Options":         "DENY",
+		"Referrer-Policy":         "no-referrer",
+		"Content-Security-Policy": webContentSecurityPolicy,
+	}
+	for key, value := range want {
+		if got := header.Get(key); got != value {
+			t.Errorf("%s: %s = %q, want %q", label, key, got, value)
+		}
+	}
+	hsts := header.Get("Strict-Transport-Security")
+	if wantHSTS {
+		if !strings.Contains(hsts, "max-age=31536000") || !strings.Contains(hsts, "includeSubDomains") {
+			t.Errorf("%s: Strict-Transport-Security = %q, want max-age + includeSubDomains", label, hsts)
+		}
+	} else if hsts != "" {
+		t.Errorf("%s: unexpected Strict-Transport-Security %q over plaintext", label, hsts)
+	}
+}
+
+func TestWebSecurityHeadersOnAllResponses(t *testing.T) {
+	dir := newStaticTestDir(t)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL, err := url.Parse(closed.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+
+	handler := securityHeaders(newWebHealthHandler(dir, newWebHandler(dir, closedURL, discardLogger())))
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{"static asset", http.MethodGet, "/"},
+		{"spa fallback", http.MethodGet, "/logs/1"},
+		{"health", http.MethodGet, "/healthz/live"},
+		{"proxy error", http.MethodGet, "/api/logs"},
+		{"method not allowed", http.MethodPost, "/"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		assertWebSecurityHeaders(t, tc.name, rec.Header(), false)
+	}
+
+	tlsReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	tlsReq.TLS = &tls.ConnectionState{}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, tlsReq)
+	assertWebSecurityHeaders(t, "tls", rec.Header(), true)
+}
+
+func TestNewWebServerWriteTimeout(t *testing.T) {
+	server := newWebServer(":8082", http.NotFoundHandler())
+	if server.WriteTimeout != 60*time.Second {
+		t.Fatalf("WriteTimeout = %v, want 60s", server.WriteTimeout)
+	}
+	if server.ReadHeaderTimeout != 5*time.Second || server.IdleTimeout != 90*time.Second {
+		t.Fatalf("unexpected timeouts: readHeader=%v idle=%v", server.ReadHeaderTimeout, server.IdleTimeout)
+	}
+	if server.Addr != ":8082" || server.Handler == nil {
+		t.Fatalf("server not configured: %+v", server)
 	}
 }

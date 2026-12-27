@@ -13,7 +13,7 @@ const router = createRouter({
   routes: [
     { path: '/', redirect: '/dashboard' },
     { path: '/login', component: LoginView, meta: { title: '登录', public: true } },
-    { path: '/dashboard', component: DashboardView, meta: { title: '概览仪表盘', permission: 'dashboard:read' } },
+    { path: '/dashboard', component: DashboardView, meta: { title: '概览仪表盘', permission: 'logs:read' } },
     { path: '/systems', component: SystemsView, meta: { title: '系统管理', permission: 'systems:read' } },
     { path: '/services', component: ServicesView, meta: { title: '服务配置', permission: 'services:read' } },
     { path: '/logs', component: LogsView, meta: { title: '调用日志', permission: 'logs:read' } },

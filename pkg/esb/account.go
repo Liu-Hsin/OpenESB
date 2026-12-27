@@ -5,8 +5,6 @@ package esb
 type Permission string
 
 const (
-	// PermissionDashboardRead allows viewing the overview dashboard.
-	PermissionDashboardRead Permission = "dashboard:read"
 	// PermissionLogRead allows querying call logs.
 	PermissionLogRead Permission = "logs:read"
 	// PermissionLogRetry allows replaying a failed call.
@@ -58,7 +56,6 @@ type Session struct {
 
 // AllPermissions lists every permission the console knows about.
 var AllPermissions = []Permission{
-	PermissionDashboardRead,
 	PermissionLogRead,
 	PermissionLogRetry,
 	PermissionSystemRead,
@@ -78,7 +75,6 @@ var AllRoles = []Role{RoleAdmin, RoleOperator, RoleViewer}
 // configuration and retries calls, and the viewer role is read only.
 var RolePermissions = map[Role][]Permission{
 	RoleAdmin: {
-		PermissionDashboardRead,
 		PermissionLogRead,
 		PermissionLogRetry,
 		PermissionSystemRead,
@@ -89,7 +85,6 @@ var RolePermissions = map[Role][]Permission{
 		PermissionAccountWrite,
 	},
 	RoleOperator: {
-		PermissionDashboardRead,
 		PermissionLogRead,
 		PermissionLogRetry,
 		PermissionSystemRead,
@@ -98,7 +93,6 @@ var RolePermissions = map[Role][]Permission{
 		PermissionServiceWrite,
 	},
 	RoleViewer: {
-		PermissionDashboardRead,
 		PermissionLogRead,
 		PermissionSystemRead,
 		PermissionServiceRead,
@@ -122,8 +116,6 @@ func RoleLabel(role Role) string {
 // PermissionLabel returns the human readable name of a permission.
 func PermissionLabel(permission Permission) string {
 	switch permission {
-	case PermissionDashboardRead:
-		return "查看概览仪表盘"
 	case PermissionLogRead:
 		return "查看调用日志"
 	case PermissionLogRetry:

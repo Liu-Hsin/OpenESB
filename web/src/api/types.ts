@@ -103,7 +103,6 @@ export interface ItemsResult<T> {
 
 /** Permission keys granted by a role. */
 export type Permission =
-  | 'dashboard:read'
   | 'logs:read'
   | 'logs:retry'
   | 'systems:read'
