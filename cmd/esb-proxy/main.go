@@ -170,6 +170,12 @@ func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 		CircuitProbes:     cfg.CircuitProbes,
 	}, cfgRepo, auditRepo)
 
+	if asyncStore != nil {
+		syncproxy.SetDedupFallbackSource(asyncStore.DedupFallbacks)
+	} else {
+		syncproxy.SetDedupFallbackSource(nil)
+	}
+
 	mux := http.NewServeMux()
 	mux.Handle("/Esb/Service/", proxy)
 	if cfg.InternalToken != "" {

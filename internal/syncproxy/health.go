@@ -147,8 +147,10 @@ func ProxyReadyCheck(cfgRepo esb.ConfigRepo, stats AuditStatsProvider, maxAuditF
 			ready = false
 		}
 		otelFailures := ExportFailureCount()
+		otelDropped := DroppedSpanCount()
 		body["otel_export_failures"] = otelFailures
-		if otelFailures > 0 {
+		body["otel_dropped_spans"] = otelDropped
+		if otelFailures > 0 || otelDropped > 0 {
 			body["degraded"] = true
 		}
 		return ReadyResult{Ready: ready, Body: body}

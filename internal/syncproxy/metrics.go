@@ -227,6 +227,12 @@ func WritePrometheus(w io.Writer) error {
 	if _, err := fmt.Fprintf(w, "esb_otel_export_failure_total %d\n", ExportFailureCount()); err != nil {
 		return err
 	}
+	if _, err := fmt.Fprintln(w, "# TYPE esb_otel_dropped_spans_total counter"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "esb_otel_dropped_spans_total %d\n", DroppedSpanCount()); err != nil {
+		return err
+	}
 	if _, err := fmt.Fprintln(w, "# TYPE esb_audit_disabled gauge"); err != nil {
 		return err
 	}
