@@ -33,10 +33,14 @@ type DataAuthConfig struct {
 }
 
 // DataAuthConfigFromEnv reads ESB_DATA_AUTH_SECRET and ESB_DATA_AUTH_REQUIRED.
+// When ESB_DATA_AUTH_REQUIRED is unset or empty, requiring authentication is
+// derived from the presence of ESB_DATA_AUTH_SECRET so a configured secret is
+// never silently ignored. An explicit true/false value always wins.
 func DataAuthConfigFromEnv() DataAuthConfig {
+	secret := strings.TrimSpace(os.Getenv("ESB_DATA_AUTH_SECRET"))
 	return DataAuthConfig{
-		Secret:   strings.TrimSpace(os.Getenv("ESB_DATA_AUTH_SECRET")),
-		Required: parseEnvBool("ESB_DATA_AUTH_REQUIRED", false),
+		Secret:   secret,
+		Required: parseEnvBool("ESB_DATA_AUTH_REQUIRED", secret != ""),
 	}
 }
 

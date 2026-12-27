@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -260,5 +261,47 @@ func TestInboundAuthKeyDerivationAndEnv(t *testing.T) {
 	t.Setenv("ESB_DATA_AUTH_REQUIRED", "false")
 	if DataAuthConfigFromEnv().Required {
 		t.Fatal("required should default to false")
+	}
+}
+
+func TestDataAuthConfigFromEnvInfersRequiredFromSecret(t *testing.T) {
+	cases := []struct {
+		name          string
+		secret        string
+		requiredEnv   string
+		requiredIsSet bool
+		wantRequired  bool
+	}{
+		{"secret without required flag requires auth", "s3cret", "", false, true},
+		{"secret with empty required flag requires auth", "s3cret", "", true, true},
+		{"explicit true requires auth", "s3cret", "true", true, true},
+		{"explicit false disables even with secret", "s3cret", "false", true, false},
+		{"no secret and unset flag stays disabled", "", "", false, false},
+		{"no secret and empty flag stays disabled", "", "", true, false},
+		{"no secret and explicit true fails closed", "", "true", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ESB_DATA_AUTH_SECRET", tc.secret)
+			if tc.requiredIsSet {
+				t.Setenv("ESB_DATA_AUTH_REQUIRED", tc.requiredEnv)
+			} else {
+				previous, had := os.LookupEnv("ESB_DATA_AUTH_REQUIRED")
+				if err := os.Unsetenv("ESB_DATA_AUTH_REQUIRED"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if had {
+						_ = os.Setenv("ESB_DATA_AUTH_REQUIRED", previous)
+					} else {
+						_ = os.Unsetenv("ESB_DATA_AUTH_REQUIRED")
+					}
+				})
+			}
+			if got := DataAuthConfigFromEnv().Required; got != tc.wantRequired {
+				t.Fatalf("Required = %v, want %v (secret=%q required=%q set=%v)",
+					got, tc.wantRequired, tc.secret, tc.requiredEnv, tc.requiredIsSet)
+			}
+		})
 	}
 }
