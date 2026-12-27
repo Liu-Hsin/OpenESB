@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -307,4 +308,65 @@ func TestOpenModeIsFailClosed(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous admin access status=%d, want 401; body=%s", rec.Code, rec.Body.String())
 	}
+}
+
+func TestAdminSecurityHeadersOnAllResponses(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("<html>spa</html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandler(AdminConfig{APIToken: "secret", WebDir: root}, &mockConfigRepo{}, &mockAuditRepo{}, nil)
+	check := func(label string, header http.Header, wantHSTS bool) {
+		t.Helper()
+		want := map[string]string{
+			"X-Content-Type-Options":  "nosniff",
+			"X-Frame-Options":         "DENY",
+			"Referrer-Policy":         "no-referrer",
+			"Content-Security-Policy": contentSecurityPolicy,
+		}
+		for key, value := range want {
+			if got := header.Get(key); got != value {
+				t.Errorf("%s: %s = %q, want %q", label, key, got, value)
+			}
+		}
+		hsts := header.Get("Strict-Transport-Security")
+		if wantHSTS {
+			if !strings.Contains(hsts, "max-age=31536000") || !strings.Contains(hsts, "includeSubDomains") {
+				t.Errorf("%s: Strict-Transport-Security = %q", label, hsts)
+			}
+		} else if hsts != "" {
+			t.Errorf("%s: unexpected Strict-Transport-Security %q", label, hsts)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		token  bool
+		want   int
+	}{
+		{"health", http.MethodGet, "/healthz", false, http.StatusOK},
+		{"static", http.MethodGet, "/", false, http.StatusOK},
+		{"api authorized", http.MethodGet, "/api/systems", true, http.StatusOK},
+		{"api unauthorized", http.MethodGet, "/api/systems", false, http.StatusUnauthorized},
+		{"api not found", http.MethodGet, "/api/unknown", false, http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if tc.token {
+			req.Header.Set("X-Admin-Token", "secret")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: status = %d, want %d", tc.name, rec.Code, tc.want)
+		}
+		check(tc.name, rec.Header(), false)
+	}
+
+	tlsReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	tlsReq.TLS = &tls.ConnectionState{}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, tlsReq)
+	check("tls", rec.Header(), true)
 }

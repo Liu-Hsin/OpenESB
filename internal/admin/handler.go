@@ -63,7 +63,25 @@ func NewHandlerWithAccounts(
 	if !h.cfg.DisableStatic {
 		mux.HandleFunc("/", h.handleStatic)
 	}
-	return mux
+	return securityHeaders(mux)
+}
+
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+// securityHeaders adds the baseline browser hardening headers to every admin
+// response: API JSON, static assets and health checks alike.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := w.Header()
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Referrer-Policy", "no-referrer")
+		header.Set("Content-Security-Policy", contentSecurityPolicy)
+		if r.TLS != nil {
+			header.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (h *handler) handleAPI(w http.ResponseWriter, r *http.Request) {

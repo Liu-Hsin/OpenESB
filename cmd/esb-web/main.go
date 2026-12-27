@@ -17,6 +17,24 @@ import (
 	"github.com/openesb/forwardmq/internal/syncproxy"
 )
 
+const webContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+// securityHeaders adds the baseline browser hardening headers to every
+// response, including static assets, proxied API replies and errors.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := w.Header()
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Referrer-Policy", "no-referrer")
+		header.Set("Content-Security-Policy", webContentSecurityPolicy)
+		if r.TLS != nil {
+			header.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func newWebHealthHandler(dir string, next http.Handler) http.Handler {
 	return syncproxy.HealthRoutes(next, "web", syncproxy.WebReadyCheck(dir))
 }
@@ -84,7 +102,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           syncproxy.TraceMiddleware(newWebHealthHandler(dir, newWebHandler(dir, upstream, logger)), "Esb/Web/HTTP"),
+		Handler:           syncproxy.TraceMiddleware(securityHeaders(newWebHealthHandler(dir, newWebHandler(dir, upstream, logger))), "Esb/Web/HTTP"),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
