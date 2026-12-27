@@ -242,3 +242,72 @@ func TestNewKeyringRejectsMalformedSpecifications(t *testing.T) {
 		t.Fatal("nil Box opened successfully")
 	}
 }
+
+func TestKeyringV2BindsKeyIDAsAAD(t *testing.T) {
+	key1 := mustGenerateKey(t)
+	key2 := mustGenerateKey(t)
+	ring, err := NewKeyring("k1:"+key1+",k2:"+key2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := ring.SealWithKeyID("bound-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(sealed, "v2:k1:") {
+		t.Fatalf("sealed = %q, want v2:k1 prefix", sealed)
+	}
+	payload := strings.TrimPrefix(sealed, "v2:k1:")
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead := ring.keys["k1"]
+	nonce, ciphertext := raw[:aead.NonceSize()], raw[aead.NonceSize():]
+	if _, err := aead.Open(nil, nonce, ciphertext, nil); err == nil {
+		t.Fatal("new v2 ciphertext must not open without key ID AAD")
+	}
+	plaintext, err := aead.Open(nil, nonce, ciphertext, v2AAD("k1"))
+	if err != nil || string(plaintext) != "bound-secret" {
+		t.Fatalf("open with key ID AAD = %q, %v", plaintext, err)
+	}
+
+	// Relabelling the payload under another known kid must fail.
+	if _, err := ring.OpenWithKeyID("v2:k2:" + payload); err == nil {
+		t.Fatal("ciphertext relabelled to another kid opened successfully")
+	}
+	if got, err := ring.OpenWithKeyID(sealed); err != nil || got != "bound-secret" {
+		t.Fatalf("OpenWithKeyID(bound) = %q, %v", got, err)
+	}
+}
+
+func TestKeyringV2AcceptsLegacyCiphertextWithoutAAD(t *testing.T) {
+	key := mustGenerateKey(t)
+	ring, err := NewKeyring("k1:"+key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := sealWithAEAD(ring.keys["k1"], "stored-before-aad", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := "v2:k1:" + payload
+	got, err := ring.OpenWithKeyID(legacy)
+	if err != nil || got != "stored-before-aad" {
+		t.Fatalf("OpenWithKeyID(legacy v2) = %q, %v", got, err)
+	}
+	// Wrong kid must still fail even for legacy no-AAD ciphertexts.
+	if _, err := ring.OpenWithKeyID("v2:k9:" + payload); err == nil || !strings.Contains(err.Error(), "unknown credential key id") {
+		t.Fatalf("legacy ciphertext under unknown kid: %v", err)
+	}
+	// AAD-bound open must not accept the legacy ciphertext either.
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead := ring.keys["k1"]
+	nonce, ciphertext := raw[:aead.NonceSize()], raw[aead.NonceSize():]
+	if _, err := aead.Open(nil, nonce, ciphertext, v2AAD("k1")); err == nil {
+		t.Fatal("legacy no-AAD ciphertext unexpectedly matched AAD open")
+	}
+}
