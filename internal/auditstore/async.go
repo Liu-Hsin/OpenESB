@@ -337,11 +337,11 @@ func (s *AsyncStore) worker(ctx context.Context) {
 	ticker := time.NewTicker(s.cfg.FlushInterval)
 	defer ticker.Stop()
 	batch := make([]*esb.CallLog, 0, s.cfg.BatchSize)
-	flush := func() {
+	flush := func(flushCtx context.Context) {
 		if len(batch) == 0 {
 			return
 		}
-		written, failed := s.flushBatch(ctx, batch)
+		written, failed := s.flushBatch(flushCtx, batch)
 		if written > 0 {
 			s.written.Add(int64(written))
 		}
@@ -358,25 +358,28 @@ func (s *AsyncStore) worker(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			// Drain with a live context: ctx is already canceled at shutdown,
+			// so flushing with it would fail every remaining record. flushBatch
+			// applies its own timeout.
 			for {
 				select {
 				case call := <-s.ch:
 					batch = append(batch, call)
 					if len(batch) >= s.cfg.BatchSize {
-						flush()
+						flush(context.Background())
 					}
 				default:
-					flush()
+					flush(context.Background())
 					return
 				}
 			}
 		case call := <-s.ch:
 			batch = append(batch, call)
 			if len(batch) >= s.cfg.BatchSize {
-				flush()
+				flush(ctx)
 			}
 		case <-ticker.C:
-			flush()
+			flush(ctx)
 		}
 	}
 }

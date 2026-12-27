@@ -198,6 +198,47 @@ func TestAsyncFlushBatchSchemaInitToleratesMigrationErrors(t *testing.T) {
 	}
 }
 
+func TestAsyncCloseFlushesBufferedRecordsWithLiveContext(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	storeCtx, cancel := context.WithCancel(context.Background())
+	store := &AsyncStore{
+		cfg:    AsyncConfig{FlushInterval: time.Hour, BatchSize: 64},
+		mysql:  &MySQLStore{db: db},
+		ch:     make(chan *esb.CallLog, 4),
+		cancel: cancel,
+	}
+	store.once.Do(func() {}) // skip schema initialization
+	// A delayed exec makes a canceled context fail deterministically while a
+	// live (Background-derived) context succeeds.
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO esb_call_log")).
+		WillDelayFor(20 * time.Millisecond).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectClose()
+
+	store.wg.Add(1)
+	go store.worker(storeCtx)
+	if _, err := store.Insert(context.Background(), &esb.CallLog{
+		RequestID: "drain-1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	written, dropped, failed, queued := store.Stats()
+	if written != 1 || dropped != 0 || failed != 0 || queued != 0 {
+		t.Fatalf("written=%d dropped=%d failed=%d queued=%d, want 1/0/0/0", written, dropped, failed, queued)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAsyncInsertRejectsNil(t *testing.T) {
 	store, err := NewAsync(AsyncConfig{DSN: "root@tcp(127.0.0.1:3306)/test?parseTime=true", QueueSize: 1})
 	if err != nil {
