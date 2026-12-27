@@ -243,3 +243,41 @@ func TestServeHTTPMasksAuditQueryParams(t *testing.T) {
 func slogDiscard() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
+
+func TestDefaultSensitiveHeadersMaskSignatureAndInternalTokens(t *testing.T) {
+	for _, name := range []string{"X-ESB-Signature", "X-Internal-Token", "X-Admin-Token"} {
+		if !headerNameAllowed(name, defaultSensitiveHeaders) {
+			t.Errorf("%s missing from defaultSensitiveHeaders", name)
+		}
+	}
+	headers := http.Header{}
+	headers.Set("X-ESB-Signature", "sha256=deadbeef")
+	headers.Set("X-Internal-Token", "internal-secret")
+	headers.Set("X-Admin-Token", "admin-secret")
+	recorded := auditHeaders(headers, nil)
+	for _, name := range []string{"X-Esb-Signature", "X-Internal-Token", "X-Admin-Token"} {
+		if recorded[name] != "***" {
+			t.Errorf("audited %s = %q, want ***", name, recorded[name])
+		}
+	}
+}
+
+func TestServeHTTPMasksSignatureAndInternalTokensInAudit(t *testing.T) {
+	audit := &testAuditRepo{}
+	handler := newTestHandler("http://127.0.0.1:1", audit)
+	req := requestFor("")
+	req.Header.Set("X-ESB-Signature", "sha256=deadbeef")
+	req.Header.Set("X-Internal-Token", "internal-secret")
+	req.Header.Set("X-Admin-Token", "admin-secret")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	logs := audit.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("audit logs=%d, want 1", len(logs))
+	}
+	for _, name := range []string{"X-Esb-Signature", "X-Internal-Token", "X-Admin-Token"} {
+		if logs[0].ReqHeaders[name] != "***" {
+			t.Errorf("audited header %s = %q, want ***", name, logs[0].ReqHeaders[name])
+		}
+	}
+}
