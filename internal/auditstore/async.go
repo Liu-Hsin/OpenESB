@@ -348,9 +348,11 @@ func (s *AsyncStore) worker(ctx context.Context) {
 func (s *AsyncStore) flushBatch(ctx context.Context, batch []*esb.CallLog) error {
 	s.once.Do(func() {
 		initCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
 		_, _ = s.mysql.db.ExecContext(initCtx, auditSchema)
 		_, _ = s.mysql.db.ExecContext(initCtx, requestClaimSchema)
-		cancel()
+		// Best effort: mocks and restricted schemas must not block flushing.
+		_ = ensureRequestClaimSystemCode(initCtx, s.mysql.db)
 	})
 	if len(batch) == 1 {
 		_, err := s.mysql.Insert(ctx, batch[0])

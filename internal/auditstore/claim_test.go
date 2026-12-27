@@ -15,7 +15,7 @@ import (
 func TestRequestClaimSchemaDefinesCompositePrimaryKey(t *testing.T) {
 	for _, want := range []string{
 		"CREATE TABLE IF NOT EXISTS esb_request_claim",
-		"system_code VARCHAR(64) NOT NULL",
+		"system_code VARCHAR(128) NOT NULL",
 		"request_id VARCHAR(128) NOT NULL",
 		"claim_status VARCHAR(16) NOT NULL",
 		"created_at BIGINT NOT NULL",
@@ -26,6 +26,56 @@ func TestRequestClaimSchemaDefinesCompositePrimaryKey(t *testing.T) {
 		if !strings.Contains(requestClaimSchema, want) {
 			t.Errorf("requestClaimSchema missing %q", want)
 		}
+	}
+}
+
+func TestEnsureRequestClaimSystemCodeWidensNarrowColumn(t *testing.T) {
+	store, mock := mockStore(t)
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS")).
+		WillReturnRows(sqlmock.NewRows([]string{"CHARACTER_MAXIMUM_LENGTH"}).AddRow(64))
+	mock.ExpectExec(regexp.QuoteMeta(requestClaimSystemCodeAlterSQL)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := ensureRequestClaimSystemCode(context.Background(), store.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnsureRequestClaimSystemCodeSkipsWideColumn(t *testing.T) {
+	store, mock := mockStore(t)
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS")).
+		WillReturnRows(sqlmock.NewRows([]string{"CHARACTER_MAXIMUM_LENGTH"}).AddRow(128))
+	if err := ensureRequestClaimSystemCode(context.Background(), store.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnsureRequestClaimSystemCodeToleratesMissingColumnRow(t *testing.T) {
+	store, mock := mockStore(t)
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS")).
+		WillReturnRows(sqlmock.NewRows([]string{"CHARACTER_MAXIMUM_LENGTH"}))
+	if err := ensureRequestClaimSystemCode(context.Background(), store.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnsureRequestClaimSystemCodeSurfacesQueryError(t *testing.T) {
+	store, mock := mockStore(t)
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS")).
+		WillReturnError(errors.New("information_schema unavailable"))
+	if err := ensureRequestClaimSystemCode(context.Background(), store.db); err == nil {
+		t.Fatal("expected query error to be surfaced")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

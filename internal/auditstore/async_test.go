@@ -70,6 +70,59 @@ func TestAsyncStoreFlushBatchUsesMultiRowInsert(t *testing.T) {
 	}
 }
 
+func TestAsyncFlushBatchSchemaInitMigratesClaimTable(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &AsyncStore{mysql: &MySQLStore{db: db}}
+
+	mock.ExpectExec(regexp.QuoteMeta(auditSchema)).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta(requestClaimSchema)).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS")).
+		WillReturnRows(sqlmock.NewRows([]string{"CHARACTER_MAXIMUM_LENGTH"}).AddRow(64))
+	mock.ExpectExec(regexp.QuoteMeta(requestClaimSystemCodeAlterSQL)).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO esb_call_log")).WillReturnResult(sqlmock.NewResult(1, 2))
+
+	batch := []*esb.CallLog{
+		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+		{RequestID: "r2", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+	}
+	if err := store.flushBatch(context.Background(), batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAsyncFlushBatchSchemaInitToleratesMigrationErrors(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &AsyncStore{mysql: &MySQLStore{db: db}}
+
+	mock.ExpectExec(regexp.QuoteMeta(auditSchema)).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta(requestClaimSchema)).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS")).
+		WillReturnError(errors.New("information_schema unsupported"))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO esb_call_log")).WillReturnResult(sqlmock.NewResult(1, 2))
+
+	batch := []*esb.CallLog{
+		{RequestID: "r1", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+		{RequestID: "r2", SystemCode: "A", ServiceID: "SVC", ESBStatus: "OK"},
+	}
+	if err := store.flushBatch(context.Background(), batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAsyncInsertRejectsNil(t *testing.T) {
 	store, err := NewAsync(AsyncConfig{DSN: "root@tcp(127.0.0.1:3306)/test?parseTime=true", QueueSize: 1})
 	if err != nil {
