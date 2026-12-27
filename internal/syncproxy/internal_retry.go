@@ -3,6 +3,7 @@ package syncproxy
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/openesb/forwardmq/pkg/esb"
@@ -41,9 +42,24 @@ func (h *internalRetryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		writeErrorResponse(w, http.StatusBadRequest, "ESB_40001", "invalid call log payload", "")
 		return
 	}
+	if h.proxy == nil {
+		writeErrorResponse(w, http.StatusServiceUnavailable, "ESB_50302", "internal retry endpoint is disabled", "")
+		return
+	}
 	created, err := h.proxy.Retry(r.Context(), &old)
 	if err != nil {
-		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", err.Error(), old.RequestID)
+		if errors.Is(err, ErrMaskedRecordRetryRefused) {
+			writeErrorResponse(w, http.StatusConflict, "RETRY_NOT_ALLOWED", "record contains masked fields and cannot be retried", old.RequestID)
+			return
+		}
+		// Internal failure details stay in the server log; the caller only
+		// receives a generic message plus the request ID.
+		if h.proxy.cfg.Logger != nil {
+			h.proxy.cfg.Logger.Error("internal retry failed",
+				"request_id", old.RequestID, "system_code", old.SystemCode,
+				"service_id", old.ServiceID, "error", err)
+		}
+		writeErrorResponse(w, http.StatusBadGateway, "ESB_50201", "retry failed", old.RequestID)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
