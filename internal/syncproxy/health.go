@@ -121,6 +121,13 @@ func ProxyReadyCheck(cfgRepo esb.ConfigRepo, stats AuditStatsProvider, maxAuditF
 				"written": written, "dropped": dropped, "failed": failed, "queued": queued,
 			}
 			body["degraded"] = (dropped + failed) > 0
+			if dedupStats, ok := stats.(interface{ DedupFallbacks() int64 }); ok {
+				fallbacks := dedupStats.DedupFallbacks()
+				body["dedup_fallbacks"] = fallbacks
+				if fallbacks > 0 {
+					body["degraded"] = true
+				}
+			}
 			body["audit_disabled"] = false
 			SetAuditDisabled(false)
 		} else {

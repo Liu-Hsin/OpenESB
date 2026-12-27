@@ -191,6 +191,42 @@ type windowedAuditStats struct {
 
 func (s windowedAuditStats) RecentFailures(time.Duration) int64 { return s.recent }
 
+type dedupFallbackAuditStats struct {
+	stubAuditStats
+	fallbacks int64
+}
+
+func (s dedupFallbackAuditStats) DedupFallbacks() int64 { return s.fallbacks }
+
+func TestProxyReadyExposesDedupFallbacksAndDegrades(t *testing.T) {
+	stats := dedupFallbackAuditStats{fallbacks: 3}
+	result := ProxyReadyCheck(pingConfigRepo{}, stats, 0)(context.Background())
+	if result.Body["dedup_fallbacks"] != int64(3) {
+		t.Fatalf("dedup_fallbacks=%v, want 3 (body=%v)", result.Body["dedup_fallbacks"], result.Body)
+	}
+	if result.Body["degraded"] != true {
+		t.Fatalf("dedup fallbacks must mark readiness degraded: %v", result.Body)
+	}
+	if !result.Ready {
+		t.Fatalf("dedup fallbacks alone must not make the proxy not_ready: %+v", result)
+	}
+
+	stats.fallbacks = 0
+	result = ProxyReadyCheck(pingConfigRepo{}, stats, 0)(context.Background())
+	if result.Body["dedup_fallbacks"] != int64(0) {
+		t.Fatalf("dedup_fallbacks=%v, want 0 (body=%v)", result.Body["dedup_fallbacks"], result.Body)
+	}
+	if ExportFailureCount() == 0 && result.Body["degraded"] != false {
+		t.Fatalf("zero dedup fallbacks must not degrade readiness: %v", result.Body)
+	}
+
+	// Providers without DedupFallbacks stay untouched.
+	plain := ProxyReadyCheck(pingConfigRepo{}, stubAuditStats{}, 0)(context.Background())
+	if _, ok := plain.Body["dedup_fallbacks"]; ok {
+		t.Fatalf("unexpected dedup_fallbacks for provider without DedupFallbacks: %v", plain.Body)
+	}
+}
+
 func TestProxyReadyRecoversWithSlidingWindow(t *testing.T) {
 	stats := &windowedAuditStats{stubAuditStats: stubAuditStats{dropped: 100, failed: 100}, recent: 10}
 	check := ProxyReadyCheck(pingConfigRepo{}, stats, 5)
