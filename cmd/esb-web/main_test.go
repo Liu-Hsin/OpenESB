@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newStaticTestDir(t *testing.T) string {
@@ -310,4 +311,17 @@ func TestWebSecurityHeadersOnAllResponses(t *testing.T) {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, tlsReq)
 	assertWebSecurityHeaders(t, "tls", rec.Header(), true)
+}
+
+func TestNewWebServerWriteTimeout(t *testing.T) {
+	server := newWebServer(":8082", http.NotFoundHandler())
+	if server.WriteTimeout != 60*time.Second {
+		t.Fatalf("WriteTimeout = %v, want 60s", server.WriteTimeout)
+	}
+	if server.ReadHeaderTimeout != 5*time.Second || server.IdleTimeout != 90*time.Second {
+		t.Fatalf("unexpected timeouts: readHeader=%v idle=%v", server.ReadHeaderTimeout, server.IdleTimeout)
+	}
+	if server.Addr != ":8082" || server.Handler == nil {
+		t.Fatalf("server not configured: %+v", server)
+	}
 }
