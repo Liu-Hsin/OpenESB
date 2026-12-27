@@ -1,8 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestAdminDefaultAddrIsLoopbackOnly(t *testing.T) {
@@ -39,5 +47,112 @@ func TestAdminTLSSettingsFromEnv(t *testing.T) {
 	cfg, err = tlsSettingsFromEnv("ESB_ADMIN_TLS_CERT", "ESB_ADMIN_TLS_KEY")
 	if err != nil || !cfg.enabled() || cfg.Config.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("configured TLS: got %+v err=%v", cfg, err)
+	}
+}
+
+type fakeSessionPurger struct {
+	mu    sync.Mutex
+	calls []int64
+	err   error
+	sig   chan struct{}
+}
+
+func (f *fakeSessionPurger) PurgeExpiredSessions(_ context.Context, now int64) error {
+	f.mu.Lock()
+	f.calls = append(f.calls, now)
+	err := f.err
+	f.mu.Unlock()
+	if f.sig != nil {
+		select {
+		case f.sig <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+func (f *fakeSessionPurger) snapshot() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.calls...)
+}
+
+func TestRunSessionPurgerPurgesAtStartupAndOnInterval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := &fakeSessionPurger{sig: make(chan struct{}, 16)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runSessionPurger(ctx, fake, 10*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+
+	// The first purge happens immediately at startup, before any tick.
+	select {
+	case <-fake.sig:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no initial session purge")
+	}
+	// A second purge follows on the ticker interval.
+	select {
+	case <-fake.sig:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no periodic session purge")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session purger did not stop after context cancellation")
+	}
+
+	calls := fake.snapshot()
+	if len(calls) < 2 {
+		t.Fatalf("purge calls = %d, want at least 2", len(calls))
+	}
+	if calls[0] <= 0 {
+		t.Fatalf("purge timestamp = %d, want current epoch millis", calls[0])
+	}
+
+	// After cancellation the loop exits and performs no further purges.
+	time.Sleep(30 * time.Millisecond)
+	if after := len(fake.snapshot()); after != len(calls) {
+		t.Fatalf("purger kept running after cancel: calls %d -> %d", len(calls), after)
+	}
+}
+
+func TestRunSessionPurgerLogsErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := &fakeSessionPurger{err: errors.New("database is locked"), sig: make(chan struct{}, 16)}
+	var buf bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runSessionPurger(ctx, fake, time.Hour, slog.New(slog.NewTextHandler(&buf, nil)))
+	}()
+
+	select {
+	case <-fake.sig:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no initial session purge")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session purger did not stop")
+	}
+	if !strings.Contains(buf.String(), "purge expired sessions failed") ||
+		!strings.Contains(buf.String(), "database is locked") {
+		t.Fatalf("purge error was not logged: %s", buf.String())
+	}
+}
+
+func TestRunSessionPurgerNoOpsWithoutRepoOrInterval(t *testing.T) {
+	runSessionPurger(context.Background(), nil, time.Millisecond, nil)
+	fake := &fakeSessionPurger{}
+	runSessionPurger(context.Background(), fake, 0, nil)
+	if calls := fake.snapshot(); len(calls) != 0 {
+		t.Fatalf("invalid interval still purged: %v", calls)
 	}
 }

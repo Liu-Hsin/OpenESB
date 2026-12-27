@@ -109,6 +109,44 @@ func ensureBootstrapAccount(ctx context.Context, repo esb.AccountRepo, logger *s
 	return nil
 }
 
+// sessionPurgeInterval is how often expired login sessions are removed from
+// the configuration database.
+const sessionPurgeInterval = time.Hour
+
+// sessionPurger is the subset of esb.AccountRepo required for periodic
+// session cleanup.
+type sessionPurger interface {
+	PurgeExpiredSessions(ctx context.Context, now int64) error
+}
+
+// runSessionPurger removes expired sessions once immediately and then on
+// every interval tick until ctx is cancelled. It is meant to run in a
+// background goroutine so sys_account_session does not grow without bound.
+func runSessionPurger(ctx context.Context, repo sessionPurger, interval time.Duration, logger *slog.Logger) {
+	if repo == nil || interval <= 0 {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	purge := func() {
+		if err := repo.PurgeExpiredSessions(ctx, time.Now().UnixMilli()); err != nil && ctx.Err() == nil {
+			logger.Warn("purge expired sessions failed", "error", err)
+		}
+	}
+	purge()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			purge()
+		}
+	}
+}
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	cfg := loadConfig()
@@ -154,6 +192,7 @@ func main() {
 		logger.Error("esb-admin could not prepare the administrator account", "error", err)
 		os.Exit(1)
 	}
+	go runSessionPurger(ctx, cfgRepo, sessionPurgeInterval, logger)
 
 	accounts, err := cfgRepo.ListAccounts(ctx)
 	if err != nil {
