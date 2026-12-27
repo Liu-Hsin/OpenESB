@@ -231,7 +231,7 @@ func TestCircuitBreakerRecoversAfterCooldown(t *testing.T) {
 	}
 }
 
-func TestManualRetryBypassesCircuitBreaker(t *testing.T) {
+func TestManualRetryRespectsCircuitBreaker(t *testing.T) {
 	var healthy atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if healthy.Load() {
@@ -254,7 +254,7 @@ func TestManualRetryBypassesCircuitBreaker(t *testing.T) {
 		HTTPMethod: http.MethodPost, ReqBody: "{}", AttemptNo: 1,
 	}
 	call, err := handler.Retry(context.Background(), old)
-	if err != nil || call == nil || call.ESBStatus != "OK" {
-		t.Fatalf("manual retry should bypass an open circuit: call=%+v err=%v", call, err)
+	if err == nil || call != nil {
+		t.Fatalf("manual retry must be rejected while the circuit is open: call=%+v err=%v", call, err)
 	}
 }
