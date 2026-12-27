@@ -195,9 +195,27 @@ func (h *handler) validService(service esb.Service) bool {
 			}
 		}
 		if err != nil ||
-			(len(value.RequestMap) == 0 && len(value.ResponseMap) == 0) {
+			(len(value.RequestMap) == 0 && len(value.ResponseMap) == 0) ||
+			hasTransformSourcePrefixConflict(value.RequestMap) ||
+			hasTransformSourcePrefixConflict(value.ResponseMap) {
 			return false
 		}
 	}
 	return true
+}
+
+// hasTransformSourcePrefixConflict reports whether one mapping source path is
+// a dotted prefix of another (for example "a" and "a.b"). transformJSON
+// processes sources in sorted order and removes a mapped parent subtree, so a
+// nested source would otherwise be silently dropped.
+func hasTransformSourcePrefixConflict(mappings map[string]string) bool {
+	for source := range mappings {
+		parts := strings.Split(source, ".")
+		for i := 1; i < len(parts); i++ {
+			if _, exists := mappings[strings.Join(parts[:i], ".")]; exists {
+				return true
+			}
+		}
+	}
+	return false
 }

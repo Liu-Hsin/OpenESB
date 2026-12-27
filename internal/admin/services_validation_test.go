@@ -50,3 +50,29 @@ func TestValidServiceTargetURLRuneLimit(t *testing.T) {
 		t.Fatal("2048-rune multibyte target URL rejected")
 	}
 }
+
+func TestValidServiceRejectsTransformSourcePrefixConflicts(t *testing.T) {
+	h := &handler{cfg: AdminConfig{StrictSSRF: true}.withDefaults()}
+	rule := func(ruleJSON string) bool {
+		service := referenceValidService()
+		service.TransformRuleJSON = ruleJSON
+		return h.validService(service)
+	}
+	for _, tc := range []struct {
+		name string
+		rule string
+		want bool
+	}{
+		{"request parent and child", `{"request_map":{"a":"x","a.b":"y"}}`, false},
+		{"response parent and child", `{"response_map":{"a.b":"y","a":"x"}}`, false},
+		{"deep nested prefix", `{"request_map":{"a.b":"x","a.b.c":"y"}}`, false},
+		{"dash sibling still conflicts with parent", `{"request_map":{"a":"x","a-b":"y","a.b":"z"}}`, false},
+		{"dot boundary required", `{"request_map":{"a":"x","ab":"y"}}`, true},
+		{"siblings", `{"request_map":{"a.b":"x","a.c":"y","d":"z"}}`, true},
+		{"valid mappings in both maps", `{"request_map":{"a":"x"},"response_map":{"b":"y"}}`, true},
+	} {
+		if got := rule(tc.rule); got != tc.want {
+			t.Errorf("%s: validService=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
