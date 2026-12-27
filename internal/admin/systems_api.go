@@ -71,7 +71,7 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 
 func validSystem(s esb.System) bool {
 	code := strings.TrimSpace(s.SystemCode)
-	if code == "" || len(code) > 128 ||
+	if code == "" || code == "." || code == ".." || len(code) > 128 ||
 		len(s.Description) > 4096 || !utf8.ValidString(code) || !utf8.ValidString(s.Description) {
 		return false
 	}
