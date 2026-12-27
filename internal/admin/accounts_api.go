@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -255,6 +256,8 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "account.create", "account", strconv.FormatInt(account.ID, 10),
+			fmt.Sprintf("username=%s role=%s enabled=%t", account.Username, account.Role, account.Enabled))
 		writeJSON(w, http.StatusCreated, newAccountPayload(*account))
 	case r.Method == http.MethodPut && !isCollection:
 		caller, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite)
@@ -308,6 +311,10 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		if changes.requiresSessionRevocation() {
 			_ = h.accountRepo.DeleteSessionsForAccount(r.Context(), id)
 		}
+		h.auditAdmin(r, "account.update", "account", strconv.FormatInt(id, 10),
+			fmt.Sprintf("username=%s role=%s->%s enabled=%t->%t password_changed=%t",
+				account.Username, existing.Role, account.Role, existing.Enabled, account.Enabled,
+				account.PasswordHash != existing.PasswordHash))
 		writeJSON(w, http.StatusOK, newAccountPayload(*account))
 	case r.Method == http.MethodDelete && !isCollection:
 		caller, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite)
@@ -342,6 +349,8 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "account.delete", "account", strconv.FormatInt(id, 10),
+			fmt.Sprintf("username=%s role=%s", existing.Username, existing.Role))
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")

@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -57,6 +58,9 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "service.create", "service", strconv.FormatInt(service.ID, 10),
+			fmt.Sprintf("system_id=%d service_id=%s target_url=%s auth_type=%s enabled=%t",
+				service.SystemID, service.ServiceID, service.TargetURL, service.AuthType, service.Enabled))
 		writeJSON(w, http.StatusCreated, newServiceView(*service))
 	case r.Method == http.MethodPut && !isCollection:
 		var input serviceInput
@@ -80,6 +84,9 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "service.update", "service", strconv.FormatInt(service.ID, 10),
+			fmt.Sprintf("system_id=%d service_id=%s target_url=%s auth_type=%s enabled=%t",
+				service.SystemID, service.ServiceID, service.TargetURL, service.AuthType, service.Enabled))
 		writeJSON(w, http.StatusOK, newServiceView(*service))
 	case r.Method == http.MethodDelete && !isCollection:
 		if id < 1 {
@@ -90,6 +97,7 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "service.delete", "service", strconv.FormatInt(id, 10), "")
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")

@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -153,6 +154,8 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		h.auditAdmin(r, "log.retry", "call_log", strconv.FormatInt(baseID, 10),
+			fmt.Sprintf("new_request_id=%s esb_status=%s", retried.RequestID, retried.ESBStatus))
 		writeJSON(w, http.StatusCreated, retried)
 		return
 	}

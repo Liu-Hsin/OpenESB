@@ -26,6 +26,7 @@ type SQLiteStore struct {
 
 var _ esb.ConfigRepo = (*SQLiteStore)(nil)
 var _ esb.AccountRepo = (*SQLiteStore)(nil)
+var _ esb.AdminAuditRepo = (*SQLiteStore)(nil)
 
 const systemColumns = `id, system_code, description, enabled, created_at, updated_at`
 
@@ -77,7 +78,89 @@ func (s *SQLiteStore) initialize(ctx context.Context) error {
 	if err := s.ensureAccountSchema(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureAdminAuditSchema(ctx); err != nil {
+		return err
+	}
 	return nil
+}
+
+// ensureAdminAuditSchema creates the administrative audit table.
+func (s *SQLiteStore) ensureAdminAuditSchema(ctx context.Context) error {
+	const create = `
+CREATE TABLE IF NOT EXISTS sys_admin_audit (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	actor TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT '',
+	action TEXT NOT NULL,
+	target_type TEXT NOT NULL DEFAULT '',
+	target_id TEXT NOT NULL DEFAULT '',
+	detail TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sys_admin_audit_created ON sys_admin_audit(created_at);`
+	for _, statement := range strings.Split(create, ";") {
+		trimmed := strings.TrimSpace(statement)
+		if trimmed == "" {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, trimmed); err != nil {
+			return fmt.Errorf("initialize SQLite admin audit schema: %w", err)
+		}
+	}
+	return nil
+}
+
+// InsertAdminAudit persists one administrative audit record.
+func (s *SQLiteStore) InsertAdminAudit(ctx context.Context, entry *esb.AdminAuditEntry) error {
+	if entry == nil {
+		return errors.New("admin audit entry is required")
+	}
+	created := entry.CreatedAt
+	if created <= 0 {
+		created = time.Now().UnixMilli()
+	}
+	detail := entry.Detail
+	if len(detail) > 8192 {
+		detail = detail[:8192]
+	}
+	result, err := s.db.ExecContext(ctx, `INSERT INTO sys_admin_audit
+		(actor, role, action, target_type, target_id, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		entry.Actor, entry.Role, entry.Action, entry.TargetType, entry.TargetID, detail, created)
+	if err != nil {
+		return fmt.Errorf("insert admin audit: %w", err)
+	}
+	if id, err := result.LastInsertId(); err == nil {
+		entry.ID = id
+	}
+	entry.CreatedAt = created
+	return nil
+}
+
+// ListAdminAudit returns the newest administrative audit records first.
+func (s *SQLiteStore) ListAdminAudit(ctx context.Context, limit int) ([]esb.AdminAuditEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, actor, role, action, target_type, target_id, detail, created_at
+		FROM sys_admin_audit ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list admin audit: %w", err)
+	}
+	defer rows.Close()
+	items := make([]esb.AdminAuditEntry, 0)
+	for rows.Next() {
+		var item esb.AdminAuditEntry
+		if err := rows.Scan(&item.ID, &item.Actor, &item.Role, &item.Action,
+			&item.TargetType, &item.TargetID, &item.Detail, &item.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan admin audit: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate admin audit: %w", err)
+	}
+	return items, nil
 }
 
 // ensureSystemSchema creates the system table and migrates legacy layouts.
