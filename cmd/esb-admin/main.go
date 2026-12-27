@@ -186,6 +186,7 @@ func main() {
 		APIToken: cfg.APIToken, StrictSSRF: cfg.StrictSSRF, StrictSSRFSet: true, DisableStatic: true,
 	}, cfgRepo, auditRepo, cfgRepo, admin.NewHTTPRetryer(cfg.ProxyURL, cfg.InternalToken))
 	handler = syncproxy.HealthRoutes(handler, "admin", syncproxy.AdminReadyCheck(cfgRepo, auditRepo))
+	handler = admin.SecurityHeaders(handler)
 	handler = syncproxy.TraceMiddleware(handler, "Esb/Admin/HTTP")
 
 	if err := ensureBootstrapAccount(ctx, cfgRepo, logger); err != nil {
