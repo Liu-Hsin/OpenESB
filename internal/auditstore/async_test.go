@@ -348,3 +348,28 @@ func TestRecentFailuresWindow(t *testing.T) {
 		t.Fatalf("expired window = %d, want 0", got)
 	}
 }
+
+func TestRecentFailuresBucketsAggregateAndExpire(t *testing.T) {
+	store := &AsyncStore{}
+	base := time.Unix(1700000000, 0)
+	store.recordFailuresAt(base, 2)
+	store.recordFailuresAt(base.Add(300*time.Millisecond), 3)
+	if got := store.recentFailuresAt(base.Add(time.Second), time.Minute); got != 5 {
+		t.Fatalf("same bucket = %d, want 5", got)
+	}
+	store.recordFailuresAt(base.Add(10*time.Second), 4)
+	if got := store.recentFailuresAt(base.Add(10*time.Second), time.Minute); got != 9 {
+		t.Fatalf("combined = %d, want 9", got)
+	}
+	if got := store.recentFailuresAt(base.Add(10*time.Second), 0); got != 0 {
+		t.Fatalf("zero window = %d, want 0", got)
+	}
+	// 60s later the base bucket slot is reused; the old count must be dropped.
+	store.recordFailuresAt(base.Add(60*time.Second), 1)
+	if got := store.recentFailuresAt(base.Add(60*time.Second), time.Minute); got != 5 {
+		t.Fatalf("after slot reuse = %d, want 5", got)
+	}
+	if got := store.recentFailuresAt(base.Add(61*time.Second), 50*time.Second); got != 1 {
+		t.Fatalf("after window slides past bucket = %d, want 1", got)
+	}
+}

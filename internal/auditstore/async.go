@@ -68,15 +68,23 @@ type AsyncStore struct {
 	written       atomic.Int64
 	failed        atomic.Int64
 	windowMu      sync.Mutex
-	window        []failureTick
+	buckets       [failureBucketCount]failureBucket
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	once          sync.Once
 }
 
-type failureTick struct {
-	at time.Time
-	n  int64
+const (
+	// failureBucketCount fixed-width buckets cover failureBucketSpan, matching
+	// syncproxy's 60s readiness window. Recording touches one bucket and
+	// querying scans the fixed ring, so neither is O(number of failures).
+	failureBucketCount = 60
+	failureBucketWidth = time.Second
+)
+
+type failureBucket struct {
+	start time.Time
+	n     int64
 }
 
 var (
@@ -251,45 +259,59 @@ func (s *AsyncStore) dedupLookupTimeout() time.Duration {
 	return 200 * time.Millisecond
 }
 
-// recordFailures appends a failure sample for sliding-window readiness.
+// recordFailures adds a failure sample to the fixed bucket ring used for
+// readiness.
 func (s *AsyncStore) recordFailures(n int64) {
+	s.recordFailuresAt(time.Now(), n)
+}
+
+func (s *AsyncStore) recordFailuresAt(now time.Time, n int64) {
 	if n <= 0 {
 		return
 	}
-	now := time.Now()
+	start := now.Truncate(failureBucketWidth)
 	s.windowMu.Lock()
 	defer s.windowMu.Unlock()
-	s.window = append(s.window, failureTick{at: now, n: n})
-	s.pruneFailuresLocked(now)
+	bucket := &s.buckets[failureBucketSlot(start)]
+	if !bucket.start.Equal(start) {
+		bucket.start = start
+		bucket.n = 0
+	}
+	bucket.n += n
 }
 
 // RecentFailures returns the number of audit drops/failures within the given
 // window. Readiness uses this sliding window instead of the monotonic totals
-// so a transient MySQL outage cannot make a process permanently not_ready.
+// so a transient MySQL outage cannot make a process permanently not_ready. The
+// ring retains up to failureBucketCount*failureBucketWidth of history.
 func (s *AsyncStore) RecentFailures(window time.Duration) int64 {
-	now := time.Now()
+	return s.recentFailuresAt(time.Now(), window)
+}
+
+func (s *AsyncStore) recentFailuresAt(now time.Time, window time.Duration) int64 {
+	if window <= 0 {
+		return 0
+	}
+	cutoff := now.Add(-window)
 	s.windowMu.Lock()
 	defer s.windowMu.Unlock()
-	s.pruneFailuresLocked(now)
 	var total int64
-	for _, tick := range s.window {
-		if now.Sub(tick.at) <= window {
-			total += tick.n
+	for i := range s.buckets {
+		bucket := s.buckets[i]
+		if bucket.n > 0 && !bucket.start.Before(cutoff) {
+			total += bucket.n
 		}
 	}
 	return total
 }
 
-func (s *AsyncStore) pruneFailuresLocked(now time.Time) {
-	const maxAge = 10 * time.Minute
-	cutoff := now.Add(-maxAge)
-	i := 0
-	for i < len(s.window) && s.window[i].at.Before(cutoff) {
-		i++
+func failureBucketSlot(start time.Time) int {
+	slot := start.UnixNano() / int64(failureBucketWidth)
+	slot %= failureBucketCount
+	if slot < 0 {
+		slot += failureBucketCount
 	}
-	if i > 0 {
-		s.window = append([]failureTick(nil), s.window[i:]...)
-	}
+	return int(slot)
 }
 
 func (s *AsyncStore) GetByID(ctx context.Context, id int64) (*esb.CallLog, error) {
