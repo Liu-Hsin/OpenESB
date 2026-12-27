@@ -136,6 +136,19 @@ func (h *Handler) forward(
 	return h.clients.client(u, allowPrivateTarget).Do(req)
 }
 
+// blockedDefaultOutboundHeaders are credential-bearing headers that are not
+// forwarded when neither the process-wide nor the per-service allow list is
+// configured. They are only passed through when explicitly named in one of
+// the configured allow lists.
+var blockedDefaultOutboundHeaders = map[string]bool{
+	"authorization":       true,
+	"cookie":              true,
+	"x-api-key":           true,
+	"x-auth-token":        true,
+	"x-csrf-token":        true,
+	"proxy-authorization": true,
+}
+
 // allowedOutboundHeader decides whether an inbound header may travel
 // upstream.
 //
@@ -144,6 +157,11 @@ func (h *Handler) forward(
 // passed through, but it can never widen it beyond what the deployment
 // allows. Hop-by-hop headers and the X-ESB-* namespace are always refused
 // because they belong to the bus itself.
+//
+// When neither allow list is configured non-sensitive headers pass through,
+// but credential headers (Authorization, Cookie, X-Api-Key, X-Auth-Token,
+// X-CSRF-Token, Proxy-Authorization) are withheld unless they are explicitly
+// named in the process-wide or per-service allow list.
 func allowedOutboundHeader(name string, allowlist, serviceAllowlist []string) bool {
 	lower := strings.ToLower(name)
 	if lower == "host" || lower == "content-length" || lower == "connection" ||
@@ -157,7 +175,7 @@ func allowedOutboundHeader(name string, allowlist, serviceAllowlist []string) bo
 		return headerNameAllowed(name, serviceAllowlist)
 	}
 	if len(allowlist) == 0 {
-		return true
+		return !blockedDefaultOutboundHeaders[lower]
 	}
 	return headerNameAllowed(name, allowlist)
 }

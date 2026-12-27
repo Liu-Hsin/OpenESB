@@ -221,7 +221,8 @@ func TestDownstreamAuthIsNotAppliedWhenTypeIsNone(t *testing.T) {
 			service: esb.Service{
 				SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
 				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
-				AuthType: "none",
+				AuthType:           "none",
+				PassThroughHeaders: []string{"Authorization"},
 			},
 		}, audit)
 
@@ -303,5 +304,102 @@ func TestServiceIDHeaderRequiresXESBPrefix(t *testing.T) {
 		!strings.Contains(legacyResponse.Body.String(), "X-ESB-Service-Id") {
 		t.Fatalf("legacy Service-Id was not rejected with guidance: %d body=%s",
 			legacyResponse.Code, legacyResponse.Body.String())
+	}
+}
+
+func TestCredentialHeadersAreNotForwardedByDefault(t *testing.T) {
+	for _, name := range []string{"Authorization", "Cookie", "X-Api-Key", "X-Auth-Token", "X-CSRF-Token", "proxy-authorization"} {
+		if allowedOutboundHeader(name, nil, nil) {
+			t.Errorf("%s must not be forwarded when no allow list is configured", name)
+		}
+	}
+	if !allowedOutboundHeader("X-Trace-Id", nil, nil) {
+		t.Error("non-credential header should still be forwarded by default")
+	}
+	for _, name := range []string{"Authorization", "Cookie", "X-Api-Key", "X-Auth-Token", "X-CSRF-Token"} {
+		if !allowedOutboundHeader(name, []string{name}, nil) {
+			t.Errorf("%s should pass when named in the global allow list", name)
+		}
+		if !allowedOutboundHeader(name, nil, []string{name}) {
+			t.Errorf("%s should pass when named in the service allow list", name)
+		}
+	}
+	if allowedOutboundHeader("Authorization", []string{"X-Tenant"}, nil) {
+		t.Error("Authorization must not pass a global allow list that does not name it")
+	}
+	if allowedOutboundHeader("proxy-authorization", []string{"proxy-authorization"}, nil) {
+		t.Error("Proxy-Authorization is hop-by-hop and must never pass")
+	}
+}
+
+func TestCredentialsAreWithheldFromUpstreamWithoutAllowlist(t *testing.T) {
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{
+				SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+			},
+		}, &testAuditRepo{})
+
+	request := requestFor(upstream.URL)
+	request.Header.Set("Cookie", "sid=1")
+	request.Header.Set("X-Api-Key", "k")
+	request.Header.Set("X-Auth-Token", "t")
+	request.Header.Set("X-CSRF-Token", "c")
+	request.Header.Set("X-Trace-Id", "trace-1")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	for _, name := range []string{"Authorization", "Cookie", "X-Api-Key", "X-Auth-Token", "X-CSRF-Token"} {
+		if got := received.Get(name); got != "" {
+			t.Errorf("credential header %s leaked upstream: %q", name, got)
+		}
+	}
+	if received.Get("X-Trace-Id") != "trace-1" {
+		t.Fatalf("non-sensitive header was not forwarded: %v", received)
+	}
+}
+
+func TestExplicitAllowlistPermitsCredentialHeader(t *testing.T) {
+	var received http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler := NewHandler(HandlerConfig{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))},
+		&testConfigRepo{
+			system: esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
+			service: esb.Service{
+				SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+				PassThroughHeaders: []string{"Authorization"},
+			},
+		}, &testAuditRepo{})
+
+	request := requestFor(upstream.URL)
+	request.Header.Set("Authorization", "Bearer caller-token")
+	request.Header.Set("Cookie", "sid=1")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if received.Get("Authorization") != "Bearer caller-token" {
+		t.Fatalf("explicitly allowed Authorization not forwarded: %q", received.Get("Authorization"))
+	}
+	if received.Get("Cookie") != "" {
+		t.Fatalf("unlisted Cookie forwarded: %q", received.Get("Cookie"))
 	}
 }

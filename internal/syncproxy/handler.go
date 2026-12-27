@@ -15,6 +15,10 @@ import (
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
+// maxSrcPathRunes matches the esb_call_log.src_path VARCHAR(512) column so an
+// oversized request URI can never poison a batched audit insert.
+const maxSrcPathRunes = 512
+
 type Handler struct {
 	cfg       HandlerConfig
 	cfgRepo   esb.ConfigRepo
@@ -57,9 +61,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	base := esb.CallLog{
 		RequestID: requestID, SystemCode: systemName, ServiceID: serviceID,
-		SrcPath: r.URL.RequestURI(), HTTPMethod: method,
+		SrcPath: truncateRunes(r.URL.RequestURI(), maxSrcPathRunes), HTTPMethod: method,
 		ReqHeaders: auditHeaders(r.Header, h.cfg.SensitiveHeaders),
-		ReqParams:  cloneValues(r.URL.Query()),
+		ReqParams:  maskAuditParams(r.URL.Query(), h.cfg.AuditMaskFields),
 		ReqBody:    encodeBody(maskAuditBody(requestBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type"))),
 		ESBStatus:  "REJECTED", AttemptNo: 1, CreatedAt: time.Now().UnixMilli(),
 	}
@@ -124,7 +128,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
-	if err := authenticateInbound(r.Header, requestID, system.SystemCode, serviceID, requestBody, *h.cfg.DataAuth); err != nil {
+	if err := authenticateInbound(r.Header, method, requestID, system.SystemCode, serviceID,
+		r.URL.Path, r.URL.Query().Encode(), requestBody, *h.cfg.DataAuth); err != nil {
 		base.ErrorMsg = "inbound authentication failed: " + err.Error()
 		reject(http.StatusUnauthorized, "ESB_40101", "inbound authentication failed")
 		return
@@ -192,13 +197,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusNotFound, "ESB_40401", "service method is invalid")
 		return
 	}
-	if allowed, wait := h.limiter.allow(system.SystemCode+"/"+serviceID, time.Now()); !allowed {
+	breakerKey := tenantKey(system.SystemCode, serviceID)
+	if allowed, wait := h.limiter.allow(breakerKey, time.Now()); !allowed {
 		base.ErrorMsg = "rate limit exceeded"
 		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSeconds(wait), 10))
 		reject(http.StatusTooManyRequests, "ESB_42901", base.ErrorMsg)
 		return
 	}
-	if !h.breakers.allow(serviceID) {
+	if !h.breakers.allow(breakerKey) {
 		base.ErrorMsg = "upstream circuit open"
 		reject(http.StatusServiceUnavailable, "ESB_50301", base.ErrorMsg)
 		return
@@ -221,7 +227,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	breakerRecord := false
 	defer func() {
 		if breakerRecord {
-			h.breakers.record(serviceID, breakerOutcome)
+			h.breakers.record(breakerKey, breakerOutcome)
 		}
 	}()
 	breakerRecord = true
@@ -384,10 +390,13 @@ func writeErrorResponse(w http.ResponseWriter, status int, code, message, reques
 }
 
 func serviceTimeout(serviceMS, maxMS int) time.Duration {
+	if maxMS <= 0 {
+		maxMS = 30000
+	}
 	if serviceMS <= 0 {
 		serviceMS = 10000
 	}
-	if maxMS <= 0 || serviceMS > maxMS {
+	if serviceMS > maxMS {
 		serviceMS = maxMS
 	}
 	return time.Duration(serviceMS) * time.Millisecond
@@ -399,6 +408,22 @@ func cloneValues(values url.Values) map[string][]string {
 		out[key] = append([]string(nil), value...)
 	}
 	return out
+}
+
+// truncateRunes returns s cut to at most max runes without splitting a
+// multi-byte UTF-8 sequence.
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	count := 0
+	for index := range s {
+		if count == max {
+			return s[:index]
+		}
+		count++
+	}
+	return s
 }
 
 func readLimited(body io.Reader, limit int64) ([]byte, bool, error) {

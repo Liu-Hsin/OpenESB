@@ -84,11 +84,13 @@ func transformJSON(body []byte, contentType, ruleJSON string, request bool) ([]b
 			return nil, err
 		}
 	}
-	encoded, err := json.Marshal(object)
-	if err != nil {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(object); err != nil {
 		return nil, err
 	}
-	return encoded, nil
+	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
 }
 
 func validTransformPath(path string) bool {

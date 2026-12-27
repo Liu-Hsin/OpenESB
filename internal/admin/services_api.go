@@ -4,13 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/openesb/forwardmq/pkg/esb"
+	"github.com/openesb/forwardmq/pkg/netguard"
 )
 
 func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +135,7 @@ func (h *handler) validService(service esb.Service) bool {
 	if service.SystemID < 1 || strings.TrimSpace(service.ServiceID) == "" ||
 		len(service.ServiceID) > 128 || len(service.ServiceName) > 255 ||
 		len(service.Description) > 4096 ||
+		utf8.RuneCountInString(service.TargetURL) > 2048 ||
 		service.TimeoutMS < 1 || service.TimeoutMS > 300000 {
 		return false
 	}
@@ -157,22 +159,10 @@ func (h *handler) validService(service esb.Service) bool {
 		return false
 	}
 	if h.cfg.StrictSSRF {
-		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-		if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-			strings.HasSuffix(host, ".local") || host == "metadata" ||
-			host == "metadata.google.internal" {
+		// Share the data plane's host/IP policy so an admin can only save a
+		// target the proxy would accept at runtime.
+		if err := netguard.ValidateHost(u.Hostname(), service.AllowPrivateTarget); err != nil {
 			return false
-		}
-		if ip := net.ParseIP(host); ip != nil {
-			ip4 := ip.To4()
-			if (ip4 != nil && (ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast() ||
-				ip4.IsUnspecified() || ip4.IsMulticast())) ||
-				(ip4 == nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-					ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())) {
-				if !service.AllowPrivateTarget || !ip.IsPrivate() {
-					return false
-				}
-			}
 		}
 	}
 	if strings.TrimSpace(service.TransformRuleJSON) != "" {
@@ -193,9 +183,27 @@ func (h *handler) validService(service esb.Service) bool {
 			}
 		}
 		if err != nil ||
-			(len(value.RequestMap) == 0 && len(value.ResponseMap) == 0) {
+			(len(value.RequestMap) == 0 && len(value.ResponseMap) == 0) ||
+			hasTransformSourcePrefixConflict(value.RequestMap) ||
+			hasTransformSourcePrefixConflict(value.ResponseMap) {
 			return false
 		}
 	}
 	return true
+}
+
+// hasTransformSourcePrefixConflict reports whether one mapping source path is
+// a dotted prefix of another (for example "a" and "a.b"). transformJSON
+// processes sources in sorted order and removes a mapped parent subtree, so a
+// nested source would otherwise be silently dropped.
+func hasTransformSourcePrefixConflict(mappings map[string]string) bool {
+	for source := range mappings {
+		parts := strings.Split(source, ".")
+		for i := 1; i < len(parts); i++ {
+			if _, exists := mappings[strings.Join(parts[:i], ".")]; exists {
+				return true
+			}
+		}
+	}
+	return false
 }

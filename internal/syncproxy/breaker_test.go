@@ -2,6 +2,8 @@ package syncproxy
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,10 +28,120 @@ func circuitTestConfig() HandlerConfig {
 func TestServiceBreakersDisabled(t *testing.T) {
 	breakers := newServiceBreakers(HandlerConfig{})
 	for i := 0; i < 10; i++ {
-		if !breakers.allow("SVC") {
+		if !breakers.allow(tenantKey("A", "SVC")) {
 			t.Fatal("disabled breakers must allow every call")
 		}
-		breakers.record("SVC", false)
+		breakers.record(tenantKey("A", "SVC"), false)
+	}
+}
+
+func TestServiceBreakerKeysAreScopedByTenant(t *testing.T) {
+	if got := tenantKey("A", "SVC"); got != "A/SVC" {
+		t.Fatalf("tenantKey = %q, want A/SVC", got)
+	}
+	breakers := newServiceBreakers(circuitTestConfig())
+	keyA, keyB := tenantKey("A", "SVC"), tenantKey("B", "SVC")
+	for i := 0; i < 2; i++ {
+		if !breakers.allow(keyA) {
+			t.Fatal("failures before the threshold must be allowed through")
+		}
+		breakers.record(keyA, false)
+	}
+	if breakers.allow(keyA) {
+		t.Fatal("system A breaker should be open")
+	}
+	if !breakers.allow(keyB) {
+		t.Fatal("system B breaker must stay closed when only system A failed")
+	}
+}
+
+type multiSystemRepo struct {
+	systems  map[string]esb.System
+	services []esb.Service
+}
+
+func (m *multiSystemRepo) GetSystemByCode(_ context.Context, code string) (*esb.System, error) {
+	system, ok := m.systems[code]
+	if !ok {
+		return nil, esb.ErrNotFound
+	}
+	return &system, nil
+}
+
+func (m *multiSystemRepo) GetService(_ context.Context, systemID int64, serviceID string) (*esb.Service, error) {
+	for _, service := range m.services {
+		if service.SystemID == systemID && service.ServiceID == serviceID {
+			copied := service
+			return &copied, nil
+		}
+	}
+	return nil, esb.ErrNotFound
+}
+
+func (m *multiSystemRepo) GetServiceByID(context.Context, int64) (*esb.Service, error) {
+	return nil, esb.ErrNotFound
+}
+func (m *multiSystemRepo) ListSystems(context.Context) ([]esb.System, error) { return nil, nil }
+func (m *multiSystemRepo) CreateSystem(context.Context, *esb.System) error   { return nil }
+func (m *multiSystemRepo) UpdateSystem(context.Context, *esb.System) error   { return nil }
+func (m *multiSystemRepo) DeleteSystem(context.Context, int64) error         { return nil }
+func (m *multiSystemRepo) ListServices(context.Context, int64) ([]esb.Service, error) {
+	return nil, nil
+}
+func (m *multiSystemRepo) CreateService(context.Context, *esb.Service) error { return nil }
+func (m *multiSystemRepo) UpdateService(context.Context, *esb.Service) error { return nil }
+func (m *multiSystemRepo) DeleteService(context.Context, int64) error        { return nil }
+
+func TestCircuitBreakerIsIsolatedPerSystem(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer healthy.Close()
+
+	repo := &multiSystemRepo{
+		systems: map[string]esb.System{
+			"A": {ID: 1, SystemCode: "A", Enabled: true},
+			"B": {ID: 2, SystemCode: "B", Enabled: true},
+		},
+		services: []esb.Service{
+			{ID: 11, SystemID: 1, ServiceID: "SVC", TargetURL: failing.URL,
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true},
+			{ID: 12, SystemID: 2, ServiceID: "SVC", TargetURL: healthy.URL,
+				HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true},
+		},
+	}
+	handler := NewHandler(circuitTestConfig(), repo, &testAuditRepo{})
+	request := func(system, requestID string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/Esb/Service/"+system, strings.NewReader(`{}`))
+		r.Header.Set("X-ESB-System-Name", system)
+		r.Header.Set("X-ESB-Service-Id", "SVC")
+		r.Header.Set("X-ESB-Request-Id", requestID)
+		return r
+	}
+
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, request("A", fmt.Sprintf("req-a-%d", i)))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("system A call %d status=%d, want 500", i, rec.Code)
+		}
+	}
+	openRec := httptest.NewRecorder()
+	handler.ServeHTTP(openRec, request("A", "req-a-open"))
+	if openRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("system A circuit should be open, got %d", openRec.Code)
+	}
+
+	healthyRec := httptest.NewRecorder()
+	handler.ServeHTTP(healthyRec, request("B", "req-b-1"))
+	if healthyRec.Code != http.StatusOK || !strings.Contains(healthyRec.Body.String(), `"ok":true`) {
+		t.Fatalf("system B was affected by system A's circuit: %d %s", healthyRec.Code, healthyRec.Body.String())
 	}
 }
 

@@ -33,10 +33,14 @@ type DataAuthConfig struct {
 }
 
 // DataAuthConfigFromEnv reads ESB_DATA_AUTH_SECRET and ESB_DATA_AUTH_REQUIRED.
+// When ESB_DATA_AUTH_REQUIRED is unset or empty, requiring authentication is
+// derived from the presence of ESB_DATA_AUTH_SECRET so a configured secret is
+// never silently ignored. An explicit true/false value always wins.
 func DataAuthConfigFromEnv() DataAuthConfig {
+	secret := strings.TrimSpace(os.Getenv("ESB_DATA_AUTH_SECRET"))
 	return DataAuthConfig{
-		Secret:   strings.TrimSpace(os.Getenv("ESB_DATA_AUTH_SECRET")),
-		Required: parseEnvBool("ESB_DATA_AUTH_REQUIRED", false),
+		Secret:   secret,
+		Required: parseEnvBool("ESB_DATA_AUTH_REQUIRED", secret != ""),
 	}
 }
 
@@ -57,37 +61,37 @@ func deriveDataAuthKey(secret, systemCode string) []byte {
 	return mac.Sum(nil)
 }
 
-// inboundSignaturePayload builds the canonical string covered by a signature:
-// request_id + "\n" + system_code + "\n" + service_id + "\n" + timestamp + "\n" + body.
-func inboundSignaturePayload(requestID, systemCode, serviceID, timestamp string, body []byte) []byte {
+// inboundSignaturePayload builds the canonical string covered by a signature.
+// Fields are joined with '\n': method, request_id, system_code, service_id,
+// timestamp, path, canonical (sorted) query string, body. Binding the method,
+// path and query prevents a valid signature from being replayed against a
+// different HTTP method or with extra query parameters.
+func inboundSignaturePayload(method, requestID, systemCode, serviceID, timestamp, path, query string, body []byte) []byte {
 	var builder strings.Builder
-	builder.Grow(len(requestID) + len(systemCode) + len(serviceID) + len(timestamp) + len(body) + 4)
-	builder.WriteString(requestID)
-	builder.WriteByte('\n')
-	builder.WriteString(systemCode)
-	builder.WriteByte('\n')
-	builder.WriteString(serviceID)
-	builder.WriteByte('\n')
-	builder.WriteString(timestamp)
-	builder.WriteByte('\n')
+	builder.Grow(len(method) + len(requestID) + len(systemCode) + len(serviceID) +
+		len(timestamp) + len(path) + len(query) + len(body) + 7)
+	for _, field := range []string{method, requestID, systemCode, serviceID, timestamp, path, query} {
+		builder.WriteString(field)
+		builder.WriteByte('\n')
+	}
 	builder.Write(body)
 	return []byte(builder.String())
 }
 
-func computeInboundSignature(secret, requestID, systemCode, serviceID, timestamp string, body []byte) []byte {
+func computeInboundSignature(secret, method, requestID, systemCode, serviceID, timestamp, path, query string, body []byte) []byte {
 	mac := hmac.New(sha256.New, deriveDataAuthKey(secret, systemCode))
-	_, _ = mac.Write(inboundSignaturePayload(requestID, systemCode, serviceID, timestamp, body))
+	_, _ = mac.Write(inboundSignaturePayload(method, requestID, systemCode, serviceID, timestamp, path, query, body))
 	return mac.Sum(nil)
 }
 
-func signInboundRequest(secret, requestID, systemCode, serviceID, timestamp string, body []byte) string {
+func signInboundRequest(secret, method, requestID, systemCode, serviceID, timestamp, path, query string, body []byte) string {
 	return inboundSignaturePrefix + hex.EncodeToString(
-		computeInboundSignature(secret, requestID, systemCode, serviceID, timestamp, body))
+		computeInboundSignature(secret, method, requestID, systemCode, serviceID, timestamp, path, query, body))
 }
 
 // authenticateInbound verifies the timestamp window and constant-time HMAC
 // signature of an inbound request. It is a no-op unless Required is true.
-func authenticateInbound(header http.Header, requestID, systemCode, serviceID string, body []byte, cfg DataAuthConfig) error {
+func authenticateInbound(header http.Header, method, requestID, systemCode, serviceID, path, query string, body []byte, cfg DataAuthConfig) error {
 	if !cfg.Required {
 		return nil
 	}
@@ -122,7 +126,7 @@ func authenticateInbound(header http.Header, requestID, systemCode, serviceID st
 	if err != nil || len(provided) != sha256.Size {
 		return errors.New("invalid X-ESB-Signature")
 	}
-	expected := computeInboundSignature(cfg.Secret, requestID, systemCode, serviceID, timestamp, body)
+	expected := computeInboundSignature(cfg.Secret, method, requestID, systemCode, serviceID, timestamp, path, query, body)
 	if !hmac.Equal(provided, expected) {
 		return errors.New("inbound signature mismatch")
 	}

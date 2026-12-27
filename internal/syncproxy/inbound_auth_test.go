@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,7 +34,8 @@ func signTestRequest(t *testing.T, req *http.Request, secret, systemCode, servic
 	t.Helper()
 	requestID := strings.TrimSpace(req.Header.Get("X-ESB-Request-Id"))
 	req.Header.Set(inboundTimestampHeader, timestamp)
-	req.Header.Set(inboundSignatureHeader, signInboundRequest(secret, requestID, systemCode, serviceID, timestamp, body))
+	req.Header.Set(inboundSignatureHeader, signInboundRequest(secret, req.Method, requestID, systemCode, serviceID,
+		timestamp, req.URL.Path, req.URL.Query().Encode(), body))
 }
 
 func rejectedWith401(t *testing.T, rec *httptest.ResponseRecorder) {
@@ -99,7 +101,22 @@ func TestInboundAuthFailuresAuditAndMetric(t *testing.T) {
 			name:   "wrong signature",
 			secret: testDataAuthSecret,
 			mutate: func(req *http.Request) {
-				req.Header.Set(inboundSignatureHeader, signInboundRequest("other-secret", "req-1", "A", "SVC", validTimestamp, body))
+				req.Header.Set(inboundSignatureHeader, signInboundRequest("other-secret", req.Method, "req-1", "A", "SVC",
+					validTimestamp, req.URL.Path, req.URL.Query().Encode(), body))
+			},
+		},
+		{
+			name:   "method tampering",
+			secret: testDataAuthSecret,
+			mutate: func(req *http.Request) {
+				req.Method = http.MethodGet
+			},
+		},
+		{
+			name:   "query tampering",
+			secret: testDataAuthSecret,
+			mutate: func(req *http.Request) {
+				req.URL.RawQuery = req.URL.RawQuery + "&injected=1"
 			},
 		},
 		{
@@ -193,6 +210,40 @@ func TestInboundAuthDisabledBypassesCheck(t *testing.T) {
 	}
 }
 
+func TestInboundSignatureBindsMethodPathAndCanonicalQuery(t *testing.T) {
+	now := time.Now()
+	timestamp := strconv.FormatInt(now.Unix(), 10)
+	body := []byte(`{"hello":"world"}`)
+	cfg := DataAuthConfig{Secret: testDataAuthSecret, Required: true, Now: func() time.Time { return now }}
+	sign := func(method, path, query string) http.Header {
+		header := make(http.Header)
+		header.Set(inboundTimestampHeader, timestamp)
+		header.Set(inboundSignatureHeader, signInboundRequest(testDataAuthSecret,
+			method, "req-1", "A", "SVC", timestamp, path, query, body))
+		return header
+	}
+
+	matching := sign("POST", "/Esb/Service/A", "x=1&x=2")
+	if err := authenticateInbound(matching, "POST", "req-1", "A", "SVC",
+		"/Esb/Service/A", "x=1&x=2", body, cfg); err != nil {
+		t.Fatalf("matching request rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name            string
+		method, path, q string
+	}{
+		{"method", "GET", "/Esb/Service/A", "x=1&x=2"},
+		{"path", "POST", "/Esb/Service/A/other", "x=1&x=2"},
+		{"query", "POST", "/Esb/Service/A", "x=1&x=2&injected=1"},
+	} {
+		if err := authenticateInbound(matching, tc.method, "req-1", "A", "SVC",
+			tc.path, tc.q, body, cfg); err == nil {
+			t.Errorf("%s tampering accepted", tc.name)
+		}
+	}
+
+}
+
 func TestInboundAuthKeyDerivationAndEnv(t *testing.T) {
 	keyA := deriveDataAuthKey(testDataAuthSecret, "A")
 	keyB := deriveDataAuthKey(testDataAuthSecret, "B")
@@ -210,5 +261,47 @@ func TestInboundAuthKeyDerivationAndEnv(t *testing.T) {
 	t.Setenv("ESB_DATA_AUTH_REQUIRED", "false")
 	if DataAuthConfigFromEnv().Required {
 		t.Fatal("required should default to false")
+	}
+}
+
+func TestDataAuthConfigFromEnvInfersRequiredFromSecret(t *testing.T) {
+	cases := []struct {
+		name          string
+		secret        string
+		requiredEnv   string
+		requiredIsSet bool
+		wantRequired  bool
+	}{
+		{"secret without required flag requires auth", "s3cret", "", false, true},
+		{"secret with empty required flag requires auth", "s3cret", "", true, true},
+		{"explicit true requires auth", "s3cret", "true", true, true},
+		{"explicit false disables even with secret", "s3cret", "false", true, false},
+		{"no secret and unset flag stays disabled", "", "", false, false},
+		{"no secret and empty flag stays disabled", "", "", true, false},
+		{"no secret and explicit true fails closed", "", "true", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ESB_DATA_AUTH_SECRET", tc.secret)
+			if tc.requiredIsSet {
+				t.Setenv("ESB_DATA_AUTH_REQUIRED", tc.requiredEnv)
+			} else {
+				previous, had := os.LookupEnv("ESB_DATA_AUTH_REQUIRED")
+				if err := os.Unsetenv("ESB_DATA_AUTH_REQUIRED"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if had {
+						_ = os.Setenv("ESB_DATA_AUTH_REQUIRED", previous)
+					} else {
+						_ = os.Unsetenv("ESB_DATA_AUTH_REQUIRED")
+					}
+				})
+			}
+			if got := DataAuthConfigFromEnv().Required; got != tc.wantRequired {
+				t.Fatalf("Required = %v, want %v (secret=%q required=%q set=%v)",
+					got, tc.wantRequired, tc.secret, tc.requiredEnv, tc.requiredIsSet)
+			}
+		})
 	}
 }
