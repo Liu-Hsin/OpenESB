@@ -189,3 +189,100 @@ func TestInternalRetryRouteAbsentWithoutToken(t *testing.T) {
 		t.Fatalf("want 404 when ESB_INTERNAL_TOKEN is unset, got %d", rec.Code)
 	}
 }
+
+func newMetricsTestHandler(t *testing.T, token string) http.Handler {
+	t.Helper()
+	cfgRepo, err := configstore.NewSQLite(configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cfgRepo.Close() })
+	return newHandler(proxyConfig{StrictSSRF: true, MetricsToken: token}, cfgRepo, noopAuditRepo{}, nil)
+}
+
+func TestMetricsAllowsLoopbackWithoutToken(t *testing.T) {
+	h := newMetricsTestHandler(t, "")
+	for _, remote := range []string{"127.0.0.1:5555", "[::1]:5555", "127.0.0.2:5555"} {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.RemoteAddr = remote
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("loopback %s: status=%d body=%s", remote, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+			t.Fatalf("loopback %s: content-type=%q", remote, ct)
+		}
+	}
+}
+
+func TestMetricsRejectsRemoteWithoutToken(t *testing.T) {
+	h := newMetricsTestHandler(t, "")
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.RemoteAddr = "203.0.113.9:4321"
+	req.Header.Set("X-Metrics-Token", "anything")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("remote without configured token: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || payload["code"] != "FORBIDDEN" {
+		t.Fatalf("unexpected forbidden body: %s (%v)", rec.Body.String(), err)
+	}
+}
+
+func TestMetricsTokenAuthentication(t *testing.T) {
+	h := newMetricsTestHandler(t, "s3cr3t")
+	cases := []struct {
+		name       string
+		remote     string
+		header     string
+		value      string
+		wantStatus int
+	}{
+		{"remote no header", "203.0.113.9:4321", "", "", http.StatusForbidden},
+		{"remote wrong token", "203.0.113.9:4321", "X-Metrics-Token", "wrong", http.StatusForbidden},
+		{"remote metrics header", "203.0.113.9:4321", "X-Metrics-Token", "s3cr3t", http.StatusOK},
+		{"remote bearer", "203.0.113.9:4321", "Authorization", "Bearer s3cr3t", http.StatusOK},
+		{"remote bearer lowercase", "203.0.113.9:4321", "Authorization", "bearer s3cr3t", http.StatusOK},
+		{"remote wrong bearer", "203.0.113.9:4321", "Authorization", "Bearer nope", http.StatusForbidden},
+		{"loopback no token", "127.0.0.1:4321", "", "", http.StatusOK},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.RemoteAddr = tc.remote
+		if tc.header != "" {
+			req.Header.Set(tc.header, tc.value)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.wantStatus {
+			t.Errorf("%s: status=%d want %d body=%s", tc.name, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+	}
+}
+
+func TestMetricsAuthDoesNotAffectHealthEndpoints(t *testing.T) {
+	h := newMetricsTestHandler(t, "s3cr3t")
+	for _, path := range []string{"/healthz", "/healthz/live", "/healthz/ready"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "203.0.113.9:4321"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s from remote: status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestLoadConfigReadsMetricsToken(t *testing.T) {
+	t.Setenv("ESB_METRICS_TOKEN", "  top-secret  ")
+	if got := loadConfig().MetricsToken; got != "top-secret" {
+		t.Fatalf("MetricsToken = %q, want top-secret", got)
+	}
+	t.Setenv("ESB_METRICS_TOKEN", "")
+	if got := loadConfig().MetricsToken; got != "" {
+		t.Fatalf("MetricsToken = %q, want empty", got)
+	}
+}
