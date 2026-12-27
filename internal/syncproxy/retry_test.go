@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openesb/forwardmq/pkg/esb"
 )
@@ -255,4 +256,103 @@ func TestRetryMasksAuditBodiesAndParams(t *testing.T) {
 
 func base64Encode(raw []byte) string {
 	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func TestRetryRateLimited(t *testing.T) {
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	audit := &testAuditRepo{}
+	handler := newRetryTestHandler(HandlerConfig{GlobalQPS: 1}, upstream.URL, audit)
+	if _, err := handler.Retry(context.Background(), retryCandidate()); err != nil {
+		t.Fatalf("first retry should pass: %v", err)
+	}
+	_, err := handler.Retry(context.Background(), retryCandidate())
+	if err == nil || !strings.Contains(err.Error(), "rate limit") {
+		t.Fatalf("second retry err=%v, want rate limit error", err)
+	}
+	if upstreamHits != 1 {
+		t.Fatalf("upstream hits=%d, want 1", upstreamHits)
+	}
+}
+
+func TestRetryCircuitBreaker(t *testing.T) {
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer upstream.Close()
+	cfg := HandlerConfig{
+		CircuitEnabled:    true,
+		CircuitWindow:     10 * time.Second,
+		CircuitErrorRate:  0.5,
+		CircuitMinSamples: 1,
+		CircuitCooldown:   time.Minute,
+		CircuitProbes:     1,
+	}
+	audit := &testAuditRepo{}
+	handler := newRetryTestHandler(cfg, upstream.URL, audit)
+	if _, err := handler.Retry(context.Background(), retryCandidate()); err == nil {
+		t.Fatal("first retry against 500 should fail")
+	}
+	_, err := handler.Retry(context.Background(), retryCandidate())
+	if err == nil || !strings.Contains(err.Error(), "circuit open") {
+		t.Fatalf("second retry err=%v, want circuit open", err)
+	}
+	if upstreamHits != 1 {
+		t.Fatalf("upstream hits=%d, want 1", upstreamHits)
+	}
+}
+
+func TestRetryCircuitCountsSub500AsSuccess(t *testing.T) {
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+	cfg := HandlerConfig{
+		CircuitEnabled:    true,
+		CircuitWindow:     10 * time.Second,
+		CircuitErrorRate:  0.5,
+		CircuitMinSamples: 1,
+		CircuitCooldown:   time.Minute,
+		CircuitProbes:     1,
+	}
+	handler := newRetryTestHandler(cfg, upstream.URL, &testAuditRepo{})
+	for i := 0; i < 2; i++ {
+		if _, err := handler.Retry(context.Background(), retryCandidate()); err == nil {
+			t.Fatalf("attempt %d: 404 should surface as error", i)
+		}
+	}
+	if upstreamHits != 2 {
+		t.Fatalf("upstream hits=%d, want 2 (404 must not open breaker)", upstreamHits)
+	}
+}
+
+func TestRetryAttemptCap(t *testing.T) {
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	handler := newRetryTestHandler(HandlerConfig{}, upstream.URL, &testAuditRepo{})
+	old := retryCandidate()
+	old.AttemptNo = maxRetryAttempts
+	_, err := handler.Retry(context.Background(), old)
+	if err == nil || !strings.Contains(err.Error(), "attempt") {
+		t.Fatalf("err=%v, want attempt limit error", err)
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("upstream hits=%d, want 0", upstreamHits)
+	}
+	old.AttemptNo = maxRetryAttempts - 1
+	if _, err := handler.Retry(context.Background(), old); err != nil {
+		t.Fatalf("attempt below cap should be allowed: %v", err)
+	}
 }

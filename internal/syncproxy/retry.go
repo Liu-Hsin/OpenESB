@@ -22,6 +22,9 @@ import (
 // the audit record.
 var ErrMaskedRecordRetryRefused = errors.New("record contains masked fields and cannot be retried")
 
+// maxRetryAttempts caps how many times a single call may be retried.
+const maxRetryAttempts = 5
+
 func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, error) {
 	if old == nil {
 		return nil, errors.New("call log is required")
@@ -29,6 +32,9 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	recordRetry()
 	if h.cfgRepo == nil || h.auditRepo == nil {
 		return nil, errors.New("configuration and audit repositories are required")
+	}
+	if old.AttemptNo >= maxRetryAttempts {
+		return nil, fmt.Errorf("retry attempt limit reached: attempt_no %d (max %d)", old.AttemptNo, maxRetryAttempts)
 	}
 	if h.recordContainsMaskedData(old) {
 		return nil, fmt.Errorf("%w (request %s)", ErrMaskedRecordRetryRefused, old.RequestID)
@@ -40,6 +46,15 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	service, err := h.cfgRepo.GetService(ctx, system.ID, old.ServiceID)
 	if err != nil || service == nil || !service.Enabled {
 		return nil, fmt.Errorf("retry service unavailable: %w", errOrNotFound(err))
+	}
+	// Manual retries share the main path's resilience controls so a holder of
+	// logs:retry cannot bypass rate limits or hammer an unhealthy upstream.
+	resilienceKey := system.SystemCode + "/" + old.ServiceID
+	if allowed, _ := h.limiter.allow(resilienceKey, time.Now()); !allowed {
+		return nil, errors.New("retry rate limit exceeded")
+	}
+	if !h.breakers.allow(resilienceKey) {
+		return nil, errors.New("upstream circuit open")
 	}
 	requestID, err := newRequestID()
 	if err != nil {
@@ -99,11 +114,22 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	inbound := &http.Request{URL: inboundURL, Header: headers}
 	ruleJSON := service.TransformRuleJSON
 	forwardBody := requestBody
+	breakerOutcome := false
+	breakerRecord := false
+	defer func() {
+		if breakerRecord {
+			h.breakers.record(resilienceKey, breakerOutcome)
+		}
+	}()
 	started := time.Now()
 	retryCtx, cancel := context.WithTimeout(ctx, serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
+	breakerRecord = true
 	response, err := h.forward(retryCtx, target, call.HTTPMethod, inbound, forwardBody,
 		system.SystemCode, old.ServiceID, call.RequestID, service.AllowPrivateTarget, *service)
+	if err == nil && response != nil {
+		breakerOutcome = response.StatusCode < 500
+	}
 	call.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
 		call.ErrorMsg = err.Error()
