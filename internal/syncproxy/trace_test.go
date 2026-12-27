@@ -1,12 +1,14 @@
 package syncproxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -17,6 +19,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -504,5 +507,108 @@ func TestServeHTTPSpanIgnoresUnsafePathSystemCode(t *testing.T) {
 	}
 	if got := attrs["esb.request_id"]; len([]rune(got)) != maxSpanAttrRunes {
 		t.Fatalf("request id runes = %d, want %d", len([]rune(got)), maxSpanAttrRunes)
+	}
+}
+
+type stubHijacker struct {
+	http.ResponseWriter
+	err      error
+	hijacked bool
+}
+
+func (s *stubHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	s.hijacked = true
+	return nil, nil, s.err
+}
+
+type plainResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *plainResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *plainResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *plainResponseWriter) WriteHeader(code int)        { w.status = code }
+
+func TestStatusRecorderSupportsUnwrapFlushAndHijack(t *testing.T) {
+	underlying := httptest.NewRecorder()
+	rec := &statusRecorder{ResponseWriter: underlying, status: http.StatusOK}
+	if rec.Unwrap() != underlying {
+		t.Fatal("Unwrap must return the wrapped ResponseWriter")
+	}
+	rec.WriteHeader(http.StatusAccepted)
+	if rec.status != http.StatusAccepted || underlying.Code != http.StatusAccepted {
+		t.Fatalf("status=%d underlying=%d, want 202", rec.status, underlying.Code)
+	}
+	rec.Flush()
+	if !underlying.Flushed {
+		t.Fatal("Flush was not forwarded to the wrapped http.Flusher")
+	}
+	if _, _, err := rec.Hijack(); err == nil {
+		t.Fatal("Hijack on a non-hijackable writer must return an error")
+	}
+
+	// Flushing a wrapped writer without http.Flusher must not panic.
+	(&statusRecorder{ResponseWriter: &plainResponseWriter{}, status: http.StatusOK}).Flush()
+
+	sentinel := errors.New("test hijack")
+	hijacker := &stubHijacker{ResponseWriter: underlying, err: sentinel}
+	rec = &statusRecorder{ResponseWriter: hijacker, status: http.StatusOK}
+	if _, _, err := rec.Hijack(); !errors.Is(err, sentinel) {
+		t.Fatalf("Hijack err = %v, want %v", err, sentinel)
+	}
+	if !hijacker.hijacked {
+		t.Fatal("Hijack was not delegated to the wrapped http.Hijacker")
+	}
+}
+
+func TestTraceMiddlewareMarksHTTPErrors(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	useTestTracerProvider(t, tp)
+
+	cases := []struct {
+		status    int
+		outcome   string
+		wantError bool
+	}{
+		{http.StatusOK, "OK", false},
+		{http.StatusNoContent, "OK", false},
+		{http.StatusBadRequest, "HTTP_ERROR", true},
+		{http.StatusInternalServerError, "HTTP_ERROR", true},
+	}
+	for _, tc := range cases {
+		handler := TraceMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+		}), "Admin/Test")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/test", nil))
+		if rec.Code != tc.status {
+			t.Fatalf("response status=%d, want %d", rec.Code, tc.status)
+		}
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != len(cases) {
+		t.Fatalf("span count=%d, want %d", len(spans), len(cases))
+	}
+	for i, tc := range cases {
+		attrs := attributeMap(spans[i].Attributes)
+		if attrs["esb.outcome"] != tc.outcome {
+			t.Errorf("status %d: esb.outcome = %q, want %q", tc.status, attrs["esb.outcome"], tc.outcome)
+		}
+		if attrs["http.status_code"] != strconv.Itoa(tc.status) {
+			t.Errorf("status %d: http.status_code = %q", tc.status, attrs["http.status_code"])
+		}
+		if gotError := spans[i].Status.Code == codes.Error; gotError != tc.wantError {
+			t.Errorf("status %d: span error=%v, want %v", tc.status, gotError, tc.wantError)
+		}
 	}
 }

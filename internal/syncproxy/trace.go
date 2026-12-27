@@ -1,7 +1,10 @@
 package syncproxy
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -263,7 +266,11 @@ func TraceMiddleware(next http.Handler, spanName string) http.Handler {
 		defer span.End()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r.WithContext(ctx))
-		SetSpanResult(span, "OK", rec.status)
+		outcome := "OK"
+		if rec.status >= 400 {
+			outcome = "HTTP_ERROR"
+		}
+		SetSpanResult(span, outcome, rec.status)
 	})
 }
 
@@ -272,7 +279,32 @@ type statusRecorder struct {
 	status int
 }
 
+// Unwrap exposes the wrapped ResponseWriter to http.ResponseController.
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+// Flush implements http.Flusher by delegating to the wrapped ResponseWriter
+// when it supports flushing.
+func (r *statusRecorder) Flush() {
+	if flusher, ok := r.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+		return
+	}
+	_ = http.NewResponseController(r.ResponseWriter).Flush()
+}
+
+// Hijack implements http.Hijacker by delegating to the wrapped ResponseWriter
+// when it supports hijacking.
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijack not supported by wrapped ResponseWriter")
+	}
+	return hijacker.Hijack()
 }
