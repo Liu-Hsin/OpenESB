@@ -390,10 +390,13 @@ func writeErrorResponse(w http.ResponseWriter, status int, code, message, reques
 }
 
 func serviceTimeout(serviceMS, maxMS int) time.Duration {
+	if maxMS <= 0 {
+		maxMS = 30000
+	}
 	if serviceMS <= 0 {
 		serviceMS = 10000
 	}
-	if maxMS <= 0 || serviceMS > maxMS {
+	if serviceMS > maxMS {
 		serviceMS = maxMS
 	}
 	return time.Duration(serviceMS) * time.Millisecond

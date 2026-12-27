@@ -268,6 +268,24 @@ func TestServeHTTPHonorsRequestTimeout(t *testing.T) {
 	}
 }
 
+func TestServiceTimeoutDefaultsMaxWhenUnset(t *testing.T) {
+	cases := []struct {
+		serviceMS, maxMS int
+		want             time.Duration
+	}{
+		{1000, 0, time.Second},
+		{0, 0, 10 * time.Second},
+		{40000, 0, 30 * time.Second},
+		{-1, -5, 10 * time.Second},
+		{5000, 2000, 2 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := serviceTimeout(tc.serviceMS, tc.maxMS); got != tc.want {
+			t.Errorf("serviceTimeout(%d, %d) = %v, want %v", tc.serviceMS, tc.maxMS, got, tc.want)
+		}
+	}
+}
+
 func TestServeHTTPConnectionRefusalIsAuditedAsGatewayFailure(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	target := upstream.URL
