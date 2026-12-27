@@ -52,10 +52,12 @@ func (r *HTTPRetryer) Retry(ctx context.Context, log *esb.CallLog) (*esb.CallLog
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
+		// Only expose the HTTP status; the proxy response body may contain
+		// internal details and is never echoed to callers.
 		if resp.StatusCode == http.StatusConflict && retryErrorCode(body) == "RETRY_NOT_ALLOWED" {
 			return nil, fmt.Errorf("proxy retry returned HTTP %d: %w", resp.StatusCode, syncproxy.ErrMaskedRecordRetryRefused)
 		}
-		return nil, fmt.Errorf("proxy retry returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("proxy retry returned HTTP %d", resp.StatusCode)
 	}
 	var created esb.CallLog
 	if err := json.Unmarshal(body, &created); err != nil {

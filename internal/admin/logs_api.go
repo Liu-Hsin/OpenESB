@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -138,7 +139,14 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusConflict, "RETRY_NOT_ALLOWED", "record contains masked fields and cannot be retried")
 				return
 			}
-			writeError(w, http.StatusBadGateway, "RETRY_FAILED", err.Error())
+			requestID := log.RequestID
+			if retried != nil && retried.RequestID != "" {
+				requestID = retried.RequestID
+			}
+			slog.Default().Error("retry failed", "log_id", baseID, "request_id", requestID, "error", err)
+			writeJSON(w, http.StatusBadGateway, map[string]string{
+				"code": "RETRY_FAILED", "message": "retry failed", "request_id": requestID,
+			})
 			return
 		}
 		writeJSON(w, http.StatusCreated, retried)

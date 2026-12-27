@@ -70,3 +70,21 @@ func TestHTTPRetryerMapsMaskedRefusal(t *testing.T) {
 		t.Fatalf("error leaked response body: %q", err.Error())
 	}
 }
+
+func TestHTTPRetryerErrorOmitsResponseBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`proxy unavailable at http://internal-host:9000`))
+	}))
+	defer server.Close()
+	_, err := NewHTTPRetryer(server.URL, "").Retry(context.Background(), &esb.CallLog{})
+	if err == nil {
+		t.Fatal("expected error on non-200 response")
+	}
+	if err.Error() != "proxy retry returned HTTP 502" {
+		t.Fatalf("err=%q, want status-only message", err.Error())
+	}
+	if strings.Contains(err.Error(), "internal-host") || strings.Contains(err.Error(), "proxy unavailable") {
+		t.Fatalf("error leaked response body: %q", err.Error())
+	}
+}
