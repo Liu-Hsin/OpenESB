@@ -26,11 +26,19 @@ import (
 
 const defaultOTLPEndpoint = "http://127.0.0.1:4318"
 
-var exportFailures atomic.Int64
+var (
+	exportFailures     atomic.Int64
+	exportDroppedSpans atomic.Int64
+)
 
 // ExportFailureCount reports how many OTLP batch exports failed. Export errors
 // are counted silently so a collector outage never blocks the forwarding path.
 func ExportFailureCount() int64 { return exportFailures.Load() }
+
+// DroppedSpanCount reports how many spans were lost to failed OTLP exports.
+// ExportSpans never blocks the forwarding path and returns nil so the batch
+// processor does not retry; the discarded spans are accounted for here.
+func DroppedSpanCount() int64 { return exportDroppedSpans.Load() }
 
 // TraceConfig holds the OTel trace settings read from ESB_OTEL_* variables.
 type TraceConfig struct {
@@ -88,6 +96,7 @@ type countingExporter struct {
 func (e countingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
 	if err := e.inner.ExportSpans(ctx, spans); err != nil {
 		exportFailures.Add(1)
+		exportDroppedSpans.Add(int64(len(spans)))
 	}
 	return nil
 }

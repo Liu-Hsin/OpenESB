@@ -612,3 +612,32 @@ func TestTraceMiddlewareMarksHTTPErrors(t *testing.T) {
 		}
 	}
 }
+
+type succeedingExporter struct{}
+
+func (succeedingExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error { return nil }
+func (succeedingExporter) Shutdown(context.Context) error                             { return nil }
+
+func TestDroppedSpansAreCountedOnExportFailure(t *testing.T) {
+	failuresBefore := ExportFailureCount()
+	droppedBefore := DroppedSpanCount()
+	batch := make([]sdktrace.ReadOnlySpan, 3)
+
+	if err := (countingExporter{inner: succeedingExporter{}}).ExportSpans(context.Background(), batch); err != nil {
+		t.Fatalf("successful export returned error: %v", err)
+	}
+	if got := DroppedSpanCount(); got != droppedBefore {
+		t.Fatalf("successful export changed dropped spans: %d, want %d", got, droppedBefore)
+	}
+
+	e := countingExporter{inner: failingExporter{}}
+	if err := e.ExportSpans(context.Background(), batch); err != nil {
+		t.Fatalf("export error must be swallowed, got %v", err)
+	}
+	if got := ExportFailureCount(); got != failuresBefore+1 {
+		t.Fatalf("export failures = %d, want %d", got, failuresBefore+1)
+	}
+	if got := DroppedSpanCount(); got != droppedBefore+3 {
+		t.Fatalf("dropped spans = %d, want %d", got, droppedBefore+3)
+	}
+}
