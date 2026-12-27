@@ -12,12 +12,13 @@ import (
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
-// viewerHiddenLogFields are the payload-bearing audit fields withheld from the
-// read-only viewer role. Both the JSON tag names and the conceptual names are
-// removed so no payload variant can slip through.
-var viewerHiddenLogFields = []string{
-	"req_body", "resp_body", "req_headers", "resp_headers", "req_params",
-	"req_headers_json", "resp_headers_json", "req_params_json",
+// viewerAllowedLogFields is the explicit allow-list of audit fields exposed to
+// the read-only viewer role. Everything else (bodies, headers, query params,
+// target_url, src_path, error_msg, ...) is withheld.
+var viewerAllowedLogFields = []string{
+	"id", "request_id", "system_code", "service_id", "http_method",
+	"resp_status", "esb_status", "duration_ms", "attempt_no",
+	"created_at", "retry_of_request_id",
 }
 
 // viewerOnlyLogs reports whether the caller is a named account with the
@@ -33,12 +34,15 @@ func viewerLogPayload(call esb.CallLog) map[string]any {
 	if err != nil {
 		return map[string]any{}
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return map[string]any{}
 	}
-	for _, field := range viewerHiddenLogFields {
-		delete(payload, field)
+	payload := make(map[string]any, len(viewerAllowedLogFields))
+	for _, field := range viewerAllowedLogFields {
+		if value, ok := decoded[field]; ok {
+			payload[field] = value
+		}
 	}
 	return payload
 }
