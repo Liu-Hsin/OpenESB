@@ -460,3 +460,133 @@ func containsString(values []string, want string) bool {
 	}
 	return false
 }
+
+func TestAccountUpdateOmittingEnabledKeepsAccountEnabledAndSignedIn(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "bob", "secret-pw", esb.RoleViewer, true)
+	handler := accountHandler(repo)
+	rootToken := login(t, handler, "root", "secret-pw")
+	bobToken := login(t, handler, "bob", "secret-pw")
+
+	// A partial update that only changes display_name omits enabled.
+	update := httptest.NewRequest(http.MethodPut, "/api/accounts/2",
+		strings.NewReader(`{"username":"bob","display_name":"Bob Renamed","role":"viewer"}`))
+	update.Header.Set("Authorization", "Bearer "+rootToken)
+	updateResponse := httptest.NewRecorder()
+	handler.ServeHTTP(updateResponse, update)
+	if updateResponse.Code != http.StatusOK {
+		t.Fatalf("update status=%d body=%s", updateResponse.Code, updateResponse.Body.String())
+	}
+	var payload accountPayload
+	if err := json.Unmarshal(updateResponse.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Enabled {
+		t.Fatalf("omitting enabled disabled the account: %+v", payload)
+	}
+	if payload.DisplayName != "Bob Renamed" {
+		t.Fatalf("display_name = %q", payload.DisplayName)
+	}
+	stored, err := repo.GetAccountByID(context.Background(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stored.Enabled {
+		t.Fatal("stored account was disabled by a partial update")
+	}
+
+	// A cosmetic edit must not revoke existing sessions.
+	session := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	session.Header.Set("Authorization", "Bearer "+bobToken)
+	sessionResponse := httptest.NewRecorder()
+	handler.ServeHTTP(sessionResponse, session)
+	if sessionResponse.Code != http.StatusOK {
+		t.Fatalf("display_name edit revoked the session: %d body=%s", sessionResponse.Code, sessionResponse.Body.String())
+	}
+}
+
+func TestAccountUpdateExplicitDisableRevokesSessions(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "bob", "secret-pw", esb.RoleViewer, true)
+	handler := accountHandler(repo)
+	rootToken := login(t, handler, "root", "secret-pw")
+	bobToken := login(t, handler, "bob", "secret-pw")
+
+	update := httptest.NewRequest(http.MethodPut, "/api/accounts/2",
+		strings.NewReader(`{"username":"bob","display_name":"Bob","role":"viewer","enabled":false}`))
+	update.Header.Set("Authorization", "Bearer "+rootToken)
+	updateResponse := httptest.NewRecorder()
+	handler.ServeHTTP(updateResponse, update)
+	if updateResponse.Code != http.StatusOK {
+		t.Fatalf("disable status=%d body=%s", updateResponse.Code, updateResponse.Body.String())
+	}
+	var payload accountPayload
+	if err := json.Unmarshal(updateResponse.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Enabled {
+		t.Fatalf("explicit enabled=false was ignored: %+v", payload)
+	}
+
+	session := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	session.Header.Set("Authorization", "Bearer "+bobToken)
+	sessionResponse := httptest.NewRecorder()
+	handler.ServeHTTP(sessionResponse, session)
+	if sessionResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("session survived disabling the account: %d", sessionResponse.Code)
+	}
+}
+
+func TestAccountUpdatePasswordChangeRevokesSessions(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "bob", "secret-pw", esb.RoleViewer, true)
+	handler := accountHandler(repo)
+	rootToken := login(t, handler, "root", "secret-pw")
+	bobToken := login(t, handler, "bob", "secret-pw")
+
+	update := httptest.NewRequest(http.MethodPut, "/api/accounts/2",
+		strings.NewReader(`{"username":"bob","display_name":"Bob","role":"viewer","password":"bob-New-Str0ng-Pass-1"}`))
+	update.Header.Set("Authorization", "Bearer "+rootToken)
+	updateResponse := httptest.NewRecorder()
+	handler.ServeHTTP(updateResponse, update)
+	if updateResponse.Code != http.StatusOK {
+		t.Fatalf("password update status=%d body=%s", updateResponse.Code, updateResponse.Body.String())
+	}
+
+	session := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	session.Header.Set("Authorization", "Bearer "+bobToken)
+	sessionResponse := httptest.NewRecorder()
+	handler.ServeHTTP(sessionResponse, session)
+	if sessionResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("session survived a password change: %d", sessionResponse.Code)
+	}
+	if newToken := login(t, handler, "bob", "bob-New-Str0ng-Pass-1"); newToken == "" {
+		t.Fatal("new password could not sign in")
+	}
+}
+
+func TestAccountCreationDefaultsEnabledWhenOmitted(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	handler := accountHandler(repo)
+	rootToken := login(t, handler, "root", "secret-pw")
+
+	create := httptest.NewRequest(http.MethodPost, "/api/accounts",
+		strings.NewReader(`{"username":"carol","display_name":"Carol","role":"viewer","password":"carol-Str0ng-Pass-1"}`))
+	create.Header.Set("Authorization", "Bearer "+rootToken)
+	createResponse := httptest.NewRecorder()
+	handler.ServeHTTP(createResponse, create)
+	if createResponse.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", createResponse.Code, createResponse.Body.String())
+	}
+	var payload accountPayload
+	if err := json.Unmarshal(createResponse.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Enabled {
+		t.Fatalf("omitting enabled on create disabled the account: %+v", payload)
+	}
+}
