@@ -146,8 +146,13 @@ func TestServeHTTPMasksAuditBodyAndHeadersButNotTraffic(t *testing.T) {
 		Logger:          slogDiscard(),
 		AuditMaskFields: []string{"password", "token"},
 	}, &testConfigRepo{
-		system:  esb.System{ID: 11, SystemCode: "A", Enabled: true},
-		service: esb.Service{ID: 12, SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL, HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true},
+		system: esb.System{ID: 11, SystemCode: "A", Enabled: true},
+		service: esb.Service{
+			ID: 12, SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL,
+			HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
+			// Credential headers only flow when explicitly allowed.
+			PassThroughHeaders: []string{"X-Auth-Token"},
+		},
 	}, audit)
 
 	req := requestFor(upstream.URL)

@@ -113,7 +113,7 @@ func TestServeHTTPForwardsAndAuditsFullExchange(t *testing.T) {
 		if r.Method != http.MethodPost || r.URL.RawQuery != "x=1&x=2" {
 			t.Errorf("request method/query = %s %q", r.Method, r.URL.RawQuery)
 		}
-		if r.Header.Get("X-ESB-Untrusted") != "" || r.Header.Get("Authorization") != "secret" {
+		if r.Header.Get("X-ESB-Untrusted") != "" || r.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected forwarded headers: %v", r.Header)
 		}
 		if r.Header.Get("X-ESB-Request-Id") != "req-1" || r.Header.Get("X-ESB-Service-Id") != "SVC" {
