@@ -70,7 +70,7 @@ func systemCodeFromPath(path string) (string, error) {
 		return "", errors.New("invalid forwarding path")
 	}
 	code := strings.TrimPrefix(path, prefix)
-	if code == "" || strings.Contains(code, "/") || code == "." || code == ".." {
+	if code == "" || len(code) > 128 || strings.Contains(code, "/") || code == "." || code == ".." {
 		return "", errors.New("invalid system code")
 	}
 	return code, nil

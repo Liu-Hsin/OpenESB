@@ -15,6 +15,10 @@ import (
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
+// maxSrcPathRunes matches the esb_call_log.src_path VARCHAR(512) column so an
+// oversized request URI can never poison a batched audit insert.
+const maxSrcPathRunes = 512
+
 type Handler struct {
 	cfg       HandlerConfig
 	cfgRepo   esb.ConfigRepo
@@ -57,7 +61,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	base := esb.CallLog{
 		RequestID: requestID, SystemCode: systemName, ServiceID: serviceID,
-		SrcPath: r.URL.RequestURI(), HTTPMethod: method,
+		SrcPath: truncateRunes(r.URL.RequestURI(), maxSrcPathRunes), HTTPMethod: method,
 		ReqHeaders: auditHeaders(r.Header, h.cfg.SensitiveHeaders),
 		ReqParams:  cloneValues(r.URL.Query()),
 		ReqBody:    encodeBody(maskAuditBody(requestBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type"))),
@@ -399,6 +403,22 @@ func cloneValues(values url.Values) map[string][]string {
 		out[key] = append([]string(nil), value...)
 	}
 	return out
+}
+
+// truncateRunes returns s cut to at most max runes without splitting a
+// multi-byte UTF-8 sequence.
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	count := 0
+	for index := range s {
+		if count == max {
+			return s[:index]
+		}
+		count++
+	}
+	return s
 }
 
 func readLimited(body io.Reader, limit int64) ([]byte, bool, error) {

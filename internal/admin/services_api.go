@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/openesb/forwardmq/pkg/esb"
 )
@@ -134,6 +135,7 @@ func (h *handler) validService(service esb.Service) bool {
 	if service.SystemID < 1 || strings.TrimSpace(service.ServiceID) == "" ||
 		len(service.ServiceID) > 128 || len(service.ServiceName) > 255 ||
 		len(service.Description) > 4096 ||
+		utf8.RuneCountInString(service.TargetURL) > 2048 ||
 		service.TimeoutMS < 1 || service.TimeoutMS > 300000 {
 		return false
 	}

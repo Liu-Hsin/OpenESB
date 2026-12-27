@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/openesb/forwardmq/pkg/esb"
 )
@@ -69,5 +70,68 @@ func TestCompleteUpstreamResponseStillReturnsOriginalStatus(t *testing.T) {
 	handler.ServeHTTP(response, requestFor(""))
 	if response.Code != http.StatusCreated || !strings.Contains(response.Body.String(), `"ok":true`) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestSystemCodeFromPathRejectsOverlongCode(t *testing.T) {
+	if _, err := systemCodeFromPath("/Esb/Service/" + strings.Repeat("a", 128)); err != nil {
+		t.Fatalf("128-char system code rejected: %v", err)
+	}
+	if code, err := systemCodeFromPath("/Esb/Service/" + strings.Repeat("a", 129)); err == nil {
+		t.Fatalf("129-char system code accepted as %q", code)
+	}
+}
+
+func TestServeHTTPRejectsOverlongSystemCodeWithAudit(t *testing.T) {
+	audit := &testAuditRepo{}
+	handler := newTestHandler("http://127.0.0.1:1", audit)
+	request := httptest.NewRequest(http.MethodPost, "/Esb/Service/"+strings.Repeat("a", 129), strings.NewReader(`{}`))
+	request.Header.Set("X-ESB-System-Name", "A")
+	request.Header.Set("X-ESB-Service-Id", "SVC")
+	request.Header.Set("X-ESB-Request-Id", "req-overlong-code")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), "ESB_40401") {
+		t.Fatalf("overlong system code response=%d %s", response.Code, response.Body.String())
+	}
+	if len(audit.snapshot()) != 1 || audit.snapshot()[0].ESBStatus != "REJECTED" {
+		t.Fatalf("overlong system code audit=%+v", audit.snapshot())
+	}
+}
+
+func TestServeHTTPTruncatesAuditSrcPathTo512Runes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pad  string
+	}{
+		{"ascii", strings.Repeat("a", 1200)},
+		{"multibyte", strings.Repeat("é", 600)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			audit := &testAuditRepo{}
+			handler := newTestHandler("http://127.0.0.1:1", audit)
+			uri := "/Esb/Service/A?pad=" + tc.pad
+			request := httptest.NewRequest(http.MethodPost, uri, strings.NewReader(`{}`))
+			request.Header.Set("X-ESB-System-Name", "A")
+			request.Header.Set("X-ESB-Service-Id", "SVC")
+			request.Header.Set("X-ESB-Request-Id", "req-long-uri")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+
+			logs := audit.snapshot()
+			if len(logs) != 1 {
+				t.Fatalf("audit logs=%d, want 1", len(logs))
+			}
+			src := logs[0].SrcPath
+			if !utf8.ValidString(src) {
+				t.Fatalf("src_path is not valid UTF-8: %q", src)
+			}
+			if got := utf8.RuneCountInString(src); got != maxSrcPathRunes {
+				t.Fatalf("src_path runes=%d, want %d", got, maxSrcPathRunes)
+			}
+			if !strings.HasPrefix(src, "/Esb/Service/A?pad=") {
+				t.Fatalf("src_path prefix lost: %q", src)
+			}
+		})
 	}
 }
