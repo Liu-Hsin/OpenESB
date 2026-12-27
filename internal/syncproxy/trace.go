@@ -167,18 +167,51 @@ func ExtractTraceContext(ctx context.Context, headers http.Header) context.Conte
 	return otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(headers))
 }
 
-// StartServiceSpan creates the Esb/Service/{system_code} server span, linking
+const (
+	serviceSpanName  = "Esb/Service"
+	maxSpanAttrRunes = 128
+)
+
+// StartServiceSpan creates the fixed-name "Esb/Service" server span, linking
 // it to the extracted upstream trace context when present.
+//
+// The span name is deliberately constant and esb.system_code is only attached
+// for codes restricted to the configured system-code charset, so unvalidated
+// attacker-controlled path segments cannot explode span-name or attribute
+// cardinality in the tracing backend. Request and service identifiers are
+// truncated to 128 runes for the same reason.
 func StartServiceSpan(ctx context.Context, systemCode, requestID, serviceID string) (context.Context, trace.Span) {
 	tracer := otel.Tracer("github.com/openesb/forwardmq/internal/syncproxy")
-	return tracer.Start(ctx, "Esb/Service/"+systemCode,
+	attributes := []attribute.KeyValue{
+		attribute.String("esb.request_id", truncateRunes(requestID, maxSpanAttrRunes)),
+		attribute.String("esb.service_id", truncateRunes(serviceID, maxSpanAttrRunes)),
+	}
+	if safeSpanSystemCode(systemCode) {
+		attributes = append(attributes, attribute.String("esb.system_code", systemCode))
+	}
+	return tracer.Start(ctx, serviceSpanName,
 		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String("esb.request_id", requestID),
-			attribute.String("esb.system_code", systemCode),
-			attribute.String("esb.service_id", serviceID),
-		),
+		trace.WithAttributes(attributes...),
 	)
+}
+
+// safeSpanSystemCode reports whether an unvalidated system code is safe to
+// record as a span attribute: non-empty, at most 128 characters and limited
+// to ASCII letters, digits, '-', '_' and '.'.
+func safeSpanSystemCode(code string) bool {
+	if code == "" || len(code) > 128 {
+		return false
+	}
+	for index := 0; index < len(code); index++ {
+		char := code[index]
+		switch {
+		case char >= 'a' && char <= 'z', char >= 'A' && char <= 'Z',
+			char >= '0' && char <= '9', char == '-', char == '_', char == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // InjectTraceHeaders writes the active span context into outbound headers.

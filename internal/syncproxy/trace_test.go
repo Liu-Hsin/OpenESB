@@ -139,7 +139,7 @@ func TestContextExtractInjectAndSpanAttributes(t *testing.T) {
 		t.Fatalf("span count = %d, want 1", len(spans))
 	}
 	got := spans[0]
-	if got.Name != "Esb/Service/A" {
+	if got.Name != "Esb/Service" {
 		t.Fatalf("span name = %q", got.Name)
 	}
 	if got.SpanContext.TraceID().String() != inboundTraceID {
@@ -220,7 +220,7 @@ func TestInitTracerExportsToOTLPHTTPCollector(t *testing.T) {
 	if len(bodies) == 0 || bodies[0] == "" {
 		t.Fatal("collector received empty OTLP payload")
 	}
-	if !strings.Contains(bodies[0], inboundTraceID) && !strings.Contains(bodies[0], "Esb/Service/A") {
+	if !strings.Contains(bodies[0], inboundTraceID) && !strings.Contains(bodies[0], "Esb/Service") {
 		t.Fatalf("OTLP payload missing span name/trace id")
 	}
 }
@@ -274,7 +274,7 @@ func TestServeHTTPInjectsOutboundTraceAfterHeaderFilter(t *testing.T) {
 	}
 
 	spans := exporter.GetSpans()
-	if len(spans) != 1 || spans[0].Name != "Esb/Service/A" {
+	if len(spans) != 1 || spans[0].Name != "Esb/Service" {
 		t.Fatalf("unexpected spans: %+v", spans)
 	}
 	attrs := attributeMap(spans[0].Attributes)
@@ -419,5 +419,90 @@ func TestBaggageIsNotPropagated(t *testing.T) {
 	}
 	if outbound.Get("traceparent") == "" {
 		t.Fatalf("traceparent missing from outbound headers: %v", outbound)
+	}
+}
+
+func TestSafeSpanSystemCode(t *testing.T) {
+	cases := map[string]bool{
+		"":                       false,
+		"A":                      true,
+		"Sys_1-a.b":              true,
+		strings.Repeat("a", 128): true,
+		strings.Repeat("a", 129): false,
+		"bad/code":               false,
+		"bad code":               false,
+		"bad\ncode":              false,
+	}
+	for code, want := range cases {
+		if got := safeSpanSystemCode(code); got != want {
+			t.Errorf("safeSpanSystemCode(%q) = %v, want %v", code, got, want)
+		}
+	}
+}
+
+func TestStartServiceSpanUsesFixedNameAndSanitizesAttributes(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	useTestTracerProvider(t, tp)
+
+	_, unsafeSpan := StartServiceSpan(context.Background(), "unsafe/code with spaces",
+		strings.Repeat("r", 200), strings.Repeat("s", 200))
+	unsafeSpan.End()
+	_, safeSpan := StartServiceSpan(context.Background(), "Sys_1-a.b", "req-1", "SVC")
+	safeSpan.End()
+
+	spans := exporter.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("span count = %d, want 2", len(spans))
+	}
+	for _, got := range spans {
+		if got.Name != "Esb/Service" {
+			t.Errorf("span name = %q, want Esb/Service", got.Name)
+		}
+	}
+	unsafeAttrs := attributeMap(spans[0].Attributes)
+	if _, ok := unsafeAttrs["esb.system_code"]; ok {
+		t.Fatalf("unsafe system code recorded as span attribute: %v", unsafeAttrs)
+	}
+	if got := unsafeAttrs["esb.request_id"]; len([]rune(got)) != maxSpanAttrRunes {
+		t.Fatalf("request id runes = %d, want %d", len([]rune(got)), maxSpanAttrRunes)
+	}
+	if got := unsafeAttrs["esb.service_id"]; len([]rune(got)) != maxSpanAttrRunes {
+		t.Fatalf("service id runes = %d, want %d", len([]rune(got)), maxSpanAttrRunes)
+	}
+	safeAttrs := attributeMap(spans[1].Attributes)
+	if safeAttrs["esb.system_code"] != "Sys_1-a.b" {
+		t.Fatalf("safe system code attribute = %q", safeAttrs["esb.system_code"])
+	}
+}
+
+func TestServeHTTPSpanIgnoresUnsafePathSystemCode(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	useTestTracerProvider(t, tp)
+
+	handler := newTestHandler("http://127.0.0.1:1", &testAuditRepo{})
+	request := httptest.NewRequest(http.MethodPost, "/Esb/Service/bad%20code", strings.NewReader(`{}`))
+	request.Header.Set("X-ESB-System-Name", "bad code")
+	request.Header.Set("X-ESB-Service-Id", "SVC")
+	request.Header.Set("X-ESB-Request-Id", strings.Repeat("q", 300))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, request)
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("span count = %d, want 1", len(spans))
+	}
+	if spans[0].Name != "Esb/Service" {
+		t.Fatalf("span name = %q, want Esb/Service", spans[0].Name)
+	}
+	attrs := attributeMap(spans[0].Attributes)
+	if _, ok := attrs["esb.system_code"]; ok {
+		t.Fatalf("unsafe path system code recorded in span: %v", attrs)
+	}
+	if got := attrs["esb.request_id"]; len([]rune(got)) != maxSpanAttrRunes {
+		t.Fatalf("request id runes = %d, want %d", len([]rune(got)), maxSpanAttrRunes)
 	}
 }
