@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -37,6 +38,8 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "system.create", "system", strconv.FormatInt(input.ID, 10),
+			fmt.Sprintf("system_code=%s enabled=%t", input.SystemCode, input.Enabled))
 		writeJSON(w, http.StatusCreated, input)
 	case r.Method == http.MethodPut && !isCollection:
 		var input esb.System
@@ -53,6 +56,8 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "system.update", "system", strconv.FormatInt(id, 10),
+			fmt.Sprintf("system_code=%s enabled=%t", input.SystemCode, input.Enabled))
 		writeJSON(w, http.StatusOK, input)
 	case r.Method == http.MethodDelete && !isCollection:
 		if id < 1 {
@@ -63,6 +68,7 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "system.delete", "system", strconv.FormatInt(id, 10), "")
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
@@ -71,7 +77,7 @@ func (h *handler) handleSystems(w http.ResponseWriter, r *http.Request) {
 
 func validSystem(s esb.System) bool {
 	code := strings.TrimSpace(s.SystemCode)
-	if code == "" || len(code) > 128 ||
+	if code == "" || code == "." || code == ".." || len(code) > 128 ||
 		len(s.Description) > 4096 || !utf8.ValidString(code) || !utf8.ValidString(s.Description) {
 		return false
 	}

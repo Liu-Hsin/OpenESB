@@ -17,6 +17,37 @@ import (
 	"github.com/openesb/forwardmq/internal/syncproxy"
 )
 
+const webContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+// securityHeaders adds the baseline browser hardening headers to every
+// response, including static assets, proxied API replies and errors.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := w.Header()
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Referrer-Policy", "no-referrer")
+		header.Set("Content-Security-Policy", webContentSecurityPolicy)
+		if r.TLS != nil {
+			header.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// newWebServer builds the esb-web HTTP server. WriteTimeout bounds slow
+// responses; it sits above the 30s admin upstream response header timeout so
+// a proxied request can still complete or return its own 502/504.
+func newWebServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+}
+
 func newWebHealthHandler(dir string, next http.Handler) http.Handler {
 	return syncproxy.HealthRoutes(next, "web", syncproxy.WebReadyCheck(dir))
 }
@@ -82,12 +113,7 @@ func main() {
 	if upstream != nil {
 		upstreamLabel = upstream.String()
 	}
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           syncproxy.TraceMiddleware(newWebHealthHandler(dir, newWebHandler(dir, upstream, logger)), "Esb/Web/HTTP"),
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       90 * time.Second,
-	}
+	server := newWebServer(addr, syncproxy.TraceMiddleware(securityHeaders(newWebHealthHandler(dir, newWebHandler(dir, upstream, logger))), "Esb/Web/HTTP"))
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	go func() {

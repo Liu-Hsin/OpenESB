@@ -102,16 +102,16 @@ func newAEAD(encoded string) (cipher.AEAD, error) {
 	return aead, nil
 }
 
-func sealWithAEAD(aead cipher.AEAD, plaintext string) (string, error) {
+func sealWithAEAD(aead cipher.AEAD, plaintext string, aad []byte) (string, error) {
 	nonce := make([]byte, aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", fmt.Errorf("generate nonce: %w", err)
 	}
-	sealed := aead.Seal(nonce, nonce, []byte(plaintext), nil)
+	sealed := aead.Seal(nonce, nonce, []byte(plaintext), aad)
 	return base64.StdEncoding.EncodeToString(sealed), nil
 }
 
-func openWithAEAD(aead cipher.AEAD, payload string) (string, error) {
+func openWithAEAD(aead cipher.AEAD, payload string, aad []byte) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(payload))
 	if err != nil {
 		return "", fmt.Errorf("decode sealed credential: %w", err)
@@ -121,11 +121,17 @@ func openWithAEAD(aead cipher.AEAD, payload string) (string, error) {
 		return "", errors.New("sealed credential is too short")
 	}
 	nonce, ciphertext := raw[:nonceSize], raw[nonceSize:]
-	plaintext, err := aead.Open(nil, nonce, ciphertext, nil)
+	plaintext, err := aead.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return "", fmt.Errorf("open sealed credential: %w", err)
 	}
 	return string(plaintext), nil
+}
+
+// v2AAD binds a v2 ciphertext to its keyring key ID so a payload sealed under
+// one kid cannot be re-labelled and opened as another.
+func v2AAD(kid string) []byte {
+	return []byte("openesb:v2:" + kid)
 }
 
 // SealWithKeyID encrypts a secret with the primary key and returns a v2
@@ -139,9 +145,9 @@ func (k *Keyring) SealWithKeyID(plaintext string) (string, error) {
 		return "", nil
 	}
 	if k.primary == nil {
-		return sealWithAEAD(k.legacy, plaintext)
+		return sealWithAEAD(k.legacy, plaintext, nil)
 	}
-	payload, err := sealWithAEAD(k.primary, plaintext)
+	payload, err := sealWithAEAD(k.primary, plaintext, v2AAD(k.primaryID))
 	if err != nil {
 		return "", err
 	}
@@ -169,12 +175,21 @@ func (k *Keyring) OpenWithKeyID(sealed string) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("unknown credential key id %q", kid)
 		}
-		return openWithAEAD(aead, payload)
+		plaintext, err := openWithAEAD(aead, payload, v2AAD(kid))
+		if err == nil {
+			return plaintext, nil
+		}
+		// Ciphertexts written before AAD binding carry no associated data;
+		// accept them for backwards compatibility, still bound to the kid.
+		if legacy, legacyErr := openWithAEAD(aead, payload, nil); legacyErr == nil {
+			return legacy, nil
+		}
+		return "", err
 	}
 	if k.legacy == nil {
 		return "", errors.New("v1 credential requires " + MasterKeyEnv)
 	}
-	return openWithAEAD(k.legacy, trimmed)
+	return openWithAEAD(k.legacy, trimmed, nil)
 }
 
 // Seal encrypts a secret with the primary key.

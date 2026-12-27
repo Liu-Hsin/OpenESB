@@ -3,6 +3,7 @@ package syncproxy
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -74,6 +75,21 @@ func maskAuditBody(body []byte, fields []string, contentType string) []byte {
 		return body
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
+// maskAuditParams copies URL query values for audit storage and replaces the
+// values of every parameter whose name matches a configured mask field with
+// "***". The input values are never modified.
+func maskAuditParams(values url.Values, fields []string) url.Values {
+	out := make(url.Values, len(values))
+	for key, list := range values {
+		if matchesAuditMaskField(key, fields) {
+			out[key] = []string{auditMaskValue}
+			continue
+		}
+		out[key] = append([]string(nil), list...)
+	}
+	return out
 }
 
 func maskJSONValue(value any, fields []string) (any, bool) {

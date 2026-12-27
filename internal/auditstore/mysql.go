@@ -82,6 +82,10 @@ func NewMySQL(cfg MySQLConfig) (*MySQLStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize MySQL request claim schema: %w", err)
 	}
+	if err := ensureRequestClaimSystemCode(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate MySQL request claim schema: %w", err)
+	}
 	return &MySQLStore{db: db}, nil
 }
 
@@ -113,8 +117,10 @@ const auditSchema = `CREATE TABLE IF NOT EXISTS esb_call_log (
 
 // requestClaimSchema is kept separate from auditSchema because MySQL drivers
 // do not execute multiple statements in one Exec unless multiStatements=true.
+// system_code matches the 128-char system code limit enforced by the admin API
+// and esb_call_log.system_name; ensureRequestClaimSystemCode widens older tables.
 const requestClaimSchema = `CREATE TABLE IF NOT EXISTS esb_request_claim (
-	system_code VARCHAR(64) NOT NULL,
+	system_code VARCHAR(128) NOT NULL,
 	request_id VARCHAR(128) NOT NULL,
 	claim_status VARCHAR(16) NOT NULL,
 	created_at BIGINT NOT NULL,
@@ -122,6 +128,40 @@ const requestClaimSchema = `CREATE TABLE IF NOT EXISTS esb_request_claim (
 	PRIMARY KEY (system_code, request_id),
 	INDEX idx_claim_status (claim_status, updated_at)
 )`
+
+const (
+	// requestClaimSystemCodeLen is the column width for system_code in both the
+	// claim table and esb_call_log.system_name.
+	requestClaimSystemCodeLen = 128
+
+	requestClaimSystemCodeCheckSQL = `SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'esb_request_claim' AND COLUMN_NAME = 'system_code'`
+
+	requestClaimSystemCodeAlterSQL = `ALTER TABLE esb_request_claim MODIFY COLUMN system_code VARCHAR(128) NOT NULL`
+)
+
+// ensureRequestClaimSystemCode widens esb_request_claim.system_code on tables
+// created before the column matched the 128-char system code limit. It only
+// issues ALTER when information_schema reports a width below 128; an absent
+// row or an already-wide column is a no-op. Callers that run against mocks or
+// restricted schemas may ignore the returned error.
+func ensureRequestClaimSystemCode(ctx context.Context, db *sql.DB) error {
+	var length sql.NullInt64
+	err := db.QueryRowContext(ctx, requestClaimSystemCodeCheckSQL).Scan(&length)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect esb_request_claim.system_code width: %w", err)
+	}
+	if !length.Valid || length.Int64 >= requestClaimSystemCodeLen {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, requestClaimSystemCodeAlterSQL); err != nil {
+		return fmt.Errorf("widen esb_request_claim.system_code: %w", err)
+	}
+	return nil
+}
 
 func (s *MySQLStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 func (s *MySQLStore) Close() error                   { return s.db.Close() }
@@ -168,4 +208,22 @@ func (s *MySQLStore) ReleaseRequest(ctx context.Context, systemCode, requestID s
 		return fmt.Errorf("release request claim: %w", err)
 	}
 	return nil
+}
+
+// ReapStaleClaims deletes claims that are still CLAIMED with an updated_at
+// older than beforeMillis. It lets a background reaper release rows leaked by
+// a crashed process so a request_id is not locked forever. It returns the
+// number of rows removed.
+func (s *MySQLStore) ReapStaleClaims(ctx context.Context, beforeMillis int64) (int64, error) {
+	result, err := s.db.ExecContext(ctx,
+		`DELETE FROM esb_request_claim WHERE claim_status = 'CLAIMED' AND updated_at < ?`,
+		beforeMillis)
+	if err != nil {
+		return 0, fmt.Errorf("reap stale request claims: %w", err)
+	}
+	removed, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("reap stale request claims: %w", err)
+	}
+	return removed, nil
 }

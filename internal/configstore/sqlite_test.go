@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/openesb/forwardmq/pkg/esb"
@@ -319,5 +321,167 @@ func TestSQLiteListServicesCanListAll(t *testing.T) {
 	items, err := store.ListServices(ctx, 0)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("ListServices(all) = %d, %v", len(items), err)
+	}
+}
+
+func createLegacySystemDatabase(t *testing.T, path, schema, rows string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(schema + ";" + rows); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const legacySystemSchema = `CREATE TABLE sys_system (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	system_code TEXT NOT NULL UNIQUE,
+	system_name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+)`
+
+func TestSQLiteSystemMigrationCreatesBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-system.db")
+	createLegacySystemDatabase(t, path, legacySystemSchema, `
+		INSERT INTO sys_system (id, system_code, system_name, description, enabled, created_at, updated_at)
+			VALUES (1, 'A', 'A-System', 'existing note', 1, 1, 1)`)
+
+	store, err := NewSQLite(SQLiteConfig{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	backupPath := path + ".pre-migration.bak"
+	if _, err := os.Stat(backupPath); err != nil {
+		t.Fatalf("pre-migration backup missing: %v", err)
+	}
+	backup, err := sql.Open("sqlite", backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var legacyName string
+	if err := backup.QueryRow(`SELECT system_name FROM sys_system WHERE id = 1`).Scan(&legacyName); err != nil {
+		t.Fatalf("backup does not contain legacy schema/data: %v", err)
+	}
+	if legacyName != "A-System" {
+		t.Fatalf("backup system_name = %q, want A-System", legacyName)
+	}
+
+	systems, err := store.ListSystems(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(systems) != 1 || systems[0].Description != "existing note" {
+		t.Fatalf("migrated systems = %+v", systems)
+	}
+}
+
+func TestSQLiteSystemMigrationDoesNotOverwriteExistingBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-system.db")
+	createLegacySystemDatabase(t, path, legacySystemSchema, `
+		INSERT INTO sys_system (id, system_code, system_name, description, enabled, created_at, updated_at)
+			VALUES (1, 'A', 'A-System', '', 1, 1, 1)`)
+	existingBackup := path + ".pre-migration.bak"
+	if err := os.WriteFile(existingBackup, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewSQLite(SQLiteConfig{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	data, err := os.ReadFile(existingBackup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "keep-me" {
+		t.Fatalf("existing backup overwritten: %q", string(data))
+	}
+	timestamped, err := filepath.Glob(path + ".pre-migration-*.bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(timestamped) != 1 {
+		t.Fatalf("timestamped backups = %v, want exactly one", timestamped)
+	}
+	backup, err := sql.Open("sqlite", timestamped[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var count int
+	if err := backup.QueryRow(`SELECT COUNT(*) FROM sys_system`).Scan(&count); err != nil {
+		t.Fatalf("timestamped backup unreadable: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("timestamped backup rows = %d, want 1", count)
+	}
+}
+
+func TestSQLiteSystemMigrationFailureRollsBackAndRefusesStartup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-system.db")
+	// Legacy databases could carry NULL enabled values; copying them into the
+	// migrated NOT NULL column fails mid-transaction.
+	nullableSchema := `CREATE TABLE sys_system (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		system_code TEXT NOT NULL UNIQUE,
+		system_name TEXT NOT NULL UNIQUE,
+		description TEXT NOT NULL DEFAULT '',
+		enabled INTEGER,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	)`
+	createLegacySystemDatabase(t, path, nullableSchema, `
+		INSERT INTO sys_system (id, system_code, system_name, description, enabled, created_at, updated_at)
+			VALUES (1, 'A', 'A-System', 'note-a', 1, 1, 1),
+			       (2, 'B', 'B-System', 'note-b', NULL, 1, 1)`)
+
+	store, err := NewSQLite(SQLiteConfig{Path: path})
+	if err == nil {
+		store.Close()
+		t.Fatal("migration failure must refuse startup")
+	}
+	if !strings.Contains(err.Error(), "migrate system config schema") {
+		t.Fatalf("unexpected migration error: %v", err)
+	}
+	if _, statErr := os.Stat(path + ".pre-migration.bak"); statErr != nil {
+		t.Fatalf("backup missing after failed migration: %v", statErr)
+	}
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var systemName string
+	if err := raw.QueryRow(`SELECT system_name FROM sys_system WHERE id = 1`).Scan(&systemName); err != nil {
+		t.Fatalf("rolled back sys_system lost legacy column: %v", err)
+	}
+	if systemName != "A-System" {
+		t.Fatalf("legacy row changed after rollback: %q", systemName)
+	}
+	var count int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM sys_system`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("rows after rollback = %d, %v; want 2", count, err)
+	}
+	var migratedTables int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sys_system_migrated'`).Scan(&migratedTables); err != nil {
+		t.Fatal(err)
+	}
+	if migratedTables != 0 {
+		t.Fatal("failed migration left sys_system_migrated behind")
 	}
 }

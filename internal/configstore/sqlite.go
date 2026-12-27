@@ -20,11 +20,13 @@ type SQLiteConfig struct {
 }
 
 type SQLiteStore struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
 }
 
 var _ esb.ConfigRepo = (*SQLiteStore)(nil)
 var _ esb.AccountRepo = (*SQLiteStore)(nil)
+var _ esb.AdminAuditRepo = (*SQLiteStore)(nil)
 
 const systemColumns = `id, system_code, description, enabled, created_at, updated_at`
 
@@ -49,7 +51,7 @@ func NewSQLite(cfg SQLiteConfig) (*SQLiteStore, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	store := &SQLiteStore{db: db}
+	store := &SQLiteStore{db: db, path: path}
 	if err := store.initialize(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -76,7 +78,89 @@ func (s *SQLiteStore) initialize(ctx context.Context) error {
 	if err := s.ensureAccountSchema(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureAdminAuditSchema(ctx); err != nil {
+		return err
+	}
 	return nil
+}
+
+// ensureAdminAuditSchema creates the administrative audit table.
+func (s *SQLiteStore) ensureAdminAuditSchema(ctx context.Context) error {
+	const create = `
+CREATE TABLE IF NOT EXISTS sys_admin_audit (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	actor TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT '',
+	action TEXT NOT NULL,
+	target_type TEXT NOT NULL DEFAULT '',
+	target_id TEXT NOT NULL DEFAULT '',
+	detail TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sys_admin_audit_created ON sys_admin_audit(created_at);`
+	for _, statement := range strings.Split(create, ";") {
+		trimmed := strings.TrimSpace(statement)
+		if trimmed == "" {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, trimmed); err != nil {
+			return fmt.Errorf("initialize SQLite admin audit schema: %w", err)
+		}
+	}
+	return nil
+}
+
+// InsertAdminAudit persists one administrative audit record.
+func (s *SQLiteStore) InsertAdminAudit(ctx context.Context, entry *esb.AdminAuditEntry) error {
+	if entry == nil {
+		return errors.New("admin audit entry is required")
+	}
+	created := entry.CreatedAt
+	if created <= 0 {
+		created = time.Now().UnixMilli()
+	}
+	detail := entry.Detail
+	if len(detail) > 8192 {
+		detail = detail[:8192]
+	}
+	result, err := s.db.ExecContext(ctx, `INSERT INTO sys_admin_audit
+		(actor, role, action, target_type, target_id, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		entry.Actor, entry.Role, entry.Action, entry.TargetType, entry.TargetID, detail, created)
+	if err != nil {
+		return fmt.Errorf("insert admin audit: %w", err)
+	}
+	if id, err := result.LastInsertId(); err == nil {
+		entry.ID = id
+	}
+	entry.CreatedAt = created
+	return nil
+}
+
+// ListAdminAudit returns the newest administrative audit records first.
+func (s *SQLiteStore) ListAdminAudit(ctx context.Context, limit int) ([]esb.AdminAuditEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, actor, role, action, target_type, target_id, detail, created_at
+		FROM sys_admin_audit ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list admin audit: %w", err)
+	}
+	defer rows.Close()
+	items := make([]esb.AdminAuditEntry, 0)
+	for rows.Next() {
+		var item esb.AdminAuditEntry
+		if err := rows.Scan(&item.ID, &item.Actor, &item.Role, &item.Action,
+			&item.TargetType, &item.TargetID, &item.Detail, &item.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan admin audit: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate admin audit: %w", err)
+	}
+	return items, nil
 }
 
 // ensureSystemSchema creates the system table and migrates legacy layouts.
@@ -104,11 +188,31 @@ CREATE TABLE IF NOT EXISTS sys_system (
 	if !legacy {
 		return nil
 	}
+	backup, err := s.backupBeforeMigration(ctx)
+	if err != nil {
+		return fmt.Errorf("backup SQLite config before system schema migration: %w", err)
+	}
 	if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 		return fmt.Errorf("disable foreign keys for system migration: %w", err)
 	}
-	defer func() { _, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON") }()
+	restoreFK := true
+	defer func() {
+		if restoreFK {
+			_, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
+		}
+	}()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin system config migration: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 	statements := []string{
+		`DROP TABLE IF EXISTS sys_system_migrated`,
 		`CREATE TABLE sys_system_migrated (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			system_code TEXT NOT NULL UNIQUE,
@@ -125,11 +229,52 @@ CREATE TABLE IF NOT EXISTS sys_system (
 		`ALTER TABLE sys_system_migrated RENAME TO sys_system`,
 	}
 	for _, statement := range statements {
-		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			if backup != "" {
+				return fmt.Errorf("migrate system config schema (backup at %s): %w", backup, err)
+			}
 			return fmt.Errorf("migrate system config schema: %w", err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit system config migration: %w", err)
+	}
+	committed = true
+	if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+		return fmt.Errorf("restore foreign keys after system migration: %w", err)
+	}
+	restoreFK = false
 	return s.verifyForeignKeys(ctx)
+}
+
+// backupBeforeMigration writes a consistent copy of the on-disk database with
+// VACUUM INTO before a destructive schema migration. In-memory and URI
+// databases are skipped. An existing backup file is never overwritten; a
+// timestamped name is used instead.
+func (s *SQLiteStore) backupBeforeMigration(ctx context.Context) (string, error) {
+	if s.path == "" || s.path == ":memory:" || strings.HasPrefix(s.path, "file:") {
+		return "", nil
+	}
+	abs, err := filepath.Abs(s.path)
+	if err != nil {
+		return "", fmt.Errorf("resolve SQLite path: %w", err)
+	}
+	backup := abs + ".pre-migration.bak"
+	if _, err := os.Stat(backup); err == nil {
+		stamp := time.Now().UTC().Format("20060102T150405.000000000")
+		backup = abs + ".pre-migration-" + stamp + ".bak"
+		for suffix := 1; ; suffix++ {
+			if _, err := os.Stat(backup); err != nil {
+				break
+			}
+			backup = fmt.Sprintf("%s.pre-migration-%s-%d.bak", abs, stamp, suffix)
+		}
+	}
+	quoted := "'" + strings.ReplaceAll(backup, "'", "''") + "'"
+	if _, err := s.db.ExecContext(ctx, "VACUUM INTO "+quoted); err != nil {
+		return "", err
+	}
+	return backup, nil
 }
 
 // ensureServiceSchema creates the service table and adds columns that older

@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -81,6 +83,7 @@ type proxyConfig struct {
 	CircuitCooldownMS     int
 	CircuitProbes         int
 	ReadyMaxAuditFailures int64
+	MetricsToken          string
 }
 
 func envString(key, fallback string) string {
@@ -140,6 +143,7 @@ func loadConfig() proxyConfig {
 		CircuitCooldownMS:     envInt("ESB_CIRCUIT_COOLDOWN_SEC", 30) * 1000,
 		CircuitProbes:         envInt("ESB_CIRCUIT_PROBES", 3),
 		ReadyMaxAuditFailures: int64(envInt("ESB_READY_MAX_AUDIT_FAILURES", 0)),
+		MetricsToken:          strings.TrimSpace(os.Getenv("ESB_METRICS_TOKEN")),
 	}
 }
 
@@ -165,6 +169,12 @@ func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 		CircuitCooldown:   time.Duration(cfg.CircuitCooldownMS) * time.Millisecond,
 		CircuitProbes:     cfg.CircuitProbes,
 	}, cfgRepo, auditRepo)
+
+	if asyncStore != nil {
+		syncproxy.SetDedupFallbackSource(asyncStore.DedupFallbacks)
+	} else {
+		syncproxy.SetDedupFallbackSource(nil)
+	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/Esb/Service/", proxy)
@@ -204,11 +214,56 @@ func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo
 		}
 		_ = json.NewEncoder(w).Encode(body)
 	})
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/metrics", newMetricsHandler(cfg.MetricsToken))
+	return mux
+}
+
+// newMetricsHandler serves Prometheus metrics only to loopback callers or to
+// callers presenting the shared ESB_METRICS_TOKEN. When no token is
+// configured the endpoint is loopback-only. /healthz* keeps its own
+// unauthenticated semantics.
+func newMetricsHandler(token string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !metricsAccessAllowed(token, r) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"code":    "FORBIDDEN",
+				"message": "metrics endpoint requires loopback access or a valid metrics token",
+			})
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_ = syncproxy.WritePrometheus(w)
 	})
-	return mux
+}
+
+func metricsAccessAllowed(token string, r *http.Request) bool {
+	if ip := remoteIP(r.RemoteAddr); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	if token == "" {
+		return false
+	}
+	presented := strings.TrimSpace(r.Header.Get("X-Metrics-Token"))
+	if presented == "" {
+		authorization := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(authorization) > 7 && strings.EqualFold(authorization[:7], "bearer ") {
+			presented = strings.TrimSpace(authorization[7:])
+		}
+	}
+	if presented == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(presented), []byte(token)) == 1
+}
+
+func remoteIP(addr string) net.IP {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	return net.ParseIP(strings.Trim(host, "[]"))
 }
 
 func main() {

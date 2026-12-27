@@ -1,7 +1,9 @@
 package admin
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +16,11 @@ import (
 // errInvalidAccount reports a payload that does not describe a usable
 // account.
 var errInvalidAccount = errors.New("invalid account")
+
+// errWeakPassword reports a password rejected by the runtime strength policy.
+// The message is deliberately generic so callers do not learn which rule
+// matched.
+var errWeakPassword = errors.New("password does not meet the required strength")
 
 // loginRequest carries the credentials of a sign-in attempt.
 type loginRequest struct {
@@ -59,8 +66,25 @@ type accountInput struct {
 	Username    string `json:"username"`
 	DisplayName string `json:"display_name"`
 	Role        string `json:"role"`
-	Enabled     bool   `json:"enabled"`
-	Password    string `json:"password"`
+	// Enabled is a pointer so a PUT that omits the field is distinguishable
+	// from an explicit false. Omitted on update inherits the stored value;
+	// omitted on create defaults to true.
+	Enabled  *bool  `json:"enabled"`
+	Password string `json:"password"`
+}
+
+// accountChange reports what changed during buildAccount so the update
+// handler can decide whether existing sessions must be revoked.
+type accountChange struct {
+	passwordChanged bool
+	roleChanged     bool
+	disabled        bool
+}
+
+// requiresSessionRevocation reports whether the change invalidates the
+// authorization of sessions issued to the old account state.
+func (c accountChange) requiresSessionRevocation() bool {
+	return c.passwordChanged || c.roleChanged || c.disabled
 }
 
 // handleLogin authenticates a user and issues a session.
@@ -223,7 +247,7 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid account payload")
 			return
 		}
-		account, err := h.buildAccount(&input, nil)
+		account, _, err := h.buildAccount(&input, nil)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", err.Error())
 			return
@@ -232,9 +256,12 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "account.create", "account", strconv.FormatInt(account.ID, 10),
+			fmt.Sprintf("username=%s role=%s enabled=%t", account.Username, account.Role, account.Enabled))
 		writeJSON(w, http.StatusCreated, newAccountPayload(*account))
 	case r.Method == http.MethodPut && !isCollection:
-		if _, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite); !allowed {
+		caller, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite)
+		if !allowed {
 			return
 		}
 		if id < 1 {
@@ -251,72 +278,150 @@ func (h *handler) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid account payload")
 			return
 		}
-		account, buildErr := h.buildAccount(&input, existing)
+		account, changes, buildErr := h.buildAccount(&input, existing)
 		if buildErr != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", buildErr.Error())
 			return
 		}
 		account.ID = id
+		if caller != nil && caller.account != nil && caller.account.ID == existing.ID &&
+			(!account.Enabled || account.Role != esb.RoleAdmin) {
+			writeError(w, http.StatusConflict, "SELF_ACCOUNT", "cannot disable or demote the account used by the current session")
+			return
+		}
+		if existing.Enabled && existing.Role == esb.RoleAdmin &&
+			(!account.Enabled || account.Role != esb.RoleAdmin) {
+			otherAdmin, err := h.hasOtherEnabledAdmin(r.Context(), existing.ID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "INTERNAL", "could not verify administrator accounts")
+				return
+			}
+			if !otherAdmin {
+				writeError(w, http.StatusConflict, "LAST_ADMIN", "at least one enabled administrator account must remain")
+				return
+			}
+		}
 		if err := h.accountRepo.UpdateAccount(r.Context(), account); err != nil {
 			mapRepoError(w, err)
 			return
 		}
-		// A role change or a disabled account must not keep the old
-		// sessions alive.
-		_ = h.accountRepo.DeleteSessionsForAccount(r.Context(), id)
+		// Only changes that alter authorization or credentials revoke
+		// sessions. Cosmetic edits such as display_name keep the account
+		// signed in.
+		if changes.requiresSessionRevocation() {
+			_ = h.accountRepo.DeleteSessionsForAccount(r.Context(), id)
+		}
+		h.auditAdmin(r, "account.update", "account", strconv.FormatInt(id, 10),
+			fmt.Sprintf("username=%s role=%s->%s enabled=%t->%t password_changed=%t",
+				account.Username, existing.Role, account.Role, existing.Enabled, account.Enabled,
+				account.PasswordHash != existing.PasswordHash))
 		writeJSON(w, http.StatusOK, newAccountPayload(*account))
 	case r.Method == http.MethodDelete && !isCollection:
-		if _, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite); !allowed {
+		caller, allowed := h.requirePermission(w, r, esb.PermissionAccountWrite)
+		if !allowed {
 			return
 		}
 		if id < 1 {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid account id")
 			return
 		}
+		existing, err := h.accountRepo.GetAccountByID(r.Context(), id)
+		if err != nil {
+			mapRepoError(w, err)
+			return
+		}
+		if caller != nil && caller.account != nil && caller.account.ID == existing.ID {
+			writeError(w, http.StatusConflict, "SELF_ACCOUNT", "cannot delete the account used by the current session")
+			return
+		}
+		if existing.Enabled && existing.Role == esb.RoleAdmin {
+			otherAdmin, err := h.hasOtherEnabledAdmin(r.Context(), existing.ID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "INTERNAL", "could not verify administrator accounts")
+				return
+			}
+			if !otherAdmin {
+				writeError(w, http.StatusConflict, "LAST_ADMIN", "at least one enabled administrator account must remain")
+				return
+			}
+		}
 		if err := h.accountRepo.DeleteAccount(r.Context(), id); err != nil {
 			mapRepoError(w, err)
 			return
 		}
+		h.auditAdmin(r, "account.delete", "account", strconv.FormatInt(id, 10),
+			fmt.Sprintf("username=%s role=%s", existing.Username, existing.Role))
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
 	}
 }
 
+// hasOtherEnabledAdmin reports whether an enabled administrator other than
+// excludeID exists. It is the invariant behind the LAST_ADMIN guard.
+func (h *handler) hasOtherEnabledAdmin(ctx context.Context, excludeID int64) (bool, error) {
+	accounts, err := h.accountRepo.ListAccounts(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, item := range accounts {
+		if item.ID != excludeID && item.Enabled && item.Role == esb.RoleAdmin {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // buildAccount converts an administrative payload into a persistable
 // account. An empty password keeps the stored hash untouched.
-func (h *handler) buildAccount(input *accountInput, existing *esb.Account) (*esb.Account, error) {
+func (h *handler) buildAccount(input *accountInput, existing *esb.Account) (*esb.Account, accountChange, error) {
 	account := &esb.Account{
 		Username:    strings.TrimSpace(input.Username),
 		DisplayName: strings.TrimSpace(input.DisplayName),
 		Role:        esb.Role(strings.TrimSpace(strings.ToLower(input.Role))),
-		Enabled:     input.Enabled,
 	}
+	switch {
+	case input.Enabled != nil:
+		account.Enabled = *input.Enabled
+	case existing != nil:
+		account.Enabled = existing.Enabled
+	default:
+		account.Enabled = true
+	}
+	var changes accountChange
 	if existing != nil {
 		account.ID = existing.ID
 		account.CreatedAt = existing.CreatedAt
 		account.PasswordHash = existing.PasswordHash
 	}
 	if account.Username == "" || len(account.Username) > 64 {
-		return nil, errInvalidAccount
+		return nil, changes, errInvalidAccount
 	}
 	if len(account.DisplayName) > 128 {
-		return nil, errInvalidAccount
+		return nil, changes, errInvalidAccount
 	}
 	if !esb.ValidRole(account.Role) {
-		return nil, errInvalidAccount
+		return nil, changes, errInvalidAccount
 	}
 	if secret := input.Password; secret != "" {
+		if err := ValidatePasswordStrength(secret); err != nil {
+			return nil, changes, errWeakPassword
+		}
 		hashed, err := password.Hash(secret)
 		if err != nil {
-			return nil, errInvalidAccount
+			return nil, changes, errInvalidAccount
 		}
 		account.PasswordHash = hashed
+		changes.passwordChanged = true
 	}
 	if account.PasswordHash == "" {
-		return nil, errInvalidAccount
+		return nil, changes, errInvalidAccount
 	}
-	return account, nil
+	if existing != nil {
+		changes.roleChanged = existing.Role != account.Role
+		changes.disabled = !account.Enabled
+	}
+	return account, changes, nil
 }
 
 // newAccountPayload renders an account for the management console.

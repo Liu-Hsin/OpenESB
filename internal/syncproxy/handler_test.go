@@ -113,7 +113,7 @@ func TestServeHTTPForwardsAndAuditsFullExchange(t *testing.T) {
 		if r.Method != http.MethodPost || r.URL.RawQuery != "x=1&x=2" {
 			t.Errorf("request method/query = %s %q", r.Method, r.URL.RawQuery)
 		}
-		if r.Header.Get("X-ESB-Untrusted") != "" || r.Header.Get("Authorization") != "secret" {
+		if r.Header.Get("X-ESB-Untrusted") != "" || r.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected forwarded headers: %v", r.Header)
 		}
 		if r.Header.Get("X-ESB-Request-Id") != "req-1" || r.Header.Get("X-ESB-Service-Id") != "SVC" {
@@ -265,6 +265,24 @@ func TestServeHTTPHonorsRequestTimeout(t *testing.T) {
 	NewHandler(cfg, repo, audit).ServeHTTP(response, requestFor(upstream.URL))
 	if response.Code != http.StatusBadGateway || !strings.Contains(audit.snapshot()[0].ESBStatus, "TIMEOUT") {
 		t.Fatalf("timeout response=%d audit=%+v", response.Code, audit.snapshot())
+	}
+}
+
+func TestServiceTimeoutDefaultsMaxWhenUnset(t *testing.T) {
+	cases := []struct {
+		serviceMS, maxMS int
+		want             time.Duration
+	}{
+		{1000, 0, time.Second},
+		{0, 0, 10 * time.Second},
+		{40000, 0, 30 * time.Second},
+		{-1, -5, 10 * time.Second},
+		{5000, 2000, 2 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := serviceTimeout(tc.serviceMS, tc.maxMS); got != tc.want {
+			t.Errorf("serviceTimeout(%d, %d) = %v, want %v", tc.serviceMS, tc.maxMS, got, tc.want)
+		}
 	}
 }
 

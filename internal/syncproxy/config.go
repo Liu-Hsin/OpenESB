@@ -14,6 +14,7 @@ import (
 var defaultSensitiveHeaders = []string{
 	"Authorization", "Cookie", "X-Api-Key",
 	"Set-Cookie", "Proxy-Authorization", "X-CSRF-Token", "X-Auth-Token",
+	"X-ESB-Signature", "X-Internal-Token", "X-Admin-Token",
 }
 
 type HandlerConfig struct {

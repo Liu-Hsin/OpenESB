@@ -28,6 +28,13 @@ const (
 	saltLength = 16
 	// keyLength is the length of the derived key in bytes.
 	keyLength = 32
+	// minStoredSaltLength and maxStoredSaltLength bound the decoded salt a
+	// stored hash may carry so malformed input cannot force huge allocations.
+	minStoredSaltLength = 8
+	maxStoredSaltLength = 1024
+	// maxRounds bounds the work factor accepted by Verify. A tampered hash
+	// with a huge round count must be rejected instead of pinning the CPU.
+	maxRounds = 10_000_000
 )
 
 // ErrInvalidHash reports a stored value that is not a well formed hash.
@@ -60,18 +67,18 @@ func Verify(stored, plaintext string) bool {
 		return false
 	}
 	rounds, err := strconv.Atoi(parts[1])
-	if err != nil || rounds < 1 {
+	if err != nil || rounds < 1 || rounds > maxRounds {
 		return false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[2])
-	if err != nil {
+	if err != nil || len(salt) < minStoredSaltLength || len(salt) > maxStoredSaltLength {
 		return false
 	}
 	expected, err := base64.RawStdEncoding.DecodeString(parts[3])
-	if err != nil {
+	if err != nil || len(expected) != keyLength {
 		return false
 	}
-	derived := pbkdf2([]byte(plaintext), salt, rounds, len(expected))
+	derived := pbkdf2([]byte(plaintext), salt, rounds, keyLength)
 	return subtle.ConstantTimeCompare(derived, expected) == 1
 }
 

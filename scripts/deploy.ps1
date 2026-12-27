@@ -3,7 +3,7 @@
     Build, start, stop and inspect the three OpenESB processes.
 
 .DESCRIPTION
-    Manages esb-proxy (:8080), esb-admin (:8081) and esb-web (:8082).
+    Manages esb-proxy (:8080), esb-admin (127.0.0.1:8081) and esb-web (:8082).
     All secrets are read from environment variables; nothing is hardcoded.
     Processes are tracked by PID files with a process start-time signature,
     so -Stop only terminates instances launched by this script.
@@ -106,11 +106,12 @@ function Test-ManagedProcess([string]$Name) {
 function Set-Defaults {
     if (-not $env:ESB_SQLITE_PATH)   { $env:ESB_SQLITE_PATH = './data/esb_config.db' }
     if (-not $env:ESB_PROXY_ADDR)    { $env:ESB_PROXY_ADDR = ':8080' }
-    if (-not $env:ESB_ADMIN_ADDR)    { $env:ESB_ADMIN_ADDR = ':8081' }
+    if (-not $env:ESB_ADMIN_ADDR)    { $env:ESB_ADMIN_ADDR = '127.0.0.1:8081' }
     if (-not $env:ESB_WEB_ADDR)      { $env:ESB_WEB_ADDR = ':8082' }
     if (-not $env:ESB_PROXY_URL)     { $env:ESB_PROXY_URL = 'http://127.0.0.1:8080' }
     if (-not $env:ESB_ADMIN_UPSTREAM) { $env:ESB_ADMIN_UPSTREAM = 'http://127.0.0.1:8081' }
     if (-not $env:ESB_WEB_DIR)       { $env:ESB_WEB_DIR = './web/dist' }
+    if (-not $env:ESB_TRUSTED_PROXIES) { $env:ESB_TRUSTED_PROXIES = '127.0.0.1,::1' }
 }
 
 function Assert-Environment {
@@ -126,7 +127,12 @@ function Assert-Environment {
         Write-WarnLine 'ESB_CREDENTIAL_KEY is empty; saving downstream credentials is disabled'
     }
     if (-not $env:ESB_MYSQL_DSN) {
-        Write-WarnLine 'ESB_MYSQL_DSN is empty; audit will run without MySQL persistence'
+        $AllowNoAudit = "$env:ESB_ALLOW_NO_AUDIT"
+        if ($AllowNoAudit.Trim() -eq 'true') {
+            Write-WarnLine 'ESB_MYSQL_DSN is empty with ESB_ALLOW_NO_AUDIT=true; full auditing and request_id idempotency protection are DISABLED (degraded mode)'
+        } else {
+            Fail 'ESB_MYSQL_DSN is required (esb-proxy fails closed without audit persistence); set ESB_MYSQL_DSN or ESB_ALLOW_NO_AUDIT=true for explicit degradation'
+        }
     }
 }
 

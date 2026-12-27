@@ -1,7 +1,10 @@
 package syncproxy
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,11 +26,19 @@ import (
 
 const defaultOTLPEndpoint = "http://127.0.0.1:4318"
 
-var exportFailures atomic.Int64
+var (
+	exportFailures     atomic.Int64
+	exportDroppedSpans atomic.Int64
+)
 
 // ExportFailureCount reports how many OTLP batch exports failed. Export errors
 // are counted silently so a collector outage never blocks the forwarding path.
 func ExportFailureCount() int64 { return exportFailures.Load() }
+
+// DroppedSpanCount reports how many spans were lost to failed OTLP exports.
+// ExportSpans never blocks the forwarding path and returns nil so the batch
+// processor does not retry; the discarded spans are accounted for here.
+func DroppedSpanCount() int64 { return exportDroppedSpans.Load() }
 
 // TraceConfig holds the OTel trace settings read from ESB_OTEL_* variables.
 type TraceConfig struct {
@@ -85,6 +96,7 @@ type countingExporter struct {
 func (e countingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
 	if err := e.inner.ExportSpans(ctx, spans); err != nil {
 		exportFailures.Add(1)
+		exportDroppedSpans.Add(int64(len(spans)))
 	}
 	return nil
 }
@@ -167,18 +179,51 @@ func ExtractTraceContext(ctx context.Context, headers http.Header) context.Conte
 	return otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(headers))
 }
 
-// StartServiceSpan creates the Esb/Service/{system_code} server span, linking
+const (
+	serviceSpanName  = "Esb/Service"
+	maxSpanAttrRunes = 128
+)
+
+// StartServiceSpan creates the fixed-name "Esb/Service" server span, linking
 // it to the extracted upstream trace context when present.
+//
+// The span name is deliberately constant and esb.system_code is only attached
+// for codes restricted to the configured system-code charset, so unvalidated
+// attacker-controlled path segments cannot explode span-name or attribute
+// cardinality in the tracing backend. Request and service identifiers are
+// truncated to 128 runes for the same reason.
 func StartServiceSpan(ctx context.Context, systemCode, requestID, serviceID string) (context.Context, trace.Span) {
 	tracer := otel.Tracer("github.com/openesb/forwardmq/internal/syncproxy")
-	return tracer.Start(ctx, "Esb/Service/"+systemCode,
+	attributes := []attribute.KeyValue{
+		attribute.String("esb.request_id", truncateRunes(requestID, maxSpanAttrRunes)),
+		attribute.String("esb.service_id", truncateRunes(serviceID, maxSpanAttrRunes)),
+	}
+	if safeSpanSystemCode(systemCode) {
+		attributes = append(attributes, attribute.String("esb.system_code", systemCode))
+	}
+	return tracer.Start(ctx, serviceSpanName,
 		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String("esb.request_id", requestID),
-			attribute.String("esb.system_code", systemCode),
-			attribute.String("esb.service_id", serviceID),
-		),
+		trace.WithAttributes(attributes...),
 	)
+}
+
+// safeSpanSystemCode reports whether an unvalidated system code is safe to
+// record as a span attribute: non-empty, at most 128 characters and limited
+// to ASCII letters, digits, '-', '_' and '.'.
+func safeSpanSystemCode(code string) bool {
+	if code == "" || len(code) > 128 {
+		return false
+	}
+	for index := 0; index < len(code); index++ {
+		char := code[index]
+		switch {
+		case char >= 'a' && char <= 'z', char >= 'A' && char <= 'Z',
+			char >= '0' && char <= '9', char == '-', char == '_', char == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // InjectTraceHeaders writes the active span context into outbound headers.
@@ -230,7 +275,11 @@ func TraceMiddleware(next http.Handler, spanName string) http.Handler {
 		defer span.End()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r.WithContext(ctx))
-		SetSpanResult(span, "OK", rec.status)
+		outcome := "OK"
+		if rec.status >= 400 {
+			outcome = "HTTP_ERROR"
+		}
+		SetSpanResult(span, outcome, rec.status)
 	})
 }
 
@@ -239,7 +288,32 @@ type statusRecorder struct {
 	status int
 }
 
+// Unwrap exposes the wrapped ResponseWriter to http.ResponseController.
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+// Flush implements http.Flusher by delegating to the wrapped ResponseWriter
+// when it supports flushing.
+func (r *statusRecorder) Flush() {
+	if flusher, ok := r.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+		return
+	}
+	_ = http.NewResponseController(r.ResponseWriter).Flush()
+}
+
+// Hijack implements http.Hijacker by delegating to the wrapped ResponseWriter
+// when it supports hijacking.
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijack not supported by wrapped ResponseWriter")
+	}
+	return hijacker.Hijack()
 }

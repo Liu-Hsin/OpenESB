@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/openesb/forwardmq/pkg/esb"
 	"github.com/openesb/forwardmq/pkg/secretbox"
@@ -63,7 +64,30 @@ func NewHandlerWithAccounts(
 	if !h.cfg.DisableStatic {
 		mux.HandleFunc("/", h.handleStatic)
 	}
-	return mux
+	return securityHeaders(mux)
+}
+
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+// SecurityHeaders exposes the admin hardening middleware so process entry
+// points can wrap routes mounted outside the admin handler (for example the
+// shared /healthz/live and /healthz/ready endpoints).
+func SecurityHeaders(next http.Handler) http.Handler { return securityHeaders(next) }
+
+// securityHeaders adds the baseline browser hardening headers to every admin
+// response: API JSON, static assets and health checks alike.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := w.Header()
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Referrer-Policy", "no-referrer")
+		header.Set("Content-Security-Policy", contentSecurityPolicy)
+		if r.TLS != nil {
+			header.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (h *handler) handleAPI(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +153,29 @@ func permissionForPath(path, method string) (esb.Permission, bool) {
 		return esb.PermissionLogRead, true
 	default:
 		return "", false
+	}
+}
+
+// auditAdmin records one administrative mutation when the configuration
+// repository supports audit persistence. Failures are logged and never block
+// the operation itself.
+func (h *handler) auditAdmin(r *http.Request, action, targetType, targetID, detail string) {
+	repo, ok := h.cfgRepo.(esb.AdminAuditRepo)
+	if !ok || r == nil {
+		return
+	}
+	entry := &esb.AdminAuditEntry{
+		Action: action, TargetType: targetType, TargetID: targetID, Detail: detail,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	if caller, err := h.authenticate(r); err == nil && caller != nil {
+		entry.Actor = caller.username()
+		entry.Role = string(caller.role())
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	if err := repo.InsertAdminAudit(ctx, entry); err != nil {
+		slog.Default().Warn("admin audit write failed", "action", action, "target_id", targetID, "error", err)
 	}
 }
 

@@ -13,6 +13,12 @@ const (
 	CircuitHalfOpen
 )
 
+// circuitBucketCount is the fixed number of time buckets that cover the
+// rolling Window. Memory is bounded regardless of request volume: Record is
+// O(bucketCount) in the worst case and O(1) amortized, never proportional to
+// the number of samples inside the window.
+const circuitBucketCount = 60
+
 type CircuitConfig struct {
 	Window     time.Duration
 	ErrorRate  float64
@@ -21,16 +27,20 @@ type CircuitConfig struct {
 	Probes     int
 }
 
-type circuitResult struct {
-	at      time.Time
-	success bool
+type circuitBucket struct {
+	index    int64
+	valid    bool
+	total    int
+	failures int
 }
 
 type CircuitBreaker struct {
 	mu         sync.Mutex
 	cfg        CircuitConfig
 	state      CircuitState
-	results    []circuitResult
+	buckets    [circuitBucketCount]circuitBucket
+	total      int
+	failures   int
 	openedAt   time.Time
 	probesUsed int
 	probesDone int
@@ -81,18 +91,11 @@ func (b *CircuitBreaker) Record(success bool) {
 	defer b.mu.Unlock()
 	switch b.state {
 	case CircuitClosed:
-		b.results = append(b.results, circuitResult{at: now, success: success})
-		b.pruneLocked(now)
-		if len(b.results) < b.cfg.MinSamples {
+		b.recordClosedLocked(now, success)
+		if b.total < b.cfg.MinSamples {
 			return
 		}
-		failures := 0
-		for _, result := range b.results {
-			if !result.success {
-				failures++
-			}
-		}
-		if float64(failures)/float64(len(b.results)) > b.cfg.ErrorRate {
+		if float64(b.failures)/float64(b.total) > b.cfg.ErrorRate {
 			b.openLocked(now)
 		}
 	case CircuitHalfOpen:
@@ -101,11 +104,9 @@ func (b *CircuitBreaker) Record(success bool) {
 			b.openLocked(now)
 			return
 		}
-		if b.probesDone == b.probesUsed && b.probesUsed > 0 {
-			b.state = CircuitClosed
-			b.results = nil
-			b.probesUsed = 0
-			b.probesDone = 0
+		// Close only after every configured probe has reported success.
+		if b.probesDone >= b.cfg.Probes {
+			b.closeLocked()
 		}
 	}
 }
@@ -119,16 +120,53 @@ func (b *CircuitBreaker) State() CircuitState {
 	return b.state
 }
 
+func (b *CircuitBreaker) bucketWidth() time.Duration {
+	width := b.cfg.Window / circuitBucketCount
+	if width <= 0 {
+		width = time.Nanosecond
+	}
+	return width
+}
+
+func (b *CircuitBreaker) recordClosedLocked(now time.Time, success bool) {
+	b.pruneLocked(now)
+	index := now.UnixNano() / int64(b.bucketWidth())
+	slot := &b.buckets[((index%circuitBucketCount)+circuitBucketCount)%circuitBucketCount]
+	if !slot.valid || slot.index != index {
+		if slot.valid {
+			b.total -= slot.total
+			b.failures -= slot.failures
+		}
+		*slot = circuitBucket{index: index, valid: true}
+	}
+	slot.total++
+	b.total++
+	if !success {
+		slot.failures++
+		b.failures++
+	}
+}
+
+// pruneLocked drops buckets whose entire span falls outside the rolling
+// Window. Buckets are time aligned, so a bucket is stale once its start index
+// is older than the window cutoff.
 func (b *CircuitBreaker) pruneLocked(now time.Time) {
-	cutoff := now.Add(-b.cfg.Window)
-	first := 0
-	for first < len(b.results) && b.results[first].at.Before(cutoff) {
-		first++
+	cutoff := now.Add(-b.cfg.Window).UnixNano() / int64(b.bucketWidth())
+	for i := range b.buckets {
+		bucket := &b.buckets[i]
+		if !bucket.valid || bucket.index >= cutoff {
+			continue
+		}
+		b.total -= bucket.total
+		b.failures -= bucket.failures
+		*bucket = circuitBucket{}
 	}
-	if first > 0 {
-		copy(b.results, b.results[first:])
-		b.results = b.results[:len(b.results)-first]
-	}
+}
+
+func (b *CircuitBreaker) resetWindowLocked() {
+	b.buckets = [circuitBucketCount]circuitBucket{}
+	b.total = 0
+	b.failures = 0
 }
 
 func (b *CircuitBreaker) openLocked(now time.Time) {
@@ -136,5 +174,12 @@ func (b *CircuitBreaker) openLocked(now time.Time) {
 	b.openedAt = now
 	b.probesUsed = 0
 	b.probesDone = 0
-	b.results = nil
+	b.resetWindowLocked()
+}
+
+func (b *CircuitBreaker) closeLocked() {
+	b.state = CircuitClosed
+	b.probesUsed = 0
+	b.probesDone = 0
+	b.resetWindowLocked()
 }

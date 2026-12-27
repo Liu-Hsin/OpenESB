@@ -1,6 +1,7 @@
 package password
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
@@ -103,5 +104,40 @@ func TestDummyHashMatchesRealWorkFactor(t *testing.T) {
 	if ratio < 0.5 || ratio > 2.0 {
 		t.Fatalf("dummy verification work differs from real verification: real=%v dummy=%v ratio=%.2f",
 			realElapsed, dummyElapsed, ratio)
+	}
+}
+
+func TestVerifyRejectsForgedOrOutOfRangeParameters(t *testing.T) {
+	salt := base64.RawStdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	shortSalt := base64.RawStdEncoding.EncodeToString([]byte("1234567"))
+	key := base64.RawStdEncoding.EncodeToString(make([]byte, keyLength))
+	shortKey := base64.RawStdEncoding.EncodeToString(make([]byte, keyLength-1))
+	longKey := base64.RawStdEncoding.EncodeToString(make([]byte, keyLength+1))
+	longSalt := base64.RawStdEncoding.EncodeToString(make([]byte, maxStoredSaltLength+1))
+
+	for _, tc := range []struct {
+		name   string
+		stored string
+	}{
+		{"empty derived key", "pbkdf2-sha256$120000$" + salt + "$"},
+		{"short derived key", "pbkdf2-sha256$120000$" + salt + "$" + shortKey},
+		{"long derived key", "pbkdf2-sha256$120000$" + salt + "$" + longKey},
+		{"empty salt", "pbkdf2-sha256$120000$$" + key},
+		{"short salt", "pbkdf2-sha256$120000$" + shortSalt + "$" + key},
+		{"overlong salt", "pbkdf2-sha256$120000$" + longSalt + "$" + key},
+		{"zero rounds", "pbkdf2-sha256$0$" + salt + "$" + key},
+		{"negative rounds", "pbkdf2-sha256$-1$" + salt + "$" + key},
+		{"rounds above cap", "pbkdf2-sha256$10000001$" + salt + "$" + key},
+		{"overflowing rounds", "pbkdf2-sha256$999999999999999999999$" + salt + "$" + key},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			if Verify(tc.stored, "anything") {
+				t.Fatalf("forged hash %q was accepted", tc.stored)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("forged hash rejected too slowly: %v", elapsed)
+			}
+		})
 	}
 }

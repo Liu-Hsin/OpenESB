@@ -44,16 +44,51 @@ func assertLogHasFullPayload(t *testing.T, payload map[string]any) {
 
 func assertLogIsMetadataOnly(t *testing.T, payload map[string]any) {
 	t.Helper()
-	for _, field := range []string{"request_id", "esb_status", "resp_status", "duration_ms", "created_at"} {
+	allowed := make(map[string]bool, len(viewerAllowedLogFields))
+	for _, field := range viewerAllowedLogFields {
+		allowed[field] = true
 		if _, ok := payload[field]; !ok {
 			t.Errorf("viewer metadata missing field %s: %v", field, payload)
 		}
 	}
-	for _, field := range viewerHiddenLogFields {
+	for field := range payload {
+		if !allowed[field] {
+			t.Errorf("viewer payload leaked field %s: %v", field, payload)
+		}
+	}
+	for _, field := range []string{
+		"target_url", "src_path", "error_msg", "req_body", "resp_body",
+		"req_headers", "resp_headers", "req_params",
+		"req_headers_json", "resp_headers_json", "req_params_json",
+	} {
 		if _, ok := payload[field]; ok {
 			t.Errorf("viewer payload leaked field %s: %v", field, payload)
 		}
 	}
+}
+
+func TestViewerLogPayloadIgnoresTopologyAndErrors(t *testing.T) {
+	call := richCallLog()
+	call.ErrorMsg = "dial tcp 10.0.0.5:9000: connection refused"
+	call.RetryOfRequestID = "req-origin"
+	call.AttemptNo = 2
+	payload := viewerLogPayload(call)
+	assertLogIsMetadataOnly(t, payload)
+	if payload["retry_of_request_id"] != "req-origin" || payload["attempt_no"] != float64(2) {
+		t.Fatalf("viewer payload lost whitelisted metadata: %v", payload)
+	}
+	for _, secret := range []string{"10.0.0.5", "127.0.0.1", "/svc", "/Esb/Service/A", "connection refused"} {
+		for key, value := range payload {
+			if strings.Contains(toString(value), secret) {
+				t.Errorf("viewer payload field %s leaked %q: %v", key, secret, value)
+			}
+		}
+	}
+}
+
+func toString(value any) string {
+	raw, _ := json.Marshal(value)
+	return string(raw)
 }
 
 func TestLogsRoleTrimsPayloadForViewerOnly(t *testing.T) {
