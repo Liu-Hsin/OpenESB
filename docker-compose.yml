@@ -1,0 +1,130 @@
+# OpenESB L2-P0 单主机容器拓扑（参考模板）。
+# 部署前必须复制 .env.example 为 .env，并替换全部 <REPLACE_WITH_...> 占位符；
+# 所有口令/密钥均通过「变量缺失即报错」形式强制注入，仓库内不得写入可用默认口令。
+# esb-admin 不在宿主机发布 8081 端口；仅在 compose 内部网络供 esb-web 同源反代访问。
+
+name: openesb
+
+x-esb-image: &esb-image
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: openesb:local
+  restart: unless-stopped
+
+x-esb-common-env: &esb-common-env
+  ESB_SQLITE_PATH: /opt/openesb/data/esb_config.db
+  ESB_MYSQL_DSN: "openesb:${ESB_MYSQL_PASSWORD:?must be set}@tcp(mysql:3306)/openesb?parseTime=true&charset=utf8mb4&loc=Local"
+  ESB_INTERNAL_TOKEN: "${ESB_INTERNAL_TOKEN:?must be set}"
+  # esb-admin seals downstream credentials and esb-proxy opens them: both must
+  # share the same master key / keyring.
+  ESB_CREDENTIAL_KEY: "${ESB_CREDENTIAL_KEY:?must be set}"
+  ESB_CREDENTIAL_KEYS: "${ESB_CREDENTIAL_KEYS:-}"
+  ESB_STRICT_SSRF: "true"
+  ESB_OTEL_ENABLED: "${ESB_OTEL_ENABLED:-false}"
+  ESB_OTEL_ENDPOINT: "${ESB_OTEL_ENDPOINT:-http://127.0.0.1:4318}"
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: openesb
+      MYSQL_USER: openesb
+      MYSQL_PASSWORD: "${ESB_MYSQL_PASSWORD:?must be set}"
+      MYSQL_ROOT_PASSWORD: "${ESB_MYSQL_ROOT_PASSWORD:?must be set}"
+    volumes:
+      - esb_mysql_data:/var/lib/mysql
+      - ./deployments/mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks: [openesb_net]
+
+  esb-proxy:
+    <<: *esb-image
+    command: ["/opt/openesb/bin/esb-proxy"]
+    environment:
+      <<: *esb-common-env
+      ESB_PROXY_ADDR: ":8080"
+      ESB_METRICS_TOKEN: "${ESB_METRICS_TOKEN:?must be set}"
+      ESB_DATA_AUTH_SECRET: "${ESB_DATA_AUTH_SECRET:-}"
+    volumes:
+      - esb_data:/opt/openesb/data
+    ports:
+      - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz/ready >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    networks: [openesb_net]
+
+  esb-admin:
+    <<: *esb-image
+    command: ["/opt/openesb/bin/esb-admin"]
+    environment:
+      <<: *esb-common-env
+      ESB_ADMIN_ADDR: ":8081"
+      ESB_PROXY_URL: "http://esb-proxy:8080"
+      ESB_ADMIN_USERNAME: "${ESB_ADMIN_USERNAME:-admin}"
+      ESB_ADMIN_PASSWORD: "${ESB_ADMIN_PASSWORD:?must be set}"
+      ESB_ADMIN_TOKEN: "${ESB_ADMIN_TOKEN:-}"
+      ESB_TRUSTED_PROXIES: "172.28.0.0/16"
+      ESB_SECURITY_POLICY: "${ESB_SECURITY_POLICY:-fail}"
+    volumes:
+      - esb_data:/opt/openesb/data
+    depends_on:
+      mysql:
+        condition: service_healthy
+      esb-proxy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8081/healthz/ready >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    networks: [openesb_net]
+
+  esb-web:
+    <<: *esb-image
+    command: ["/opt/openesb/bin/esb-web"]
+    environment:
+      ESB_WEB_ADDR: ":8082"
+      ESB_WEB_DIR: "/opt/openesb/web/dist"
+      ESB_ADMIN_UPSTREAM: "http://esb-admin:8081"
+      ESB_OTEL_ENABLED: "${ESB_OTEL_ENABLED:-false}"
+      ESB_OTEL_ENDPOINT: "${ESB_OTEL_ENDPOINT:-http://127.0.0.1:4318}"
+    volumes:
+      - esb_data:/opt/openesb/data
+    ports:
+      - "8082:8082"
+    depends_on:
+      esb-admin:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8082/healthz/ready >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    networks: [openesb_net]
+
+volumes:
+  esb_mysql_data:
+  esb_data:
+
+networks:
+  openesb_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

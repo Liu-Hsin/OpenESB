@@ -273,8 +273,11 @@ func TestServiceRejectsCredentialWithoutMasterKey(t *testing.T) {
 			"auth_credential":"token","enabled":true}`))
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusBadRequest {
+	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("credential accepted without a master key: %d body=%s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), `"code":"CREDENTIAL_ENCRYPTION_UNAVAILABLE"`) {
+		t.Fatalf("unexpected error code without a master key: %s", response.Body.String())
 	}
 	if len(cfgRepo.services) != 0 {
 		t.Fatal("service was stored despite the credential failure")

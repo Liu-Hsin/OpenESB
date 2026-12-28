@@ -1,0 +1,191 @@
+{
+  "uid": "openesb-l2-p0",
+  "title": "OpenESB L2-P0 运行总览",
+  "description": "仅引用 esb-proxy /metrics 中真实存在的 esb_* 指标（internal/syncproxy/metrics.go）与 Prometheus 内建 up 指标；数据源为 Prometheus。",
+  "tags": ["openesb", "l2-p0", "syncproxy"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "hide": 0,
+        "current": {}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "使用说明与口径",
+      "gridPos": { "h": 4, "w": 24, "x": 0, "y": 0 },
+      "options": {
+        "mode": "markdown",
+        "content": "**数据面指标来源**：`esb-proxy` 的 `GET /metrics`（Prometheus 文本格式）。非回环抓取需设置 `ESB_METRICS_TOKEN` 并在 scrape_config 携带 `X-Metrics-Token` 或 Bearer，job 名为 `openesb`（见 `docs/overview/project-overview-v1.0.md` 7.2）。\n\n**延迟口径**：`esb_forward_duration_seconds` 是无 quantile 的 summary，仅能用 `_sum/_count` 求平均耗时近似，**无法给出真实 P50/P95**；如需分位数需在源码增加 histogram/quantile（当前不做代码改动）。\n\n**降级与 SLO**：详见 `docs/operations/slo-v1.0.md`；告警规则见 `deployments/prometheus/alerts.yml`。`up` 为 Prometheus 内建指标，非 `esb-proxy` 导出。"
+      },
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "转发 QPS（按审计状态）",
+      "description": "esb_forward_total{system,service,status} 按 status 聚合的每秒转发量；status 取值 OK / UPSTREAM_ERROR / TIMEOUT。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(esb_forward_total[5m]))",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "上游错误率（UPSTREAM_ERROR + TIMEOUT）",
+      "description": "上游失败转发量 / 全部转发量；对应告警 OpenESBUpstreamErrorRate。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0 }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(esb_forward_total{status=~\"UPSTREAM_ERROR|TIMEOUT\"}[5m])) / clamp_min(sum(rate(esb_forward_total[5m])), 1)",
+          "legendFormat": "上游错误率"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "转发平均耗时（summary _sum/_count 近似，秒）",
+      "description": "近似平均耗时，不是 P50/P95；esb_forward_duration_seconds 无 quantile。对应告警 OpenESBForwardLatencyHigh。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(esb_forward_duration_seconds_sum[5m])) / clamp_min(sum(rate(esb_forward_duration_seconds_count[5m])), 1)",
+          "legendFormat": "平均耗时（近似）"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "拒绝原因分布（按错误码）",
+      "description": "esb_reject_total{code}：ESB_42901 限流、ESB_50301 熔断、ESB_40101 签名失败、ESB_40901 重复提交等。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (code) (rate(esb_reject_total[5m]))",
+          "legendFormat": "{{code}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "审计写入错误与去重 fail-open",
+      "description": "esb_audit_error_total 与 esb_dedup_fallback_total 的每秒增量；后者仅在注册去重来源时输出。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(esb_audit_error_total[5m]))",
+          "legendFormat": "审计错误"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(esb_dedup_fallback_total[5m]))",
+          "legendFormat": "去重 fail-open"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "审计降级状态（esb_audit_disabled）",
+      "description": "1 表示显式无审计模式（ESB_ALLOW_NO_AUDIT=true），审计与幂等保护均关闭；对应告警 OpenESBAuditDisabled。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esb_audit_disabled",
+          "legendFormat": "audit_disabled"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "实例存活（Prometheus up{job=\"openesb\"}）",
+      "description": "Prometheus 内建 up 指标，1=抓取成功、0=抓取失败；对应告警 OpenESBProxyDown。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"openesb\"}",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "OTel 导出健康",
+      "description": "esb_otel_export_failure_total 与 esb_otel_dropped_spans_total 的每秒增量；增长说明 OTLP Collector 不可达或超时。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(esb_otel_export_failure_total[5m]))",
+          "legendFormat": "导出失败批次"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(esb_otel_dropped_spans_total[5m]))",
+          "legendFormat": "丢弃 span"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "手动重试频率（esb_retry_total）",
+      "description": "手动重试次数每秒增量；突增通常表示上游故障后的人工处置；对应告警 OpenESBRetrySpike。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(esb_retry_total[5m]))",
+          "legendFormat": "重试 QPS"
+        }
+      ]
+    }
+  ]
+}
