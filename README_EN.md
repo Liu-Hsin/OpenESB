@@ -4,6 +4,8 @@
 
 OpenESB is a lightweight enterprise service bus built with **Go + Vue 3**. System A calls a unified entry `/Esb/Service/{system_code}` with its system name, service ID and request ID. OpenESB verifies ownership, looks up the SQLite configuration catalog, synchronously invokes System B and returns B's response verbatim. With `ESB_MYSQL_DSN` configured, request/response headers, parameters and payloads are masked and asynchronously persisted to MySQL for audit. The bus **never retries automatically**; failures are recorded and retried manually by operators in the admin UI.
 
+> **Project documentation**: for a complete picture of the project layout, internals, code implementation, deployment, service management and operations, read the [Project Overview & Technical Whitepaper](docs/overview/project-overview-v1.0.md); the current requirements baseline is [Requirements v3.0](docs/requirements/requirements-v3.0.md).
+
 > **Status**: latest pre-release `v0.3.0` (SemVer 0.x: core contracts are still evolving — read "Upgrade & Migration Notes" before upgrading across versions); `master` has integrated L1 P0 (rate limiting, circuit breaker, shared dedup), L1 P1 (live/ready, OTel trace, login rate limiting, hashed session tokens, credential keyring, startup security policy), external review fix batches 1–3 (inbound HMAC authentication, optional TLS, login timing equalization, audit masking & role trimming, mandatory audit DSN, atomic request claiming) and the V-01 internal retry endpoint hardening, verified by a full real-MySQL regression suite. This branch `fix/audit-v1-all` additionally integrates all 38 findings of the v1.0 full code audit (H1–H4 / M1–M17 / L1–L17, 47 fix commits) plus supplemental hardening S1–S3; see [docs/tests/audit-fixes-v1.0.md](docs/tests/audit-fixes-v1.0.md) for the per-item mapping and [docs/tests/code-audit-v1.0.md](docs/tests/code-audit-v1.0.md) for the audit report.
 > The v1 asynchronous WAL message queue baseline remains in `cmd/forwardmq`, `internal/gateway`, `internal/queue`, `internal/dispatcher`, `internal/forwarder` and `internal/retry`; it is not part of the synchronous main path.
 
@@ -367,9 +369,11 @@ go test -race ./...
 go vet ./...
 ```
 
-Documentation is organized under `requirements/`, `development/` and `tests/`. New requirements and tests always create new versioned files without overwriting older versions; see [docs/README.md](docs/README.md).
+Documentation is organized under `requirements/`, `development/`, `tests/` and `overview/`. New requirements and tests always create new versioned files without overwriting older versions; see [docs/README.md](docs/README.md).
 
-- `docs/requirements/requirements-v2.0.md` — Full requirements (v2.0)
+- `docs/overview/project-overview-v1.0.md` — **Project overview & technical whitepaper (v1.0)**: layout, working principles, code implementation, deployment, service management, operations
+- `docs/requirements/requirements-v3.0.md` — **Current full requirements (v3.0)**: reorganized by capability domain, covering all implemented capabilities, interfaces, data model, acceptance criteria and known gaps (supersedes v2.0)
+- `docs/requirements/requirements-v2.0.md` — Previous requirements (v2.0, archived)
 - `docs/development/agent-a-dev-v2.0.md`, `agent-b-dev-v2.0.md`, `agent-c-dev-v2.0.md` — v2 Agent development docs
 - `docs/development/l1-roadmap-v1.0.md` — L1 production-grade roadmap
 - `docs/development/l1-agent-a-dev-v1.0.md`, `l1-agent-b-dev-v1.0.md` — P0 dual-agent task briefs
