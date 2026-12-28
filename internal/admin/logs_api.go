@@ -6,12 +6,46 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/openesb/forwardmq/internal/syncproxy"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
+
+var (
+	// dsnUserInfoPattern matches user:password@tcp(...) style driver DSNs,
+	// including passwords that themselves contain '@'.
+	dsnUserInfoPattern = regexp.MustCompile(`(?i)[A-Za-z0-9_.\-]+:[^\s;]*@(?:tcp|unix)\([^)]*\)(?:/[^\s;]*)?`)
+	// dsnPasswordPattern matches credentials embedded in a DSN or URL.
+	dsnPasswordPattern = regexp.MustCompile(`([A-Za-z0-9_.\-]+):([^:@/\s]+)@`)
+	// dsnKeyValuePattern matches password=... in key=value DSNs.
+	dsnKeyValuePattern = regexp.MustCompile(`(?i)\b(password|passwd)\s*=\s*('[^']*'|"[^"]*"|[^\s;&,]+)`)
+	// sqlStatementPattern locates embedded SQL echoed by database drivers.
+	sqlStatementPattern = regexp.MustCompile(`(?i)\b(SELECT|INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|TRUNCATE)\s+`)
+)
+
+// redactAuditQueryError keeps the diagnostic value of a query error while
+// stripping DSN credentials and SQL fragments before the error reaches the
+// server log.
+func redactAuditQueryError(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	if loc := sqlStatementPattern.FindStringIndex(text); loc != nil {
+		text = text[:loc[0]] + "[sql redacted]"
+	}
+	text = dsnUserInfoPattern.ReplaceAllString(text, "[dsn redacted]")
+	text = dsnKeyValuePattern.ReplaceAllString(text, "${1}=***")
+	text = dsnPasswordPattern.ReplaceAllString(text, "${1}:***@")
+	const maxLen = 512
+	if len(text) > maxLen {
+		text = text[:maxLen] + "...[truncated]"
+	}
+	return text
+}
 
 // viewerAllowedLogFields is the explicit allow-list of audit fields exposed to
 // the read-only viewer role. Everything else (bodies, headers, query params,
@@ -88,7 +122,12 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		items, total, err := h.auditRepo.Query(r.Context(), query)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "INTERNAL", "could not query logs")
+			slog.Default().Error("audit log query failed",
+				"error", redactAuditQueryError(err),
+				"error_type", fmt.Sprintf("%T", err),
+				"page", page, "page_size", pageSize)
+			writeError(w, http.StatusInternalServerError, "AUDIT_QUERY_FAILED",
+				"audit log query failed; check ESB_MYSQL_DSN and /healthz")
 			return
 		}
 		if viewerOnly {
