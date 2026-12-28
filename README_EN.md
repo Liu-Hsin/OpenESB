@@ -61,7 +61,7 @@ OpenESB is a lightweight enterprise service bus built with **Go + Vue 3**. Syste
 
 ## Build & Run
 
-Go 1.22+ and Node.js 18+. SQLite uses the pure-Go driver `modernc.org/sqlite` — no CGO required.
+Go 1.26+ and Node.js 18+. SQLite uses the pure-Go driver `modernc.org/sqlite` — no CGO required.
 
 ```powershell
 go mod tidy

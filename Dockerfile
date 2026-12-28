@@ -6,7 +6,7 @@
 # (used by HEALTHCHECK); no source code, Go toolchain or Node toolchain.
 # No secrets are baked into the image: supply all credentials at runtime.
 
-FROM golang:1.22-bookworm AS go-builder
+FROM golang:1.26-bookworm AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
