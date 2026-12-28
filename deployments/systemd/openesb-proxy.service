@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenESB data plane (esb-proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openesb
+WorkingDirectory=/opt/openesb
+EnvironmentFile=/etc/openesb/proxy.env
+ExecStart=/opt/openesb/bin/esb-proxy
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
