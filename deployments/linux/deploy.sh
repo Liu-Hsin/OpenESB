@@ -72,7 +72,8 @@ preflight() {
 
   local proxy_env="${ENV_FILES[0]}" admin_env="${ENV_FILES[1]}" web_env="${ENV_FILES[2]}"
   local proxy_sqlite admin_sqlite proxy_dsn admin_dsn proxy_token admin_token
-  local allow_no_audit credential_key credential_keys admin_user admin_pass admin_token_val web_dir
+  local allow_no_audit proxy_cred_key proxy_cred_keys admin_cred_key admin_cred_keys
+  local admin_user admin_pass admin_token_val web_dir
 
   require_var "$proxy_env" "ESB_SQLITE_PATH" "三进程共享的 SQLite 配置库路径"
   proxy_dsn="$(env_value "$proxy_env" "ESB_MYSQL_DSN")"
@@ -84,10 +85,18 @@ preflight() {
 
   require_var "$admin_env" "ESB_SQLITE_PATH" "需与 proxy 指向同一配置库"
   require_var "$admin_env" "ESB_MYSQL_DSN" "审计读库 DSN；缺失时 /healthz 与 /api/logs 不可用"
-  credential_key="$(env_value "$admin_env" "ESB_CREDENTIAL_KEY")"
-  credential_keys="$(env_value "$admin_env" "ESB_CREDENTIAL_KEYS")"
-  if [[ -z "$credential_key" && -z "$credential_keys" ]]; then
+  proxy_cred_key="$(env_value "$proxy_env" "ESB_CREDENTIAL_KEY")"
+  proxy_cred_keys="$(env_value "$proxy_env" "ESB_CREDENTIAL_KEYS")"
+  admin_cred_key="$(env_value "$admin_env" "ESB_CREDENTIAL_KEY")"
+  admin_cred_keys="$(env_value "$admin_env" "ESB_CREDENTIAL_KEYS")"
+  if [[ -z "$proxy_cred_key" && -z "$proxy_cred_keys" ]]; then
+    die "$(basename "$proxy_env") 缺少 ESB_CREDENTIAL_KEY 或 ESB_CREDENTIAL_KEYS（proxy 无法解密下游凭据）"
+  fi
+  if [[ -z "$admin_cred_key" && -z "$admin_cred_keys" ]]; then
     die "$(basename "$admin_env") 缺少 ESB_CREDENTIAL_KEY 或 ESB_CREDENTIAL_KEYS（保存服务凭据将失败）"
+  fi
+  if [[ "$proxy_cred_key" != "$admin_cred_key" || "$proxy_cred_keys" != "$admin_cred_keys" ]]; then
+    die "proxy 与 admin 的凭据密钥/密钥环不一致，保存的下游凭据将无法在转发时解密"
   fi
   admin_user="$(env_value "$admin_env" "ESB_ADMIN_USERNAME")"
   admin_pass="$(env_value "$admin_env" "ESB_ADMIN_PASSWORD")"

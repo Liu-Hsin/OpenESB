@@ -40,7 +40,7 @@ WORKDIR /opt/openesb
 ENV ESB_SQLITE_PATH=/opt/openesb/data/esb_config.db \
     ESB_WEB_DIR=/opt/openesb/web/dist \
     ESB_PROXY_ADDR=:8080 \
-    ESB_ADMIN_ADDR=:8081 \
+    ESB_ADMIN_ADDR=127.0.0.1:8081 \
     ESB_WEB_ADDR=:8082
 VOLUME ["/opt/openesb/data"]
 EXPOSE 8080 8081 8082

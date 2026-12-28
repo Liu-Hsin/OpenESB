@@ -15,6 +15,7 @@ OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系
 - [架构与故障隔离](#架构与故障隔离)
 - [构建与运行](#构建与运行)
 - [一键部署脚本](#一键部署脚本windows--powershell)
+- [容器与 Linux 部署](#容器与-linux-部署)
 - [环境变量](#环境变量)
 - [快速上手](#快速上手)
 - [管理台与权限](#管理台与权限)
@@ -141,6 +142,15 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 ```
 
 二进制输出到 `bin/`，日志到 `logs/`，PID 与进程启动时间签名写入 `run/*.pid`；`-Stop` 只结束签名匹配的实例，不会按进程名批量杀进程。启动后轮询三进程健康端点（默认 30 秒），任一失败自动回滚本次启动的进程并打印 stderr 尾部。脚本自身为 `ESB_ADMIN_ADDR` 设默认 `127.0.0.1:8081`、为 `ESB_TRUSTED_PROXIES` 设默认 `127.0.0.1,::1`；`ESB_MYSQL_DSN` 为 `esb-proxy` 必填项，为空且 `ESB_ALLOW_NO_AUDIT` 不为 `true` 时脚本直接失败，不再继续启动；若配置后 MySQL 不可达，`esb-admin` 的 `/healthz` 返回 503（`mysql: false`），脚本将其识别为降级存活并提示，不影响启动。
+
+## 容器与 Linux 部署
+
+L2-P0 提供容器与 Linux 交付模板（模板中的口令/密钥均为占位符，部署前必须替换）：
+
+- **Docker Compose**：`Dockerfile`（多阶段构建，非 root 运行）+ `docker-compose.yml`（MySQL 8.0 + 三进程，健康检查与命名卷）。复制 `.env.example` 为 `.env` 并填好必填变量后执行 `docker compose up -d --build`；`esb-admin` 不向宿主机发布 8081，仅由 `esb-web` 同源反代。
+- **Linux / systemd**：`deployments/systemd/openesb-{proxy,admin,web}.service`、`deployments/linux/deploy.sh`（`start|stop|restart|status|check`，只按 systemd 单元管理，不按进程名杀进程）与 `deployments/linux/env.example`（三进程 `EnvironmentFile` 模板，权限须为 `600`）；详见 `deployments/linux/README.md`。
+- **开箱监控**：`deployments/prometheus/alerts.yml`（15 条告警规则）、`deployments/grafana/dashboard.json`（10 面板看板）与 [SLO 文档](docs/operations/slo-v1.0.md)。
+- **关键一致性**：`esb-admin` 加密下游凭据、`esb-proxy` 解密，两者必须共享相同的 `ESB_CREDENTIAL_KEY` / `ESB_CREDENTIAL_KEYS`；`ESB_MYSQL_DSN` 的库名须与 MySQL 授权库一致且含 `parseTime=true`。
 
 ## 环境变量
 
@@ -369,9 +379,14 @@ go test -race ./...
 go vet ./...
 ```
 
-文档按 `requirements/`、`development/`、`tests/`、`overview/` 分类，后续新需求与测试一律新建带版本号的文件，不覆盖旧文档；详见 [docs/README.md](docs/README.md)。
+文档按 `requirements/`、`development/`、`operations/`、`tests/`、`overview/` 分类，后续新需求与测试一律新建带版本号的文件，不覆盖旧文档；详见 [docs/README.md](docs/README.md)。
 
 - `docs/overview/project-overview-v1.0.md` — **项目介绍与技术白皮书（v1.0）**：项目结构、工作原理、代码实现、项目部署、服务管理、运维实施
+- `docs/development/l2-roadmap-v1.0.md` — L2 生产交付与治理路线图（P0/P1/P2）
+- `docs/operations/slo-v1.0.md` — 服务等级目标（SLI、错误预算、告警对应与降级口径）
+- `docs/tests/e2e-l2-p0-integration-v1.0.md` — L2-P0 集成与全量回归测试报告（含目标机实机验收清单）
+- `docs/tests/security-scan-l2-p0-v1.0.md` — L2-P0 漏洞与缺陷扫描报告（govulncheck 依赖漏洞与集成修复）
+- `docs/tests/unit-l2-p0-*.md` — L2-P0 各小项单元测试与静态验证文档
 - `docs/requirements/requirements-v3.0.md` — **当前完整需求文档（v3.0）**：按能力域重写，纳入全部已实现能力、接口、数据模型、验收要求与差距清单（取代 v2.0）
 - `docs/requirements/requirements-v2.0.md` — 历史需求文档（v2.0，保留归档）
 - `docs/development/agent-a-dev-v2.0.md`、`agent-b-dev-v2.0.md`、`agent-c-dev-v2.0.md` — v2 三 Agent 开发文档

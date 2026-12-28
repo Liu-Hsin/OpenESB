@@ -16,6 +16,10 @@ x-esb-common-env: &esb-common-env
   ESB_SQLITE_PATH: /opt/openesb/data/esb_config.db
   ESB_MYSQL_DSN: "openesb:${ESB_MYSQL_PASSWORD:?must be set}@tcp(mysql:3306)/openesb?parseTime=true&charset=utf8mb4&loc=Local"
   ESB_INTERNAL_TOKEN: "${ESB_INTERNAL_TOKEN:?must be set}"
+  # esb-admin seals downstream credentials and esb-proxy opens them: both must
+  # share the same master key / keyring.
+  ESB_CREDENTIAL_KEY: "${ESB_CREDENTIAL_KEY:?must be set}"
+  ESB_CREDENTIAL_KEYS: "${ESB_CREDENTIAL_KEYS:-}"
   ESB_STRICT_SSRF: "true"
   ESB_OTEL_ENABLED: "${ESB_OTEL_ENABLED:-false}"
   ESB_OTEL_ENDPOINT: "${ESB_OTEL_ENDPOINT:-http://127.0.0.1:4318}"
@@ -73,8 +77,6 @@ services:
       ESB_ADMIN_USERNAME: "${ESB_ADMIN_USERNAME:-admin}"
       ESB_ADMIN_PASSWORD: "${ESB_ADMIN_PASSWORD:?must be set}"
       ESB_ADMIN_TOKEN: "${ESB_ADMIN_TOKEN:-}"
-      ESB_CREDENTIAL_KEY: "${ESB_CREDENTIAL_KEY:?must be set}"
-      ESB_CREDENTIAL_KEYS: "${ESB_CREDENTIAL_KEYS:-}"
       ESB_TRUSTED_PROXIES: "172.28.0.0/16"
       ESB_SECURITY_POLICY: "${ESB_SECURITY_POLICY:-fail}"
     volumes:

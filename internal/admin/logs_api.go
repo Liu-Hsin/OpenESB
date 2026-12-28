@@ -41,8 +41,8 @@ func redactAuditQueryError(err error) string {
 	text = dsnKeyValuePattern.ReplaceAllString(text, "${1}=***")
 	text = dsnPasswordPattern.ReplaceAllString(text, "${1}:***@")
 	const maxLen = 512
-	if len(text) > maxLen {
-		text = text[:maxLen] + "...[truncated]"
+	if runes := []rune(text); len(runes) > maxLen {
+		text = string(runes[:maxLen]) + "...[truncated]"
 	}
 	return text
 }

@@ -7,14 +7,15 @@
 | `overview/` | 项目介绍与技术白皮书（结构、原理、实现、部署、服务管理、运维实施） |
 | `requirements/` | 需求文档（业务目标、契约、功能清单、验收标准） |
 | `development/` | 开发文档（架构设计、开发任务书、改造路线图；历史归档） |
-| `tests/` | 测试文档（端到端测试报告、自检报告、单元测试文档、代码审计与修复对照） |
+| `operations/` | 运维模板与 SLO 文档（服务等级目标、错误预算、降级口径） |
+| `tests/` | 测试文档（端到端测试报告、自检报告、单元测试文档、代码审计与漏洞扫描） |
 
 ## 文档版本规范
 
 1. **只增不改**：后续新需求、新设计、新测试一律**新建文档**，不直接修改或覆盖已有版本文件，保证历史可追溯。
 2. **命名格式**：`<主题>-vX.Y.md`，其中 `vX.Y` 为文档版本号（与代码版本可不同步递增）。
    - 例：`requirements-v2.0.md`、`requirements-v3.0.md`、`e2e-p0-full-flow-v1.0.md`
-3. **归类规则**：新需求进 `requirements/`，开发/设计/任务书进 `development/`，测试/自检/压测/审计进 `tests/`，总览性介绍进 `overview/`。
+3. **归类规则**：新需求进 `requirements/`，开发/设计/任务书进 `development/`，运维 SLO 与运行规范进 `operations/`，测试/自检/压测/审计/漏洞扫描进 `tests/`，总览性介绍进 `overview/`。
 4. **交叉引用**：文档中引用其他文档时使用相对仓库根路径（如 `docs/requirements/requirements-v3.0.md`），并带版本号。
 
 ## 当前文档清单
@@ -27,6 +28,9 @@
 - [requirements-v2.0.md](requirements/requirements-v2.0.md) — 历史需求文档（v2.0，保留归档）
 
 ### 开发文档 `development/`
+- [l2-roadmap-v1.0.md](development/l2-roadmap-v1.0.md) — L2 生产交付与治理路线图（v1.0，P0/P1/P2）
+- [l2-p0-delivery-dev-v1.0.md](development/l2-p0-delivery-dev-v1.0.md) — L2-P0 任务书：交付与监控（v1.0）
+- [l2-p0-diagnostics-dev-v1.0.md](development/l2-p0-diagnostics-dev-v1.0.md) — L2-P0 任务书：错误可诊断性（v1.0）
 - [agent-a-dev-v2.0.md](development/agent-a-dev-v2.0.md) — 同步转发引擎开发文档（历史）
 - [agent-b-dev-v2.0.md](development/agent-b-dev-v2.0.md) — 双库与管理 API 开发文档（历史）
 - [agent-c-dev-v2.0.md](development/agent-c-dev-v2.0.md) — Vue 管理界面开发文档（历史）
@@ -35,7 +39,17 @@
 - [l1-agent-b-dev-v1.0.md](development/l1-agent-b-dev-v1.0.md) — L1 任务书（共享幂等，历史）
 - [l1-p1-hardening-v1.0.md](development/l1-p1-hardening-v1.0.md) — L1 P1 加固方案（可观测性与安全）
 
+### 运维文档 `operations/`
+- [slo-v1.0.md](operations/slo-v1.0.md) — OpenESB 服务等级目标（SLI、目标值、错误预算、告警对应与降级口径）
+
 ### 测试文档 `tests/`
+- [e2e-l2-p0-integration-v1.0.md](tests/e2e-l2-p0-integration-v1.0.md) — L2-P0 集成与全量回归测试报告（v1.0，含实机验收清单）
+- [security-scan-l2-p0-v1.0.md](tests/security-scan-l2-p0-v1.0.md) — L2-P0 漏洞与缺陷扫描报告（v1.0，含 govulncheck 11 条可达漏洞与 4 处集成修复）
+- [unit-l2-p0-container-v1.0.md](tests/unit-l2-p0-container-v1.0.md) — L2-P0 容器化静态验证文档
+- [unit-l2-p0-linux-deploy-v1.0.md](tests/unit-l2-p0-linux-deploy-v1.0.md) — L2-P0 Linux 交付静态验证文档
+- [unit-l2-p0-observability-v1.0.md](tests/unit-l2-p0-observability-v1.0.md) — L2-P0 告警/看板/SLO 静态验证文档
+- [unit-l2-p0-logs-diagnostics-v1.0.md](tests/unit-l2-p0-logs-diagnostics-v1.0.md) — `/api/logs` 查询失败诊断单元测试文档
+- [unit-l2-p0-service-credential-error-v1.0.md](tests/unit-l2-p0-service-credential-error-v1.0.md) — 服务保存凭据加密器错误细分单元测试文档
 - [audit-fixes-v1.0.md](tests/audit-fixes-v1.0.md) — 审计 v1.0 修复对照报告（H1–H4 / M1–M17 / L1–L17 与补充项 S1–S3）
 - [code-audit-v1.0.md](tests/code-audit-v1.0.md) — 全项目代码审计报告 v1.0（基线 `8a6babf`，38 条发现）
 - [e2e-review-batches123-regression-v1.0.md](tests/e2e-review-batches123-regression-v1.0.md) — 评审修复第一至三批真库回归报告

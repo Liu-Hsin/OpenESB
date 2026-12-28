@@ -15,6 +15,7 @@ OpenESB is a lightweight enterprise service bus built with **Go + Vue 3**. Syste
 - [Architecture & Fault Isolation](#architecture--fault-isolation)
 - [Build & Run](#build--run)
 - [One-Click Deployment Script (Windows / PowerShell)](#one-click-deployment-script-windows--powershell)
+- [Container & Linux Deployment](#container--linux-deployment)
 - [Environment Variables](#environment-variables)
 - [Quick Start](#quick-start)
 - [Admin UI & Permissions](#admin-ui--permissions)
@@ -141,6 +142,15 @@ $env:ESB_MYSQL_DSN = "user:password@tcp(127.0.0.1:3306)/esb_audit?parseTime=true
 ```
 
 Binaries go to `bin/`, logs to `logs/`, PIDs with process start-time signatures to `run/*.pid`; `-Stop` only terminates signature-matched instances and never kills by process name. Health endpoints are polled for up to 30 seconds; any failure rolls back only processes started in the current run and prints stderr tails. The script defaults `ESB_ADMIN_ADDR` to `127.0.0.1:8081` and `ESB_TRUSTED_PROXIES` to `127.0.0.1,::1`; when `ESB_MYSQL_DSN` is empty and `ESB_ALLOW_NO_AUDIT` is not `true`, it fails immediately instead of starting; if configured MySQL is unreachable, `esb-admin /healthz` returns 503 (`mysql: false`) and the script recognizes this as a degraded-but-alive state with a warning.
+
+## Container & Linux Deployment
+
+L2-P0 adds container and Linux delivery templates (all passwords and keys are placeholders and must be replaced before deployment):
+
+- **Docker Compose**: `Dockerfile` (multi-stage build, non-root runtime) + `docker-compose.yml` (MySQL 8.0 and all three processes, health checks, named volumes). Copy `.env.example` to `.env`, fill in the required variables, then run `docker compose up -d --build`; `esb-admin` is not published to the host and is only reached via the `esb-web` same-origin reverse proxy.
+- **Linux / systemd**: `deployments/systemd/openesb-{proxy,admin,web}.service`, `deployments/linux/deploy.sh` (`start|stop|restart|status|check`, systemd-unit-only management, never kills by process name) and `deployments/linux/env.example` (three `EnvironmentFile` templates, permission must be `600`); see `deployments/linux/README.md`.
+- **Turnkey observability**: `deployments/prometheus/alerts.yml` (15 alert rules), `deployments/grafana/dashboard.json` (10 panels) and the [SLO document](docs/operations/slo-v1.0.md).
+- **Critical consistency**: `esb-admin` seals downstream credentials and `esb-proxy` opens them, so both must share the same `ESB_CREDENTIAL_KEY` / `ESB_CREDENTIAL_KEYS`; the database in `ESB_MYSQL_DSN` must match the granted MySQL database and include `parseTime=true`.
 
 ## Environment Variables
 
@@ -369,9 +379,14 @@ go test -race ./...
 go vet ./...
 ```
 
-Documentation is organized under `requirements/`, `development/`, `tests/` and `overview/`. New requirements and tests always create new versioned files without overwriting older versions; see [docs/README.md](docs/README.md).
+Documentation is organized under `requirements/`, `development/`, `operations/`, `tests/` and `overview/`. New requirements and tests always create new versioned files without overwriting older versions; see [docs/README.md](docs/README.md).
 
 - `docs/overview/project-overview-v1.0.md` — **Project overview & technical whitepaper (v1.0)**: layout, working principles, code implementation, deployment, service management, operations
+- `docs/development/l2-roadmap-v1.0.md` — L2 production delivery & governance roadmap (P0/P1/P2)
+- `docs/operations/slo-v1.0.md` — Service level objectives (SLIs, error budget, alert mapping, degraded-mode semantics)
+- `docs/tests/e2e-l2-p0-integration-v1.0.md` — L2-P0 integration and full regression report (including target-host acceptance checklist)
+- `docs/tests/security-scan-l2-p0-v1.0.md` — L2-P0 vulnerability and defect scan report (govulncheck findings and integration fixes)
+- `docs/tests/unit-l2-p0-*.md` — L2-P0 unit test and static verification docs
 - `docs/requirements/requirements-v3.0.md` — **Current full requirements (v3.0)**: reorganized by capability domain, covering all implemented capabilities, interfaces, data model, acceptance criteria and known gaps (supersedes v2.0)
 - `docs/requirements/requirements-v2.0.md` — Previous requirements (v2.0, archived)
 - `docs/development/agent-a-dev-v2.0.md`, `agent-b-dev-v2.0.md`, `agent-c-dev-v2.0.md` — v2 Agent development docs
