@@ -24,22 +24,29 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/openesb/forwardmq/pkg/esb"
 )
 
 const inboundTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 
+// resetGlobalOTel restores the no-op global providers after a test.
+//
+// OTel v1.48+ uses a global delegate: GetTracerProvider/GetTextMapPropagator
+// return the delegate itself, so passing that value back to Set* is a no-op
+// ("No delegate will be configured"). Explicitly installing no-op providers
+// is the only reliable way to keep tests independent of execution order.
+func resetGlobalOTel() {
+	otel.SetTracerProvider(noop.NewTracerProvider())
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator())
+}
+
 func useTestTracerProvider(t *testing.T, tp trace.TracerProvider) {
 	t.Helper()
-	prevProvider := otel.GetTracerProvider()
-	prevPropagator := otel.GetTextMapPropagator()
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
-	t.Cleanup(func() {
-		otel.SetTracerProvider(prevProvider)
-		otel.SetTextMapPropagator(prevPropagator)
-	})
+	t.Cleanup(resetGlobalOTel)
 }
 
 func attributeMap(attrs []attribute.KeyValue) map[string]string {
@@ -81,12 +88,7 @@ func TestTraceConfigFromEnv(t *testing.T) {
 }
 
 func TestDisabledTracerIsZeroOverheadBypass(t *testing.T) {
-	prevProvider := otel.GetTracerProvider()
-	prevPropagator := otel.GetTextMapPropagator()
-	defer func() {
-		otel.SetTracerProvider(prevProvider)
-		otel.SetTextMapPropagator(prevPropagator)
-	}()
+	defer resetGlobalOTel()
 
 	t.Setenv("ESB_OTEL_ENABLED", "false")
 	tp, err := InitTracer(TraceConfigFromEnv("esb-proxy"))
@@ -194,6 +196,11 @@ func TestInitTracerExportsToOTLPHTTPCollector(t *testing.T) {
 	}))
 	defer collector.Close()
 
+	// Capture the global providers before InitTracer replaces them; restoring
+	// afterwards must return to the pre-test no-op propagator, not the
+	// TraceContext installed by InitTracer.
+	defer resetGlobalOTel()
+
 	cfg := TraceConfig{Enabled: true, Endpoint: collector.URL, ServiceName: "esb-proxy", SampleRate: 1.0}
 	tp, err := InitTracer(cfg)
 	if err != nil || tp == nil {
@@ -204,7 +211,6 @@ func TestInitTracerExportsToOTLPHTTPCollector(t *testing.T) {
 		defer cancel()
 		_ = ShutdownTracer(ctx, tp)
 	}()
-	useTestTracerProvider(t, tp)
 
 	_, span := StartServiceSpan(context.Background(), "A", "req-otlp-1", "SVC-1")
 	SetSpanResult(span, "OK", http.StatusOK)
@@ -348,12 +354,7 @@ func TestOTLPExportFailuresAreVisibleInMetricsAndReady(t *testing.T) {
 }
 
 func TestRemoteSampledFlagCannotAmplifyLocalSampling(t *testing.T) {
-	prevProvider := otel.GetTracerProvider()
-	prevPropagator := otel.GetTextMapPropagator()
-	defer func() {
-		otel.SetTracerProvider(prevProvider)
-		otel.SetTextMapPropagator(prevPropagator)
-	}()
+	defer resetGlobalOTel()
 
 	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -392,12 +393,7 @@ func TestRemoteSampledFlagCannotAmplifyLocalSampling(t *testing.T) {
 }
 
 func TestBaggageIsNotPropagated(t *testing.T) {
-	prevProvider := otel.GetTracerProvider()
-	prevPropagator := otel.GetTextMapPropagator()
-	defer func() {
-		otel.SetTracerProvider(prevProvider)
-		otel.SetTextMapPropagator(prevPropagator)
-	}()
+	defer resetGlobalOTel()
 
 	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

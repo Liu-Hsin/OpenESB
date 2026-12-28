@@ -61,7 +61,7 @@ OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系
 
 ## 构建与运行
 
-Go 1.22+ 与 Node.js 18+；SQLite 采用纯 Go 驱动 `modernc.org/sqlite`，无需 CGO。
+Go 1.26+ 与 Node.js 18+；SQLite 采用纯 Go 驱动 `modernc.org/sqlite`，无需 CGO。
 
 ```powershell
 go mod tidy

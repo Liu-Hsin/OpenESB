@@ -45,6 +45,7 @@
 ### 测试文档 `tests/`
 - [e2e-l2-p0-integration-v1.0.md](tests/e2e-l2-p0-integration-v1.0.md) — L2-P0 集成与全量回归测试报告（v1.0，含实机验收清单）
 - [security-scan-l2-p0-v1.0.md](tests/security-scan-l2-p0-v1.0.md) — L2-P0 漏洞与缺陷扫描报告（v1.0，含 govulncheck 11 条可达漏洞与 4 处集成修复）
+- [unit-dependency-upgrade-v1.0.md](tests/unit-dependency-upgrade-v1.0.md) — 依赖漏洞清零与 Go 1.26 基线升级回归报告（v1.0）
 - [unit-l2-p0-container-v1.0.md](tests/unit-l2-p0-container-v1.0.md) — L2-P0 容器化静态验证文档
 - [unit-l2-p0-linux-deploy-v1.0.md](tests/unit-l2-p0-linux-deploy-v1.0.md) — L2-P0 Linux 交付静态验证文档
 - [unit-l2-p0-observability-v1.0.md](tests/unit-l2-p0-observability-v1.0.md) — L2-P0 告警/看板/SLO 静态验证文档
