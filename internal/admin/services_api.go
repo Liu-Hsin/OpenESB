@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -13,7 +14,10 @@ import (
 
 	"github.com/openesb/forwardmq/pkg/esb"
 	"github.com/openesb/forwardmq/pkg/netguard"
+	"github.com/openesb/forwardmq/pkg/secretbox"
 )
+
+const credentialEncryptionUnavailableMessage = "credential encryption is not configured; set ESB_CREDENTIAL_KEY or ESB_CREDENTIAL_KEYS to a Base64-encoded 32-byte key"
 
 func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 	if h.cfgRepo == nil {
@@ -49,9 +53,13 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		input.normalize()
-		service, err := h.buildService(&input, nil)
-		if err != nil || !h.validService(*service) {
+		if !h.validService(*h.serviceFromInput(&input, nil)) {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid service")
+			return
+		}
+		service, err := h.buildService(&input, nil)
+		if err != nil {
+			h.writeCredentialError(w, err)
 			return
 		}
 		if err := h.cfgRepo.CreateService(r.Context(), service); err != nil {
@@ -74,9 +82,13 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
-		service, buildErr := h.buildService(&input, existing)
-		if buildErr != nil || !h.validService(*service) {
+		if !h.validService(*h.serviceFromInput(&input, existing)) {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid service")
+			return
+		}
+		service, buildErr := h.buildService(&input, existing)
+		if buildErr != nil {
+			h.writeCredentialError(w, buildErr)
 			return
 		}
 		service.ID = id
@@ -104,10 +116,10 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// buildService converts an administrative payload into a persistable
-// service. The upstream credential is encrypted before it reaches the
-// repository; an empty credential keeps the stored one untouched.
-func (h *handler) buildService(input *serviceInput, existing *esb.Service) (*esb.Service, error) {
+// serviceFromInput builds the unsealed service candidate used for field
+// validation. A nil existing record (service not found on PUT) is allowed;
+// otherwise ID, CreatedAt and the stored ciphertext are preserved.
+func (h *handler) serviceFromInput(input *serviceInput, existing *esb.Service) *esb.Service {
 	service := &esb.Service{
 		SystemID:           input.SystemID,
 		ServiceID:          input.ServiceID,
@@ -129,6 +141,20 @@ func (h *handler) buildService(input *serviceInput, existing *esb.Service) (*esb
 		service.CreatedAt = existing.CreatedAt
 		service.AuthCredential = existing.AuthCredential
 	}
+	// The unsealed candidate carries the submitted credential so that
+	// validAuthFields can check auth-type requirements before sealing.
+	// buildService replaces it with the sealed value before persistence.
+	if credential := strings.TrimSpace(input.AuthCredential); credential != "" {
+		service.AuthCredential = credential
+	}
+	return service
+}
+
+// buildService converts an administrative payload into a persistable
+// service. The upstream credential is encrypted before it reaches the
+// repository; an empty credential keeps the stored one untouched.
+func (h *handler) buildService(input *serviceInput, existing *esb.Service) (*esb.Service, error) {
+	service := h.serviceFromInput(input, existing)
 	credential := strings.TrimSpace(input.AuthCredential)
 	if credential != "" {
 		sealed, err := h.sealer.Seal(credential)
@@ -138,6 +164,19 @@ func (h *handler) buildService(input *serviceInput, existing *esb.Service) (*esb
 		service.AuthCredential = sealed
 	}
 	return service, nil
+}
+
+// writeCredentialError distinguishes a missing credential encryption
+// configuration from other sealing failures without leaking keys or
+// ciphertext.
+func (h *handler) writeCredentialError(w http.ResponseWriter, err error) {
+	if h.sealer == nil || errors.Is(err, secretbox.ErrEncryptionNotConfigured) {
+		writeError(w, http.StatusServiceUnavailable, "CREDENTIAL_ENCRYPTION_UNAVAILABLE",
+			credentialEncryptionUnavailableMessage)
+		return
+	}
+	slog.Default().Error("credential encryption failed", "error", err)
+	writeError(w, http.StatusInternalServerError, "INTERNAL", "could not encrypt credential")
 }
 func (h *handler) validService(service esb.Service) bool {
 	if service.SystemID < 1 || strings.TrimSpace(service.ServiceID) == "" ||
