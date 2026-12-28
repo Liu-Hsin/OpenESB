@@ -24,6 +24,11 @@ import (
 // 32 byte legacy master key.
 const MasterKeyEnv = "ESB_CREDENTIAL_KEY"
 
+// ErrEncryptionNotConfigured is returned when sealing is attempted without a
+// configured master key. Its text is unchanged from the legacy error so
+// existing callers that compare messages keep working.
+var ErrEncryptionNotConfigured = errors.New("credential encryption is not configured")
+
 // Box seals and opens secrets, delegating to a Keyring so callers keep the
 // original single-key API while gaining key rotation support.
 type Box struct {
@@ -53,7 +58,7 @@ func FromEnv() (*Box, error) {
 // Seal encrypts a secret and returns a base64 encoded ciphertext.
 func (b *Box) Seal(plaintext string) (string, error) {
 	if b == nil {
-		return "", errors.New("credential encryption is not configured")
+		return "", ErrEncryptionNotConfigured
 	}
 	return b.ring.SealWithKeyID(plaintext)
 }

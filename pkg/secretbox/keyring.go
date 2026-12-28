@@ -139,7 +139,7 @@ func v2AAD(kid string) []byte {
 // legacy key is configured, the v1 prefixless format is preserved.
 func (k *Keyring) SealWithKeyID(plaintext string) (string, error) {
 	if k == nil {
-		return "", errors.New("credential encryption is not configured")
+		return "", ErrEncryptionNotConfigured
 	}
 	if plaintext == "" {
 		return "", nil
