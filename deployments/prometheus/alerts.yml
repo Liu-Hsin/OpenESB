@@ -1,0 +1,150 @@
+# OpenESB L2-P0 Prometheus 告警规则（v1.0）
+# 参考 docs/overview/project-overview-v1.0.md 7.2 与 internal/syncproxy/metrics.go。
+# 抓取前提：esb-proxy 的 GET /metrics 仅回环放行；跨主机抓取需配置 ESB_METRICS_TOKEN，
+# 并在 scrape_config 中携带 X-Metrics-Token 或 Authorization: Bearer <token>；job 名应为 openesb。
+# 本文件 esb_* 指标均来自 esb-proxy /metrics；up 为 Prometheus 内建指标；
+# probe_success / probe_openesb_ready_degraded 为外部探针导出指标（见文件末尾说明）。
+
+groups:
+  - name: openesb
+    rules:
+      - alert: OpenESBUpstreamErrorRate
+        expr: sum(rate(esb_forward_total{status=~"UPSTREAM_ERROR|TIMEOUT"}[5m])) / clamp_min(sum(rate(esb_forward_total[5m])), 1) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 上游错误率超过 5%"
+          description: "近 5 分钟 UPSTREAM_ERROR/TIMEOUT 占比超 5%。排查：查管理台调用日志的 esb_status 与 error_msg，确认上游服务可用性、网络连通性、ESB_REQUEST_TIMEOUT_MS 与 ESB_MAX_BODY_BYTES；必要时检查服务熔断配置。"
+
+      - alert: OpenESBUpstreamTimeoutRate
+        expr: sum(rate(esb_forward_total{status="TIMEOUT"}[5m])) / clamp_min(sum(rate(esb_forward_total[5m])), 1) > 0.02
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 上游超时率超过 2%"
+          description: "近 5 分钟 TIMEOUT 占比超 2%。排查：对照服务 timeout_ms 与 ESB_REQUEST_TIMEOUT_MS 生效值（取较小者），查上游响应耗时与连接池/网络延迟，再决定是否调整超时或扩容下游。"
+
+      - alert: OpenESBForwardLatencyHigh
+        expr: sum(rate(esb_forward_duration_seconds_sum[5m])) / clamp_min(sum(rate(esb_forward_duration_seconds_count[5m])), 1) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 转发平均耗时超过 2 秒（summary 近似）"
+          description: "esb_forward_duration_seconds 为无 quantile 的 summary，本表达式以 _sum/_count 计算平均耗时近似值（非 P95）。排查：按 system/service 维度查 esb_forward_duration_seconds 与上游耗时，检查网络与下游容量。"
+
+      - alert: OpenESBRejectSpike
+        expr: sum by (code) (increase(esb_reject_total{code=~"ESB_42901|ESB_50301|ESB_40101|ESB_40901"}[5m])) > 20
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 拒绝错误码 {{ $labels.code }} 5 分钟内超过 20 次"
+          description: "关键拒绝码激增。ESB_42901 查 ESB_GLOBAL_QPS/ESB_TENANT_QPS 与 Retry-After；ESB_50301 查上游 5xx 与熔断冷却；ESB_40101 查入站签名密钥/时钟漂移（±300s）；ESB_40901 查调用方 request_id 是否重复或占位残留（15 分钟回收）。详见白皮书 7.7。"
+
+      - alert: OpenESBCircuitBreakerOpen
+        expr: increase(esb_reject_total{code="ESB_50301"}[2m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 出现服务熔断拒绝（ESB_50301）"
+          description: "至少一项服务触发熔断。排查：查上游 5xx/超时与 esb_forward_total{status=~'UPSTREAM_ERROR|TIMEOUT'}，核对 ESB_CIRCUIT_ERROR_RATE/ESB_CIRCUIT_WINDOW_SEC/ESB_CIRCUIT_COOLDOWN_SEC，待冷却后半开探测恢复，勿盲目关闭熔断。"
+
+      - alert: OpenESBRateLimitSustained
+        expr: increase(esb_reject_total{code="ESB_42901"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 持续触发限流（ESB_42901）"
+          description: "全局或租户限流生效。排查：核对 ESB_GLOBAL_QPS/ESB_TENANT_QPS、调用方 Retry-After 与突发流量，按业务容量评估调整或分流。"
+
+      - alert: OpenESBAuditErrors
+        expr: increase(esb_audit_error_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 审计写入出现错误"
+          description: "同步路径检测到审计仓储不可用或写入失败。排查：查 esb-proxy 日志 msg='audit write failed'、MySQL 连通性与账号权限、ESB_MYSQL_DSN（parseTime=true）以及 /healthz/ready 的 audit_async/dropped/failed 字段；注意审计异步丢弃在当前指标中不可见，需结合 ready JSON。"
+
+      - alert: OpenESBDedupFallback
+        expr: increase(esb_dedup_fallback_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 幂等占位 fail-open，存在重复请求风险窗口"
+          description: "共享去重占位查询失败并 fail-open（该指标仅在注册了去重来源即配置异步审计时输出）。排查：MySQL 抖动/超时、esb_request_claim 表可用性，关注 200ms 占位查询超时；恢复后确认 /healthz/ready 的 dedup_fallbacks 与 degraded 标记。"
+
+      - alert: OpenESBAuditDisabled
+        expr: esb_audit_disabled == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OpenESB 处于显式无审计降级模式"
+          description: "ESB_ALLOW_NO_AUDIT=true 且 ESB_MYSQL_DSN 为空，审计与 request_id 幂等保护均已关闭，/healthz/ready 标 degraded=true。排查：确认是否为有意演示/临时降级；生产环境应配置合法 ESB_MYSQL_DSN 并重启 esb-proxy 恢复审计与幂等保护。"
+
+      - alert: OpenESBOtelExportFailures
+        expr: increase(esb_otel_export_failure_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB OTLP 导出失败批次增长"
+          description: "OTLP HTTP 导出失败（按设计不重试、不阻塞转发）。排查：ESB_OTEL_ENABLED/ESB_OTEL_ENDPOINT 指向的 Collector 可达性与超时，检查 Collector 日志；/healthz/ready 会标 degraded=true 但不判 not_ready。"
+
+      - alert: OpenESBOtelDroppedSpans
+        expr: increase(esb_otel_dropped_spans_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 因导出失败丢弃 trace span"
+          description: "伴随 OTLP 导出失败产生 span 丢弃，链路追踪不完整但不影响转发主路。排查：同上检查 Collector 与 ESB_OTEL_ENDPOINT；不需要链路追踪时可关闭 ESB_OTEL_ENABLED 以消除 degraded 标记。"
+
+      - alert: OpenESBRetrySpike
+        expr: increase(esb_retry_total[10m]) > 20
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB 手动重试 10 分钟内超过 20 次"
+          description: "通常是上游故障后的人工处置信号。排查：查 esb-admin 日志 msg='retry failed' 与调用日志 attempt_no（单条最多 5 次）、ESB_INTERNAL_TOKEN 两端一致性及上游恢复情况。"
+
+      - alert: OpenESBProxyDown
+        expr: up{job="openesb"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OpenESB esb-proxy 抓取失败或服务不可用"
+          description: "Prometheus 无法抓取 esb-proxy /metrics。排查：进程/单元状态（systemctl status openesb-proxy.service 或 docker compose ps）、8080 端口、/healthz/live 与 /metrics 的 403 FORBIDDEN（非回环抓取需 ESB_METRICS_TOKEN）；查看 stderr/journal 启动日志。"
+
+      # ===== 以下两条依赖外部探针 exporter，非仓库内置 =====
+      # blackbox_exporter：配置 http_2xx 模块访问 esb-proxy 的 /healthz/ready，
+      # 并使探针任务的 job 标签为 openesb-ready；probe_success=1 表示 HTTP 200。
+      - alert: OpenESBReadyProbeFailed
+        expr: probe_success{job="openesb-ready"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB /healthz/ready 探针失败（503 或不可达）"
+          description: "依赖 blackbox_exporter 探 /healthz/ready（job=openesb-ready）。排查：/healthz/ready 返回 503 not_ready 表示 SQLite 不可达或 60 秒窗口审计失败数超过 ESB_READY_MAX_AUDIT_FAILURES；核对 SQLite 权限/磁盘、audit_failures_window 与 MySQL；若探针本身不可达则检查网络与 exporter 配置。"
+
+      # JSON 探针 exporter（如 prometheus-community/json_exporter）：解析 /healthz/ready 的
+      # 布尔字段 degraded 并导出 probe_openesb_ready_degraded（job=openesb-ready-json）。
+      # 注意：blackbox_exporter 不解析 JSON 响应体，未部署该 JSON 探针时此规则无序列、不会触发。
+      - alert: OpenESBReadyDegraded
+        expr: probe_openesb_ready_degraded{job="openesb-ready-json"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenESB /healthz/ready 标记 degraded（降级存活）"
+          description: "依赖 JSON 探针导出 degraded 字段（job=openesb-ready-json），blackbox_exporter 仅能探状态码。排查 /healthz/ready 响应：audit_disabled=true 看 OpenESBAuditDisabled；audit_async.dropped+failed>0 查 MySQL 与队列容量；dedup_fallbacks>0 看 OpenESBDedupFallback；otel_export_failures/otel_dropped_spans>0 看 OTLP Collector。degraded 不等于 not_ready，转发主路仍服务，但审计/幂等/追踪完整性受损。"

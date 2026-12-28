@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenESB web console gateway (esb-web)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openesb
+WorkingDirectory=/opt/openesb
+EnvironmentFile=/etc/openesb/web.env
+ExecStart=/opt/openesb/bin/esb-web
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
