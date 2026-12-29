@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/openesb/forwardmq/internal/retry"
+	"github.com/openesb/forwardmq/pkg/netguard"
 )
 
 var ErrCircuitOpen = errors.New("target circuit is open")
@@ -264,8 +265,7 @@ func parseTarget(raw string) (*url.URL, error) {
 
 func validatePublicTarget(u *url.URL) error {
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") ||
-		host == "metadata" || host == "metadata.google.internal" {
+	if netguard.IsBlockedHostname(host) {
 		return fmt.Errorf("SSRF blocked: target host %s is not allowed", host)
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -290,14 +290,5 @@ func validatePublicTarget(u *url.URL) error {
 }
 
 func isPublicIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	ipv4 := ip.To4()
-	if ipv4 != nil {
-		return !ipv4.IsPrivate() && !ipv4.IsLoopback() && !ipv4.IsLinkLocalUnicast() &&
-			!ipv4.IsUnspecified() && !ipv4.IsMulticast()
-	}
-	return !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() &&
-		!ip.IsLinkLocalMulticast() && !ip.IsUnspecified() && !ip.IsMulticast()
+	return netguard.IsPublicIP(ip)
 }

@@ -15,6 +15,8 @@ func TestValidateTargetRejectsPrivateAndLocalAddresses(t *testing.T) {
 		"http://192.168.1.2/",
 		"http://127.0.0.1/",
 		"http://169.254.169.254/latest",
+		"http://100.64.0.1/",
+		"http://100.100.100.200/",
 		"http://[::1]/",
 	} {
 		if _, err := validateTarget(target); err == nil {
