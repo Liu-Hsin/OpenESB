@@ -3,12 +3,12 @@ package gateway
 import (
 	"encoding/base64"
 	"errors"
-	"net"
 	"net/url"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/openesb/forwardmq/pkg/contract"
+	"github.com/openesb/forwardmq/pkg/netguard"
 )
 
 const maxMessageBody = 1 << 20
@@ -20,19 +20,8 @@ func validateTarget(raw string) (*url.URL, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return nil, errInvalidTarget
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") ||
-		host == "metadata" || host == "metadata.google.internal" {
+	if err := netguard.ValidateHost(u.Hostname(), false); err != nil {
 		return nil, errInvalidTarget
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		ipv4 := ip.To4()
-		if (ipv4 != nil && (ipv4.IsPrivate() || ipv4.IsLoopback() || ipv4.IsLinkLocalUnicast() ||
-			ipv4.IsUnspecified() || ipv4.IsMulticast())) ||
-			(ipv4 == nil && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
-				ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())) {
-			return nil, errInvalidTarget
-		}
 	}
 	return u, nil
 }

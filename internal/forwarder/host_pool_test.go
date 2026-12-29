@@ -3,10 +3,25 @@ package forwarder
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 )
+
+func TestStrictSSRFPolicyRejectsCGNAT(t *testing.T) {
+	target, err := url.Parse("http://100.100.100.200/hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validatePublicTarget(target); err == nil {
+		t.Fatal("CGNAT target was accepted")
+	}
+	if isPublicIP(net.ParseIP("100.100.100.200")) {
+		t.Fatal("CGNAT address was classified as public")
+	}
+}
 
 func TestHostPoolReusesAndIsolatesClients(t *testing.T) {
 	cfg := (ForwarderConfig{HostConcurrency: 2, HostQPS: 100}).withDefaults()
