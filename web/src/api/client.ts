@@ -1,6 +1,8 @@
 import type {
   Account,
   AccountInput,
+  AdminAuditPage,
+  AdminAuditQuery,
   CallLog,
   ItemsResult,
   LogQuery,
@@ -171,6 +173,13 @@ export const api = {
       if (value !== undefined && value !== '') params.set(key, String(value))
     }
     return request(`/api/logs?${params.toString()}`)
+  },
+  adminAudit(query: AdminAuditQuery): Promise<AdminAuditPage> {
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== '') params.set(key, String(value))
+    }
+    return request(`/api/admin-audit?${params.toString()}`)
   },
   log(id: number): Promise<CallLog> {
     return request(`/api/logs/${id}`)
