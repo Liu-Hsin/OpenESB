@@ -113,7 +113,7 @@ const auditSchema = `CREATE TABLE IF NOT EXISTS esb_call_log (
 	INDEX idx_created_at (created_at),
 	INDEX idx_system_service (system_name, service_id),
 	INDEX idx_retry_of (retry_of_request_id)
-)`
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
 // requestClaimSchema is kept separate from auditSchema because MySQL drivers
 // do not execute multiple statements in one Exec unless multiStatements=true.
@@ -127,7 +127,7 @@ const requestClaimSchema = `CREATE TABLE IF NOT EXISTS esb_request_claim (
 	updated_at BIGINT NOT NULL,
 	PRIMARY KEY (system_code, request_id),
 	INDEX idx_claim_status (claim_status, updated_at)
-)`
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
 const (
 	// requestClaimSystemCodeLen is the column width for system_code in both the

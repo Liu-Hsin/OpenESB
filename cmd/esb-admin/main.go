@@ -169,6 +169,7 @@ func main() {
 	defer cfgRepo.Close()
 
 	var auditRepo esb.AuditRepo
+	var mysqlAuditStore *auditstore.MySQLStore
 	if cfg.MySQLDSN != "" {
 		lazy, err := auditstore.NewLazyMySQL(auditstore.MySQLConfig{DSN: cfg.MySQLDSN})
 		if err != nil {
@@ -177,6 +178,7 @@ func main() {
 		}
 		defer lazy.Close()
 		auditRepo = lazy
+		mysqlAuditStore = lazy
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -194,6 +196,7 @@ func main() {
 		os.Exit(1)
 	}
 	go runSessionPurger(ctx, cfgRepo, sessionPurgeInterval, logger)
+	go auditstore.NewStoreRetentionJob(mysqlAuditStore, auditstore.RetentionConfigFromEnv(), logger).Run(ctx)
 
 	accounts, err := cfgRepo.ListAccounts(ctx)
 	if err != nil {

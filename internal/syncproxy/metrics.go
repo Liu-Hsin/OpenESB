@@ -21,6 +21,8 @@ var (
 	retryCount          *expvar.Int
 	auditDisabled       *expvar.Int
 	dedupFallbackSource func() int64
+	forwardCountSeries  sync.Map
+	forwardTimeSeries   sync.Map
 )
 
 func initMetrics() {
@@ -107,19 +109,58 @@ func addMetricValueLocked(target *expvar.Map, key string, amount int64) {
 	value.Add(amount)
 }
 
+type forwardCountKey struct {
+	system  string
+	service string
+	status  string
+}
+
+type forwardTimeKey struct {
+	system  string
+	service string
+}
+
 func recordForward(system, service, status string, seconds float64) {
 	initMetrics()
-	metricMu.Lock()
-	defer metricMu.Unlock()
-	key := metricKey(system, service, status)
-	addMetricValueLocked(forwardCount, key, 1)
-	durationKey := metricKey(system, service)
-	value, ok := forwardTime.Get(durationKey).(*expvar.Float)
-	if !ok {
-		value = new(expvar.Float)
-		forwardTime.Set(durationKey, value)
+	ck := forwardCountKey{system: system, service: service, status: status}
+	tk := forwardTimeKey{system: system, service: service}
+	countPtr, countOK := forwardCountSeries.Load(ck)
+	timePtr, timeOK := forwardTimeSeries.Load(tk)
+	if countOK && timeOK {
+		countPtr.(*expvar.Int).Add(1)
+		timePtr.(*expvar.Float).Add(seconds)
+		return
 	}
-	value.Add(seconds)
+
+	metricMu.Lock()
+	cVal, ok := forwardCountSeries.Load(ck)
+	if !ok {
+		key := metricKey(system, service, status)
+		if existing, ok := forwardCount.Get(key).(*expvar.Int); ok {
+			cVal = existing
+		} else {
+			created := new(expvar.Int)
+			forwardCount.Set(key, created)
+			cVal = created
+		}
+		forwardCountSeries.Store(ck, cVal)
+	}
+	tVal, ok := forwardTimeSeries.Load(tk)
+	if !ok {
+		durationKey := metricKey(system, service)
+		if existing, ok := forwardTime.Get(durationKey).(*expvar.Float); ok {
+			tVal = existing
+		} else {
+			created := new(expvar.Float)
+			forwardTime.Set(durationKey, created)
+			tVal = created
+		}
+		forwardTimeSeries.Store(tk, tVal)
+	}
+	metricMu.Unlock()
+
+	cVal.(*expvar.Int).Add(1)
+	tVal.(*expvar.Float).Add(seconds)
 }
 
 func recordReject(code string) {

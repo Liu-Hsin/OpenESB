@@ -117,7 +117,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusInternalServerError, "ESB_50001", "configuration lookup failed")
 		return
 	}
-	byCode, err := h.cfgRepo.GetSystemByCode(r.Context(), systemName)
+	var byCode *esb.System
+	if systemName == pathCode {
+		// Header matches path: the lookup above already resolved this exact
+		// system code and verified it is enabled. Avoid a second repo round trip.
+		byCode = system
+	} else {
+		byCode, err = h.cfgRepo.GetSystemByCode(r.Context(), systemName)
+	}
 	if errors.Is(err, esb.ErrNotFound) || (err == nil && (byCode == nil || byCode.ID != system.ID)) {
 		base.ErrorMsg = "system header does not match path system"
 		reject(http.StatusForbidden, "ESB_40301", base.ErrorMsg)
@@ -210,6 +217,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outboundBody := requestBody
+	requestTransformed := false
 	if strings.TrimSpace(service.TransformRuleJSON) != "" {
 		outboundBody, err = transformJSON(requestBody, headerValue(r.Header, "Content-Type"), service.TransformRuleJSON, true)
 		if err != nil {
@@ -217,12 +225,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(http.StatusInternalServerError, "ESB_50001", "request transformation failed")
 			return
 		}
+		requestTransformed = true
 	}
 	base.HTTPMethod = method
 	if configured := strings.ToUpper(strings.TrimSpace(service.HTTPMethod)); configured != "" {
 		base.HTTPMethod = configured
 	}
-	base.ReqBody = encodeBody(maskAuditBody(outboundBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type")))
+	if requestTransformed {
+		// Only re-mask request body when transformation replaced it; otherwise
+		// base.ReqBody computed before routing is byte-for-byte identical.
+		base.ReqBody = encodeBody(maskAuditBody(outboundBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type")))
+	}
 	breakerOutcome := false
 	breakerRecord := false
 	defer func() {

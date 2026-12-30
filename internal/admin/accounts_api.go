@@ -109,16 +109,18 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	clientIP := limiter.clientIP(r)
 	if blocked, retryAfter := limiter.blocked(clientIP, username); blocked {
+		h.auditAuth(r, username, "", "auth.login.failure", username, "rate_limited")
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeError(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", "too many failed login attempts")
 		return
 	}
-	fail := func() {
+	fail := func(reason string) {
 		limiter.recordFailure(clientIP, username)
+		h.auditAuth(r, username, "", "auth.login.failure", username, reason)
 		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid username or password")
 	}
 	if username == "" || input.Password == "" {
-		fail()
+		fail("invalid_credentials")
 		return
 	}
 	account, err := h.accountRepo.GetAccountByUsername(r.Context(), username)
@@ -132,7 +134,11 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		verified = password.Verify(account.PasswordHash, input.Password)
 	}
 	if err != nil || account == nil || !account.Enabled || !verified {
-		fail()
+		reason := "invalid_credentials"
+		if err == nil && account != nil && !account.Enabled {
+			reason = "account_disabled"
+		}
+		fail(reason)
 		return
 	}
 	limiter.recordSuccess(clientIP, username)
@@ -147,6 +153,7 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "could not store session")
 		return
 	}
+	h.auditAuth(r, account.Username, string(account.Role), "auth.login.success", account.Username, "")
 	writeJSON(w, http.StatusOK, sessionResponse{
 		Authenticated: true,
 		Username:      account.Username,
@@ -169,9 +176,18 @@ func (h *handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "ACCOUNTS_UNAVAILABLE", "account repository unavailable")
 		return
 	}
+	// Resolve the caller before deleting the session so logout audit carries
+	// the real actor/role. Never store the raw session token.
+	caller, _ := h.authenticate(r)
 	if token := bearerToken(r); token != "" {
 		_ = h.accountRepo.DeleteSession(r.Context(), token)
 	}
+	actor, role := "", ""
+	if caller != nil {
+		actor = caller.username()
+		role = string(caller.role())
+	}
+	h.auditAuth(r, actor, role, "auth.logout", actor, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 

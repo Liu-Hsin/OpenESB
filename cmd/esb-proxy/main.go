@@ -35,7 +35,10 @@ func (noopAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64,
 	return nil, 0, nil
 }
 
-const auditDSNRequiredMessage = "MySQL audit DSN is required; set ESB_MYSQL_DSN or ESB_ALLOW_NO_AUDIT=true for explicit degradation"
+const auditDSNRequiredMessage = "MySQL audit DSN is required: set ESB_MYSQL_DSN. " +
+	"Using ESB_ALLOW_NO_AUDIT=true for explicit degradation disables BOTH audit logging (including manual retry audit records) " +
+	"and request_id idempotency replay protection (esb_request_claim deduplication placeholder), which risks duplicate submissions; " +
+	"it is allowed ONLY for demos or emergencies — production must configure ESB_MYSQL_DSN and alert on esb_audit_disabled == 1"
 
 // resolveAuditRepo enforces fail-closed audit startup: an empty ESB_MYSQL_DSN
 // is a configuration error unless ESB_ALLOW_NO_AUDIT=true explicitly opts into
@@ -46,8 +49,11 @@ func resolveAuditRepo(cfg proxyConfig, logger *slog.Logger) (esb.AuditRepo, *aud
 			return nil, nil, errors.New(auditDSNRequiredMessage)
 		}
 		logger.Warn("AUDIT DISABLED: ESB_ALLOW_NO_AUDIT=true with empty ESB_MYSQL_DSN; " +
-			"full auditing and request_id idempotency protection are OFF, " +
-			"and /healthz/ready reports degraded=true")
+			"WARNING SIDE EFFECTS: full auditing (including manual retry audit records), request_id idempotency protection, " +
+			"and the esb_request_claim deduplication placeholder are ALL OFF, " +
+			"so duplicate submissions can be forwarded repeatedly; " +
+			"this mode is ONLY for demos or emergencies — production MUST configure ESB_MYSQL_DSN " +
+			"and alert on esb_audit_disabled == 1; /healthz/ready reports degraded=true")
 		syncproxy.SetAuditDisabled(true)
 		return noopAuditRepo{}, nil, nil
 	}

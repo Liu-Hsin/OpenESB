@@ -5,7 +5,7 @@
 ## 1. 前置条件
 
 - Linux x86_64，systemd，`bash`、`curl`、`stat`（coreutils）；无 Windows 或第三方工具依赖。
-- Go 1.26+ 与 Node 22 构建机（或在构建机产出二进制与 `web/dist` 后拷贝到目标机）。
+- Go 1.26.12+ 与 Node 22 构建机（或在构建机产出二进制与 `web/dist` 后拷贝到目标机）。
 - MySQL 8.0+ 审计库，按白皮书 5.9 或 `deployments/mysql/init.sql` 初始化，DSN 必须含 `parseTime=true&charset=utf8mb4`。
 - 系统时间同步（入站 HMAC 签名允许 ±300 秒偏差）。
 

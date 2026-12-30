@@ -61,7 +61,7 @@ OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系
 
 ## 构建与运行
 
-Go 1.26+ 与 Node.js 18+；SQLite 采用纯 Go 驱动 `modernc.org/sqlite`，无需 CGO。
+Go 1.26.12+ 与 Node.js 18+；SQLite 采用纯 Go 驱动 `modernc.org/sqlite`，无需 CGO。
 
 ```powershell
 go mod tidy
@@ -168,6 +168,9 @@ L2-P0 提供容器与 Linux 交付模板（模板中的口令/密钥均为占位
 | `ESB_DATA_AUTH_SECRET` | 空 | 数据面入站 HMAC-SHA256 签名密钥（按系统派生），调用方需携带 `X-ESB-Timestamp`（±300s 窗口）与 `X-ESB-Signature: sha256=<hex>`；规范串按换行依次拼接 `method`、`request_id`、`system_code`、`service_id`、`timestamp`、请求路径、按参数名排序编码的 Query 串，最后接请求体 |
 | `ESB_DATA_AUTH_REQUIRED` | 空（按密钥推导） | 未设置或为空时按是否配置 `ESB_DATA_AUTH_SECRET` 自动推导：已配置密钥即默认强制校验，避免密钥被静默忽略；显式 `true`/`false` 优先。强制校验而密钥为空时拒绝请求；校验失败返回 `401 / ESB_40101` 并写审计 |
 | `ESB_AUDIT_MASK_FIELDS` | `password,token,secret,api_key,card_no,id_card,mobile,phone` | JSON 审计报文字段与 URL Query 参数名的脱敏列表（逗号分隔，大小写不敏感子串匹配，命中值掩码为 `***`）；主链路、重试请求与重试审计记录统一生效；敏感头掩码始终生效 |
+| `ESB_AUDIT_RETENTION_DAYS` / `ESB_AUDIT_RETENTION_INTERVAL` | `0` / `24h` | `esb-admin` 侧 `esb_call_log` 保留期作业：保留天数 `>0` 才启用；间隔默认 24h（最短 5m）。详见 [审计保留期运维手册](docs/operations/audit-retention-v1.0.md) |
+| `ESB_AUDIT_ARCHIVE_DIR` | 空 | 过期审计 JSONL 归档目录；设置后先导出并回读校验行数，未配置时默认拒绝删除 |
+| `ESB_AUDIT_RETENTION_DELETE` / `ESB_AUDIT_RETENTION_ALLOW_NO_ARCHIVE` | `false` / `false` | 删除开关：仅 `DELETE=true` 且归档校验成功（或显式开启 `ALLOW_NO_ARCHIVE=true`）才按批删除过期行；默认只归档不删除 |
 | `ESB_PROXY_TLS_CERT` / `ESB_PROXY_TLS_KEY` | 空 | 同时设置时启用 TLS（最低 TLS 1.2），未设置则明文监听 |
 | `ESB_REQUEST_TIMEOUT_MS` | `10000` | 同步转发默认超时（上限 300000） |
 | `ESB_MAX_BODY_BYTES` | `1048576` | 请求/响应报文上限 |
@@ -384,6 +387,11 @@ go vet ./...
 - `docs/overview/project-overview-v1.0.md` — **项目介绍与技术白皮书（v1.0）**：项目结构、工作原理、代码实现、项目部署、服务管理、运维实施
 - `docs/development/l2-roadmap-v1.0.md` — L2 生产交付与治理路线图（P0/P1/P2）
 - `docs/operations/slo-v1.0.md` — 服务等级目标（SLI、错误预算、告警对应与降级口径）
+- `docs/operations/audit-retention-v1.0.md` — `esb_call_log` 审计保留期与 JSONL 归档运维手册
+- `docs/development/l2-p1-governance-perf-dev-v1.0.md`、`l2-p2-engineering-dev-v1.0.md` — L2-P1（治理与性能）与 L2-P2（工程规范化）任务书
+- `docs/development/module-name-assessment-v1.0.md` — `go.mod` 模块名改名影响评估与迁移建议
+- `docs/tests/e2e-l2-p1-p2-integration-v1.0.md`、`security-scan-l2-p1-p2-v1.0.md` — L2-P1/P2 集成回归与漏洞/缺陷扫描报告
+- `docs/tests/perf-l2-p1-baseline-v1.0.md` — 500 并发性能复测、CPU profile 与优化后基线
 - `docs/tests/e2e-l2-p0-integration-v1.0.md` — L2-P0 集成与全量回归测试报告（含目标机实机验收清单）
 - `docs/tests/security-scan-l2-p0-v1.0.md` — L2-P0 漏洞与缺陷扫描报告（govulncheck 依赖漏洞与集成修复）
 - `docs/tests/unit-l2-p0-*.md` — L2-P0 各小项单元测试与静态验证文档

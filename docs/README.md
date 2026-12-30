@@ -31,6 +31,9 @@
 - [l2-roadmap-v1.0.md](development/l2-roadmap-v1.0.md) — L2 生产交付与治理路线图（v1.0，P0/P1/P2）
 - [l2-p0-delivery-dev-v1.0.md](development/l2-p0-delivery-dev-v1.0.md) — L2-P0 任务书：交付与监控（v1.0）
 - [l2-p0-diagnostics-dev-v1.0.md](development/l2-p0-diagnostics-dev-v1.0.md) — L2-P0 任务书：错误可诊断性（v1.0）
+- [l2-p1-governance-perf-dev-v1.0.md](development/l2-p1-governance-perf-dev-v1.0.md) — L2-P1 任务书：治理与性能（v1.0）
+- [l2-p2-engineering-dev-v1.0.md](development/l2-p2-engineering-dev-v1.0.md) — L2-P2 任务书：工程规范化（v1.0）
+- [module-name-assessment-v1.0.md](development/module-name-assessment-v1.0.md) — `go.mod` 模块名改名影响评估（v1.0，推荐方案 A 保持现状）
 - [agent-a-dev-v2.0.md](development/agent-a-dev-v2.0.md) — 同步转发引擎开发文档（历史）
 - [agent-b-dev-v2.0.md](development/agent-b-dev-v2.0.md) — 双库与管理 API 开发文档（历史）
 - [agent-c-dev-v2.0.md](development/agent-c-dev-v2.0.md) — Vue 管理界面开发文档（历史）
@@ -41,8 +44,18 @@
 
 ### 运维文档 `operations/`
 - [slo-v1.0.md](operations/slo-v1.0.md) — OpenESB 服务等级目标（SLI、目标值、错误预算、告警对应与降级口径）
+- [audit-retention-v1.0.md](operations/audit-retention-v1.0.md) — `esb_call_log` 审计保留期与 JSONL 归档运维手册（v1.0）
 
 ### 测试文档 `tests/`
+- [e2e-l2-p1-p2-integration-v1.0.md](tests/e2e-l2-p1-p2-integration-v1.0.md) — L2-P1/P2 集成与全量回归测试报告（v1.0）
+- [security-scan-l2-p1-p2-v1.0.md](tests/security-scan-l2-p1-p2-v1.0.md) — L2-P1/P2 漏洞与缺陷扫描报告（v1.0，含 `\u` 转义脱敏绕过与建表引擎修复）
+- [perf-l2-p1-baseline-v1.0.md](tests/perf-l2-p1-baseline-v1.0.md) — L2-P1 500 并发性能复测、CPU profile 与优化基线（v1.0）
+- [unit-l2-p1-audit-retention-v1.0.md](tests/unit-l2-p1-audit-retention-v1.0.md) — 审计保留期归档单元测试文档（v1.0）
+- [unit-l2-p1-admin-audit-v1.0.md](tests/unit-l2-p1-admin-audit-v1.0.md) — 管理审计查询、登录/登出事件与界面单元测试文档（v1.0）
+- [unit-l2-p2-ci-gates-v1.0.md](tests/unit-l2-p2-ci-gates-v1.0.md) — CI 覆盖率门槛与 govulncheck 步骤验证文档（v1.0）
+- [unit-l2-p2-module-assessment-v1.0.md](tests/unit-l2-p2-module-assessment-v1.0.md) — 模块名引用统计与评估核对文档（v1.0）
+- [unit-l2-p2-masking-audit-flag-v1.0.md](tests/unit-l2-p2-masking-audit-flag-v1.0.md) — 脱敏边界与 `ESB_ALLOW_NO_AUDIT` 提示单元测试文档（v1.0）
+- [l2-p2-mysql-verification-v1.0.md](tests/l2-p2-mysql-verification-v1.0.md) — MySQL 临时表并发唯一约束与字符集非破坏验证报告（v1.0）
 - [e2e-l2-p0-integration-v1.0.md](tests/e2e-l2-p0-integration-v1.0.md) — L2-P0 集成与全量回归测试报告（v1.0，含实机验收清单）
 - [security-scan-l2-p0-v1.0.md](tests/security-scan-l2-p0-v1.0.md) — L2-P0 漏洞与缺陷扫描报告（v1.0，含 govulncheck 11 条可达漏洞与 4 处集成修复）
 - [unit-dependency-upgrade-v1.0.md](tests/unit-dependency-upgrade-v1.0.md) — 依赖漏洞清零与 Go 1.26 基线升级回归报告（v1.0）

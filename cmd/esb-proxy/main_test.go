@@ -85,6 +85,15 @@ func TestResolveAuditRepoRejectsMissingDSNByDefault(t *testing.T) {
 	if err == nil || err.Error() != auditDSNRequiredMessage {
 		t.Fatalf("want explicit DSN error %q, got %v", auditDSNRequiredMessage, err)
 	}
+	for _, want := range []string{
+		"ESB_MYSQL_DSN", "ESB_ALLOW_NO_AUDIT=true", "BOTH", "manual retry",
+		"idempotency replay protection", "esb_request_claim", "duplicate submissions",
+		"demos or emergencies", "esb_audit_disabled == 1",
+	} {
+		if !strings.Contains(auditDSNRequiredMessage, want) {
+			t.Errorf("auditDSNRequiredMessage missing %q: %s", want, auditDSNRequiredMessage)
+		}
+	}
 	if repo != nil || asyncStore != nil {
 		t.Fatalf("no audit repo should be returned on refusal: repo=%v store=%v", repo, asyncStore)
 	}
@@ -103,7 +112,11 @@ func TestResolveAuditRepoAllowsExplicitDegradation(t *testing.T) {
 		t.Fatalf("expected noop degradation: repo=%T store=%v", repo, asyncStore)
 	}
 	warn := logs.String()
-	for _, want := range []string{"WARN", "AUDIT DISABLED", "full auditing", "request_id idempotency protection"} {
+	for _, want := range []string{
+		"WARN", "AUDIT DISABLED", "full auditing", "request_id idempotency protection",
+		"manual retry audit records", "esb_request_claim", "deduplication placeholder",
+		"duplicate submissions", "ONLY for demos or emergencies", "ESB_MYSQL_DSN", "esb_audit_disabled == 1",
+	} {
 		if !strings.Contains(warn, want) {
 			t.Errorf("startup warning missing %q:\n%s", want, warn)
 		}

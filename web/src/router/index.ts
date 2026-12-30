@@ -4,6 +4,7 @@ import SystemsView from '../views/SystemsView.vue'
 import ServicesView from '../views/ServicesView.vue'
 import LogsView from '../views/LogsView.vue'
 import AccountsView from '../views/AccountsView.vue'
+import AdminAuditView from '../views/AdminAuditView.vue'
 import LoginView from '../views/LoginView.vue'
 import { can, currentUser, restoreSession } from '../api/auth'
 import type { Permission } from '../api/types'
@@ -18,6 +19,7 @@ const router = createRouter({
     { path: '/services', component: ServicesView, meta: { title: '服务配置', permission: 'services:read' } },
     { path: '/logs', component: LogsView, meta: { title: '调用日志', permission: 'logs:read' } },
     { path: '/accounts', component: AccountsView, meta: { title: '账号与权限', permission: 'accounts:read' } },
+    { path: '/admin-audit', component: AdminAuditView, meta: { title: '管理审计', permission: 'accounts:read' } },
     { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
   ],
   scrollBehavior: () => ({ top: 0 }),
