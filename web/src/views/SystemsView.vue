@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api/client'
+import { can } from '../api/auth'
 import { toast } from '../api/toast'
 import type { System, SystemInput } from '../api/types'
 import { formatDate } from '../utils'
@@ -71,7 +72,7 @@ onMounted(load)
   <section class="page">
     <div class="page-heading">
       <div><p class="eyebrow">基础配置</p><h1>系统管理</h1><p class="page-description">维护接入系统身份与统一服务入口。</p></div>
-      <button class="button primary" @click="openForm()">＋ 新增系统</button>
+      <button v-if="can('systems:write')" class="button primary" @click="openForm()">＋ 新增系统</button>
     </div>
     <div class="info-banner"><span class="info-icon">i</span><span>系统标识用于生成统一入口，也是请求头 <code>X-ESB-System-Name</code> 的取值；系统描述为选填说明。</span></div>
     <div class="panel">
@@ -85,9 +86,9 @@ onMounted(load)
               <td><code class="inline-code">/Esb/Service/{{ system.system_code }}</code></td>
               <td><span class="status-pill" :class="system.enabled ? 'success' : 'neutral'"><i></i>{{ system.enabled ? '已启用' : '已停用' }}</span></td>
               <td class="muted">{{ formatDate(system.updated_at) }}</td>
-              <td class="align-right actions-cell"><button class="text-button" @click="router.push({ path: '/services', query: { system_id: system.id } })">服务</button><button class="text-button" @click="openForm(system)">编辑</button><button class="text-button" @click="toggle(system)">{{ system.enabled ? '停用' : '启用' }}</button><button class="text-button danger-text" @click="remove(system)">删除</button></td>
+              <td class="align-right actions-cell"><button class="text-button" @click="router.push({ path: '/services', query: { system_id: system.id } })">服务</button><template v-if="can('systems:write')"><button class="text-button" @click="openForm(system)">编辑</button><button class="text-button" @click="toggle(system)">{{ system.enabled ? '停用' : '启用' }}</button><button class="text-button danger-text" @click="remove(system)">删除</button></template></td>
             </tr>
-            <tr v-if="!loading && systems.length === 0"><td colspan="5"><div class="empty-state"><span class="empty-icon">▦</span><strong>还没有接入系统</strong><span>新建一个系统，开始配置统一调用入口。</span><button class="button primary small" @click="openForm()">新增系统</button></div></td></tr>
+            <tr v-if="!loading && systems.length === 0"><td colspan="5"><div class="empty-state"><span class="empty-icon">▦</span><strong>还没有接入系统</strong><span>{{ can('systems:write') ? '新建一个系统，开始配置统一调用入口。' : '当前账号为只读权限，暂无接入系统。' }}</span><button v-if="can('systems:write')" class="button primary small" @click="openForm()">新增系统</button></div></td></tr>
             <tr v-if="loading && systems.length === 0"><td colspan="5"><div class="loading-panel"><span class="spinner"></span>正在加载系统配置…</div></td></tr>
           </tbody>
         </table>

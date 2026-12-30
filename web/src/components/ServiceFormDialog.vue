@@ -206,65 +206,70 @@ defineExpose({ resetBusy })
 
 <template>
   <div v-if="modelValue" class="modal-backdrop" @click.self="emit('close')">
-    <form class="modal-card modal-wide" @submit.prevent="submit">
+    <form class="modal-card modal-wide modal-form" @submit.prevent="submit">
       <div class="modal-heading">
         <div><p class="eyebrow">路由与转换</p><h2>{{ service ? '编辑服务配置' : '新增服务配置' }}</h2></div>
         <button type="button" class="icon-button" aria-label="关闭" @click="emit('close')">×</button>
       </div>
-      <div class="form-grid">
-        <label class="field"><span>所属系统 <b>*</b></span><select v-model.number="form.system_id" required><option v-for="system in systems" :key="system.id" :value="system.id">{{ system.system_code }}<template v-if="system.description"> · {{ system.description }}</template></option></select></label>
-        <label class="field"><span>服务编号 <b>*</b></span><input v-model.trim="form.service_id" required maxlength="128" placeholder="如 SVC_ORDER_CREATE" /></label>
-        <label class="field"><span>服务名称</span><input v-model.trim="form.service_name" maxlength="128" placeholder="用于识别服务" /></label>
-        <label class="field"><span>HTTP 方法 <b>*</b></span><select v-model="form.http_method"><option v-for="method in ['POST','GET','PUT','PATCH','DELETE']" :key="method">{{ method }}</option></select></label>
-        <label class="field field-span"><span>服务描述</span><textarea v-model.trim="form.description" rows="2" maxlength="4096" placeholder="填写服务用途或备注（选填）" /></label>
-        <label class="field field-span"><span>目标接口地址 <b>*</b></span><input v-model.trim="form.target_url" type="url" required placeholder="https://api.example.com/orders" @blur="validate" /><small v-if="urlError" class="field-error">{{ urlError }}</small><small v-else-if="ssrfWarning" class="field-warning">{{ ssrfWarning }}</small></label>
-        <label class="field"><span>超时（毫秒） <b>*</b></span><input v-model.number="form.timeout_ms" type="number" min="1" max="300000" required /><small v-if="timeoutError" class="field-error">{{ timeoutError }}</small></label>
-        <label class="switch-row align-end"><input v-model="form.enabled" type="checkbox" /><span class="switch"></span><span>启用此服务</span></label>
-      </div>
-
-      <div class="section-block">
-        <div class="section-label">透传请求头</div>
-        <p class="section-hint">列出允许原样转发至下游的请求头。留空表示沿用部署级默认规则。</p>
-        <div class="header-list">
-          <span v-for="name in form.pass_through_headers" :key="name" class="header-chip">
-            {{ name }}
-            <button type="button" class="header-chip-remove" aria-label="移除" @click="removeHeader(name)">×</button>
-          </span>
-          <span v-if="form.pass_through_headers.length === 0" class="header-empty">未指定</span>
-        </div>
-        <div class="header-input-row">
-          <input v-model.trim="headerInput" placeholder="如 X-Tenant" @keydown.enter.prevent="addHeader" />
-          <button type="button" class="button secondary small" @click="addHeader">添加</button>
-        </div>
-        <small v-if="headerError" class="field-error">{{ headerError }}</small>
-      </div>
-
-      <div class="section-block">
-        <div class="section-label">下游鉴权</div>
-        <p class="section-hint">总线访问目标系统时使用的凭据，由后端加密存储，不回显明文。</p>
+      <div class="modal-body">
         <div class="form-grid">
-          <label class="field"><span>鉴权方式 <b>*</b></span><select v-model="form.auth_type" @change="authError = ''"><option v-for="item in authTypes" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
-          <label v-if="needsUsername" class="field"><span>下游账号 <b>*</b></span><input v-model.trim="form.auth_username" maxlength="128" placeholder="Basic 认证用户名" /></label>
-          <label v-if="needsHeaderName" class="field field-span"><span>请求头名称 <b>*</b></span><input v-model.trim="form.auth_header_name" maxlength="128" placeholder="如 X-Api-Key" /></label>
-          <label v-if="needsCredential" class="field field-span">
-            <span>凭据 <b>*</b></span>
-            <input v-model="form.auth_credential" type="password" autocomplete="new-password" placeholder="留空表示保持原值不变" />
-            <small class="field-hint">{{ credentialHint }}</small>
-          </label>
-          <small v-if="authError" class="field-error field-span">{{ authError }}</small>
+          <label class="field"><span>所属系统 <b>*</b></span><select v-model.number="form.system_id" required><option v-for="system in systems" :key="system.id" :value="system.id">{{ system.system_code }}<template v-if="system.description"> · {{ system.description }}</template></option></select></label>
+          <label class="field"><span>服务编号 <b>*</b></span><input v-model.trim="form.service_id" required maxlength="128" placeholder="如 SVC_ORDER_CREATE" /></label>
+          <label class="field"><span>服务名称</span><input v-model.trim="form.service_name" maxlength="128" placeholder="用于识别服务" /></label>
+          <label class="field"><span>HTTP 方法 <b>*</b></span><select v-model="form.http_method"><option v-for="method in ['POST','GET','PUT','PATCH','DELETE']" :key="method">{{ method }}</option></select></label>
+          <label class="field field-span"><span>服务描述</span><textarea v-model.trim="form.description" rows="2" maxlength="4096" placeholder="填写服务用途或备注（选填）" /></label>
+          <label class="field field-span"><span>目标接口地址 <b>*</b></span><input v-model.trim="form.target_url" type="url" required placeholder="https://api.example.com/orders" @blur="validate" /><small v-if="urlError" class="field-error">{{ urlError }}</small><small v-else-if="ssrfWarning" class="field-warning">{{ ssrfWarning }}</small></label>
+          <label class="field"><span>超时（毫秒） <b>*</b></span><input v-model.number="form.timeout_ms" type="number" min="1" max="300000" required /><small v-if="timeoutError" class="field-error">{{ timeoutError }}</small></label>
+          <label class="switch-row align-end"><input v-model="form.enabled" type="checkbox" /><span class="switch"></span><span>启用此服务</span></label>
         </div>
-      </div>
 
-      <div class="section-block">
-        <div class="section-label">其他选项</div>
-        <div class="form-grid">
-          <label class="switch-row field-span"><input v-model="form.allow_private_target" type="checkbox" @change="validate" /><span class="switch"></span><span>允许此服务访问私有网段</span></label>
-          <small class="field-warning field-span">仅放行 RFC1918 / IPv6 ULA 私有网段；localhost、链路本地、元数据及其他非公网目标仍会被拒绝。</small>
-          <label class="field field-span"><span>转换规则 JSON <small>留空表示原样透传；仅支持 request_map / response_map 字符串映射</small></span><textarea v-model="form.transform_rule_json" rows="4" placeholder='{"request_map":{"source":"target"}}' @blur="validate" /><small v-if="jsonError" class="field-error">{{ jsonError }}</small></label>
+        <div class="section-block">
+          <div class="section-label">透传请求头</div>
+          <p class="section-hint">列出允许原样转发至下游的请求头。留空表示沿用部署级默认规则。</p>
+          <div class="header-list">
+            <span v-for="name in form.pass_through_headers" :key="name" class="header-chip">
+              {{ name }}
+              <button type="button" class="header-chip-remove" aria-label="移除" @click="removeHeader(name)">×</button>
+            </span>
+            <span v-if="form.pass_through_headers.length === 0" class="header-empty">未指定</span>
+          </div>
+          <div class="header-input-row">
+            <input v-model.trim="headerInput" placeholder="如 X-Tenant" @keydown.enter.prevent="addHeader" />
+            <button type="button" class="button secondary small" @click="addHeader">添加</button>
+          </div>
+          <small v-if="headerError" class="field-error">{{ headerError }}</small>
         </div>
-      </div>
 
-      <div class="example-box"><div class="section-label">调用示例</div><pre><code>{{ curlExample }}</code></pre></div>
+        <div class="section-block">
+          <div class="section-label">下游鉴权</div>
+          <p class="section-hint">总线访问目标系统时使用的凭据，由后端加密存储，不回显明文。</p>
+          <div class="form-grid">
+            <label class="field"><span>鉴权方式 <b>*</b></span><select v-model="form.auth_type" @change="authError = ''"><option v-for="item in authTypes" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+            <label v-if="needsUsername" class="field"><span>下游账号 <b>*</b></span><input v-model.trim="form.auth_username" maxlength="128" placeholder="Basic 认证用户名" /></label>
+            <label v-if="needsHeaderName" class="field field-span"><span>请求头名称 <b>*</b></span><input v-model.trim="form.auth_header_name" maxlength="128" placeholder="如 X-Api-Key" /></label>
+            <label v-if="needsCredential" class="field field-span">
+              <span>凭据 <b>*</b></span>
+              <input v-model="form.auth_credential" type="password" autocomplete="new-password" placeholder="留空表示保持原值不变" />
+              <small class="field-hint">{{ credentialHint }}</small>
+            </label>
+            <small v-if="authError" class="field-error field-span">{{ authError }}</small>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-label">其他选项</div>
+          <div class="form-grid">
+            <label class="switch-row field-span"><input v-model="form.allow_private_target" type="checkbox" @change="validate" /><span class="switch"></span><span>允许此服务访问私有网段</span></label>
+            <small class="field-warning field-span">仅放行 RFC1918 / IPv6 ULA 私有网段；localhost、链路本地、元数据及其他非公网目标仍会被拒绝。</small>
+            <label class="field field-span"><span>转换规则 JSON <small>留空表示原样透传；仅支持 request_map / response_map 字符串映射</small></span><textarea v-model="form.transform_rule_json" rows="3" placeholder='{"request_map":{"source":"target"}}' @blur="validate" /><small v-if="jsonError" class="field-error">{{ jsonError }}</small></label>
+          </div>
+        </div>
+
+        <details class="example-box">
+          <summary class="section-label">调用示例 <small>点击展开</small></summary>
+          <pre><code>{{ curlExample }}</code></pre>
+        </details>
+      </div>
       <div class="modal-actions"><button type="button" class="button secondary" @click="emit('close')">取消</button><button class="button primary" :disabled="busy || systems.length === 0">{{ busy ? '保存中…' : '保存配置' }}</button></div>
     </form>
   </div>

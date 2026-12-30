@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from '../api/client'
+import { can } from '../api/auth'
 import { toast } from '../api/toast'
 import type { Service, ServiceInput, System } from '../api/types'
 import { formatDate } from '../utils'
@@ -106,7 +107,7 @@ onMounted(async () => {
   <section class="page">
     <div class="page-heading">
       <div><p class="eyebrow">路由配置</p><h1>服务配置</h1><p class="page-description">将系统服务编号映射到目标接口，配置超时与可选报文转换。</p></div>
-      <button class="button primary" :disabled="systems.length === 0" @click="openForm()">＋ 新增服务</button>
+      <button v-if="can('services:write')" class="button primary" :disabled="systems.length === 0" @click="openForm()">＋ 新增服务</button>
     </div>
     <div class="panel">
       <div class="panel-heading"><div><h2>服务路由</h2><span class="muted">{{ services.length }} 条配置</span></div><div class="toolbar"><select v-model="filter" class="filter-select"><option value="">全部系统</option><option v-for="system in systems" :key="system.id" :value="String(system.id)">{{ system.system_code }}<template v-if="system.description"> · {{ system.description }}</template></option></select><button class="button secondary small" :disabled="loading" @click="load">↻ 刷新</button></div></div>
@@ -123,9 +124,9 @@ onMounted(async () => {
               <td>{{ service.timeout_ms }} ms</td>
               <td><span class="status-pill" :class="service.enabled ? 'success' : 'neutral'"><i></i>{{ service.enabled ? '已启用' : '已停用' }}</span></td>
               <td class="muted">{{ formatDate(service.updated_at) }}</td>
-              <td class="align-right actions-cell"><button class="text-button" @click="openForm(service)">编辑</button><button class="text-button" @click="toggle(service)">{{ service.enabled ? '停用' : '启用' }}</button><button class="text-button danger-text" @click="remove(service)">删除</button></td>
+              <td class="align-right actions-cell"><template v-if="can('services:write')"><button class="text-button" @click="openForm(service)">编辑</button><button class="text-button" @click="toggle(service)">{{ service.enabled ? '停用' : '启用' }}</button><button class="text-button danger-text" @click="remove(service)">删除</button></template><span v-else class="muted">只读</span></td>
             </tr>
-            <tr v-if="!loading && services.length === 0"><td colspan="9"><div class="empty-state"><span class="empty-icon">⌘</span><strong>{{ systems.length ? '没有匹配的服务配置' : '请先创建接入系统' }}</strong><span>{{ systems.length ? '选择其他系统或新建服务配置。' : '服务路由需要绑定到一个已登记的系统。' }}</span><button v-if="systems.length" class="button primary small" @click="openForm()">新增服务</button></div></td></tr>
+            <tr v-if="!loading && services.length === 0"><td colspan="9"><div class="empty-state"><span class="empty-icon">⌘</span><strong>{{ systems.length ? '没有匹配的服务配置' : '请先创建接入系统' }}</strong><span>{{ systems.length ? (can('services:write') ? '选择其他系统或新建服务配置。' : '当前筛选条件下没有服务配置。') : (can('systems:write') ? '服务路由需要绑定到一个已登记的系统。' : '服务路由需要绑定到已登记的系统。') }}</span><button v-if="systems.length && can('services:write')" class="button primary small" @click="openForm()">新增服务</button></div></td></tr>
             <tr v-if="loading && services.length === 0"><td colspan="9"><div class="loading-panel"><span class="spinner"></span>正在加载服务配置…</div></td></tr>
           </tbody>
         </table>

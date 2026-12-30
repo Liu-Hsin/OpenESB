@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
-import { loadRoles } from '../api/auth'
+import { can, loadRoles } from '../api/auth'
 import { toast } from '../api/toast'
 import type { Account, AccountInput, RoleDescription, RoleKey } from '../api/types'
 import { formatDate } from '../utils'
@@ -117,7 +117,7 @@ onMounted(load)
         <h1>账号与权限</h1>
         <p class="page-description">维护管理台账号，并通过预置角色分配操作权限。</p>
       </div>
-      <button class="button primary" @click="openForm()">＋ 新增账号</button>
+      <button v-if="can('accounts:write')" class="button primary" @click="openForm()">＋ 新增账号</button>
     </div>
 
     <div class="info-banner">
@@ -168,9 +168,12 @@ onMounted(load)
               </td>
               <td class="muted">{{ formatDate(account.updated_at) }}</td>
               <td class="align-right actions-cell">
-                <button class="text-button" @click="openForm(account)">编辑</button>
-                <button class="text-button" @click="toggle(account)">{{ account.enabled ? '停用' : '启用' }}</button>
-                <button class="text-button danger-text" @click="remove(account)">删除</button>
+                <template v-if="can('accounts:write')">
+                  <button class="text-button" @click="openForm(account)">编辑</button>
+                  <button class="text-button" @click="toggle(account)">{{ account.enabled ? '停用' : '启用' }}</button>
+                  <button class="text-button danger-text" @click="remove(account)">删除</button>
+                </template>
+                <span v-else class="muted">只读</span>
               </td>
             </tr>
             <tr v-if="!loading && accounts.length === 0">
@@ -178,8 +181,8 @@ onMounted(load)
                 <div class="empty-state">
                   <span class="empty-icon">◍</span>
                   <strong>还没有账号</strong>
-                  <span>新建一个账号，开始分配操作权限。</span>
-                  <button class="button primary small" @click="openForm()">新增账号</button>
+                  <span>{{ can('accounts:write') ? '新建一个账号，开始分配操作权限。' : '当前账号为只读权限，暂无账号数据。' }}</span>
+                  <button v-if="can('accounts:write')" class="button primary small" @click="openForm()">新增账号</button>
                 </div>
               </td>
             </tr>

@@ -1,14 +1,21 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { signIn } from '../api/auth'
 import { ApiError } from '../api/client'
 
-const emit = defineEmits<{ signedIn: [] }>()
+const route = useRoute()
+const router = useRouter()
 
 const username = ref('')
 const password = ref('')
 const busy = ref(false)
 const error = ref('')
+
+function redirectTarget(): string {
+  const target = route.query.redirect
+  return typeof target === 'string' && target.startsWith('/') && !target.startsWith('//') ? target : '/dashboard'
+}
 
 async function submit(): Promise<void> {
   if (busy.value) return
@@ -21,7 +28,7 @@ async function submit(): Promise<void> {
   try {
     await signIn(username.value.trim(), password.value)
     password.value = ''
-    emit('signedIn')
+    await router.replace(redirectTarget())
   } catch (cause) {
     error.value = cause instanceof ApiError ? cause.message : '登录失败，请稍后重试'
   } finally {
