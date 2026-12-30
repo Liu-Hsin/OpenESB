@@ -168,6 +168,9 @@ L2-P0 adds container and Linux delivery templates (all passwords and keys are pl
 | `ESB_DATA_AUTH_SECRET` | empty | Data-plane inbound HMAC-SHA256 secret (derived per system); callers send `X-ESB-Timestamp` (±300s window) and `X-ESB-Signature: sha256=<hex>`; the canonical string joins `method`, `request_id`, `system_code`, `service_id`, `timestamp`, request path and the key-sorted encoded query with newlines, followed by the request body |
 | `ESB_DATA_AUTH_REQUIRED` | empty (derived from secret) | When unset or empty, enforcement is derived from whether `ESB_DATA_AUTH_SECRET` is configured (a configured secret enforces verification by default so it is never silently ignored); explicit `true`/`false` always wins. Required with no secret rejects requests; failures return `401 / ESB_40101` and are audited |
 | `ESB_AUDIT_MASK_FIELDS` | `password,token,secret,api_key,card_no,id_card,mobile,phone` | Field names masked in audit JSON bodies and URL query parameters (comma-separated, case-insensitive substring match, values replaced with `***`); applies to the main path, retry requests and retry audit records; sensitive header masking is always on |
+| `ESB_AUDIT_RETENTION_DAYS` / `ESB_AUDIT_RETENTION_INTERVAL` | `0` / `24h` | `esb-admin` `esb_call_log` retention job: runs only when days `> 0`; interval default 24h (min 5m). See [audit retention runbook](docs/operations/audit-retention-v1.0.md) |
+| `ESB_AUDIT_ARCHIVE_DIR` | empty | Expired audit JSONL archive directory; rows are exported and count-verified before any deletion; empty dir blocks deletion by default |
+| `ESB_AUDIT_RETENTION_DELETE` / `ESB_AUDIT_RETENTION_ALLOW_NO_ARCHIVE` | `false` / `false` | Deletion opt-ins: rows are deleted in batches only with `DELETE=true` after verified archive (or explicit `ALLOW_NO_ARCHIVE=true`); archive-only by default |
 | `ESB_PROXY_TLS_CERT` / `ESB_PROXY_TLS_KEY` | empty | Enable TLS (minimum TLS 1.2) when both are set; plain HTTP otherwise |
 | `ESB_REQUEST_TIMEOUT_MS` | `10000` | Default synchronous forwarding timeout (max 300000) |
 | `ESB_MAX_BODY_BYTES` | `1048576` | Request/response body limit |
@@ -384,6 +387,11 @@ Documentation is organized under `requirements/`, `development/`, `operations/`,
 - `docs/overview/project-overview-v1.0.md` — **Project overview & technical whitepaper (v1.0)**: layout, working principles, code implementation, deployment, service management, operations
 - `docs/development/l2-roadmap-v1.0.md` — L2 production delivery & governance roadmap (P0/P1/P2)
 - `docs/operations/slo-v1.0.md` — Service level objectives (SLIs, error budget, alert mapping, degraded-mode semantics)
+- `docs/operations/audit-retention-v1.0.md` — `esb_call_log` audit retention and JSONL archive runbook
+- `docs/development/l2-p1-governance-perf-dev-v1.0.md`, `l2-p2-engineering-dev-v1.0.md` — L2-P1 (governance & performance) and L2-P2 (engineering) task briefs
+- `docs/development/module-name-assessment-v1.0.md` — `go.mod` module rename impact assessment and migration advice
+- `docs/tests/e2e-l2-p1-p2-integration-v1.0.md`, `security-scan-l2-p1-p2-v1.0.md` — L2-P1/P2 integration regression and vulnerability/defect scan reports
+- `docs/tests/perf-l2-p1-baseline-v1.0.md` — 500-concurrency performance re-baseline, CPU profile and optimization results
 - `docs/tests/e2e-l2-p0-integration-v1.0.md` — L2-P0 integration and full regression report (including target-host acceptance checklist)
 - `docs/tests/security-scan-l2-p0-v1.0.md` — L2-P0 vulnerability and defect scan report (govulncheck findings and integration fixes)
 - `docs/tests/unit-l2-p0-*.md` — L2-P0 unit test and static verification docs

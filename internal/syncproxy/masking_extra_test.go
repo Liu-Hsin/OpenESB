@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -238,5 +239,51 @@ func TestMaskExtraHeaderCaseAndExactMatchBoundary(t *testing.T) {
 		len(masked["TOKEN"]) != 1 || masked["TOKEN"][0] != "***" ||
 		!reflect.DeepEqual(masked["keep"], []string{"a", "b"}) {
 		t.Fatalf("maskAuditParams substring/case behavior mismatch: %v", masked)
+	}
+}
+
+// TestMaskUnicodeEscapedSensitiveKeys guards against substring pre-filter
+// bypasses via JSON unicode escapes in object keys (e.g. "password").
+func TestMaskUnicodeEscapedSensitiveKeys(t *testing.T) {
+	fields := parseAuditMaskFields(defaultAuditMaskFieldsCSV)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"top level escaped password", `{"\u0070assword":"s3cr3t"}`},
+		{"nested escaped token", `{"outer":{"\u0074oken":"abc"}}`},
+		{"array escaped secret", `[{"\u0073ecret":"xyz"}]`},
+		{"escaped non-sensitive alongside sensitive", `{"\u006eote":"keep","pass\u0077ord":"hide"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := string(maskAuditBody([]byte(tc.body), fields, "application/json"))
+			var decoded any
+			if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+				t.Fatalf("masked output is not valid JSON: %v (%s)", err, out)
+			}
+			for _, leaked := range []string{"s3cr3t", `"abc"`, `"xyz"`, `"hide"`} {
+				if strings.Contains(out, leaked) {
+					t.Fatalf("sensitive value leaked after unicode-escaped key (%q): %s", leaked, out)
+				}
+			}
+			if tc.name == "escaped non-sensitive alongside sensitive" {
+				m := decoded.(map[string]any)
+				if m["note"] != "keep" || m["password"] != "***" {
+					t.Fatalf("unexpected masked map: %v", m)
+				}
+			}
+		})
+	}
+}
+
+// TestMaskFastPathPreservesCleanBytes verifies the substring fast path keeps
+// non-sensitive JSON byte-for-byte unchanged.
+func TestMaskFastPathPreservesCleanBytes(t *testing.T) {
+	fields := parseAuditMaskFields(defaultAuditMaskFieldsCSV)
+	raw := `  {"username":"alice","amount":12.50,"ok":true}  `
+	out := maskAuditBody([]byte(raw), fields, "application/json")
+	if string(out) != raw {
+		t.Fatalf("clean JSON bytes changed by fast path: %q -> %q", raw, string(out))
 	}
 }
