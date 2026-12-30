@@ -153,7 +153,8 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "could not store session")
 		return
 	}
-	h.auditAuth(r, account.Username, string(account.Role), "auth.login.success", account.Username, "")
+	loginDetail := authAuditDetail(clientIP, r, map[string]any{"session_expires_at": expiresAt})
+	h.auditAuth(r, account.Username, string(account.Role), "auth.login.success", account.Username, loginDetail)
 	writeJSON(w, http.StatusOK, sessionResponse{
 		Authenticated: true,
 		Username:      account.Username,
@@ -187,7 +188,12 @@ func (h *handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		actor = caller.username()
 		role = string(caller.role())
 	}
-	h.auditAuth(r, actor, role, "auth.logout", actor, "")
+	clientIP := remoteHost(r.RemoteAddr)
+	if h.loginLimiter != nil {
+		clientIP = h.loginLimiter.clientIP(r)
+	}
+	logoutDetail := authAuditDetail(clientIP, r, nil)
+	h.auditAuth(r, actor, role, "auth.logout", actor, logoutDetail)
 	w.WriteHeader(http.StatusNoContent)
 }
 

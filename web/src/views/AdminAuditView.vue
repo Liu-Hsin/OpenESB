@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import flatpickr from 'flatpickr'
-import { Mandarin } from 'flatpickr/dist/l10n/zh.js'
-import 'flatpickr/dist/flatpickr.css'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
 import type { AdminAuditEntry } from '../api/types'
 import { formatDate, toUnixMillisecondsFromLocalInput } from '../utils'
+import DateRangePicker from '../components/DateRangePicker.vue'
 
 const entries = ref<AdminAuditEntry[]>([])
 const total = ref(0)
@@ -13,8 +11,6 @@ const loading = ref(false)
 const page = ref(1)
 const pageSize = ref(20)
 const expandedId = ref<number | null>(null)
-const rangeInput = ref<HTMLInputElement | null>(null)
-let rangePicker: flatpickr.Instance | null = null
 
 const filters = reactive({
   actor: '',
@@ -23,6 +19,13 @@ const filters = reactive({
   keyword: '',
   start_time: '',
   end_time: '',
+})
+const range = computed<[string, string]>({
+  get: () => [filters.start_time, filters.end_time] as [string, string],
+  set: (value: [string, string]) => {
+    filters.start_time = value[0]
+    filters.end_time = value[1]
+  },
 })
 
 const actionOptions = [
@@ -72,7 +75,6 @@ function search(): void {
 
 function resetFilters(): void {
   Object.assign(filters, { actor: '', action: '', target_type: '', keyword: '', start_time: '', end_time: '' })
-  rangePicker?.clear()
   search()
 }
 
@@ -88,34 +90,7 @@ function applyRange(hours: number | 'today'): void {
   else start.setHours(start.getHours() - hours)
   filters.start_time = toLocalInput(start)
   filters.end_time = toLocalInput(end)
-  rangePicker?.setDate([start, end], false)
   search()
-}
-
-function initRangePicker(): void {
-  if (!rangeInput.value) return
-  rangePicker = flatpickr(rangeInput.value, {
-    mode: 'range',
-    locale: Mandarin,
-    enableTime: true,
-    time_24hr: true,
-    dateFormat: 'Y-m-d H:i',
-    minuteIncrement: 1,
-    onChange(selectedDates) {
-      if (selectedDates.length === 1) {
-        filters.start_time = toLocalInput(selectedDates[0])
-        filters.end_time = ''
-        return
-      }
-      if (selectedDates.length === 2) {
-        filters.start_time = toLocalInput(selectedDates[0])
-        filters.end_time = toLocalInput(selectedDates[1])
-      }
-    },
-    onClose(selectedDates) {
-      if (selectedDates.length === 2) search()
-    },
-  }) as unknown as flatpickr.Instance
 }
 
 function roleLabel(role: string): string {
@@ -136,13 +111,21 @@ function actionClass(action: string): string {
   return ''
 }
 
-function formatDetail(detail: string): string {
-  if (!detail) return '（无详情）'
-  try {
-    return JSON.stringify(JSON.parse(detail), null, 2)
-  } catch {
-    return detail
+function formatDetail(entry: AdminAuditEntry): string {
+  if (entry.detail) {
+    try {
+      return JSON.stringify(JSON.parse(entry.detail), null, 2)
+    } catch {
+      return entry.detail
+    }
   }
+  const lines = [
+    `操作人：${entry.actor || '—'}${entry.role ? `（${roleLabel(entry.role)}）` : ''}`,
+    `动作：${entry.action || '—'}`,
+    `对象：${entry.target_type || '—'}${entry.target_id ? ` / ${entry.target_id}` : ''}`,
+    `时间：${formatDate(entry.created_at)}`,
+  ]
+  return lines.join('\n')
 }
 
 function toggleExpand(id: number): void {
@@ -161,12 +144,6 @@ function changePageSize(): void {
 
 onMounted(() => {
   void load()
-  initRangePicker()
-})
-
-onBeforeUnmount(() => {
-  rangePicker?.destroy()
-  rangePicker = null
 })
 </script>
 
@@ -182,7 +159,7 @@ onBeforeUnmount(() => {
     </div>
 
     <form class="panel filter-panel" @submit.prevent="search">
-      <div class="filter-grid admin-audit-filter-grid">
+      <div class="filter-grid">
         <label class="field"><span>操作人</span><input v-model.trim="filters.actor" placeholder="用户名 / actor" /></label>
         <label class="field"><span>动作</span>
           <select v-model="filters.action">
@@ -200,8 +177,8 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <label class="field"><span>关键字</span><input v-model.trim="filters.keyword" placeholder="匹配详情或对象 ID" /></label>
-        <div class="filter-submit audit-range-field">
-          <input ref="rangeInput" class="range-input" placeholder="开始 — 结束时间" />
+        <div class="filter-submit">
+          <DateRangePicker v-model="range" @change="search" />
           <div class="range-presets">
             <button type="button" class="preset-chip" @click="applyRange(1)">近 1 小时</button>
             <button type="button" class="preset-chip" @click="applyRange(24)">近 24 小时</button>
@@ -245,7 +222,7 @@ onBeforeUnmount(() => {
               </tr>
               <tr v-if="expandedId === entry.id" class="detail-expand-row">
                 <td colspan="7">
-                  <pre class="detail-full"><code>{{ formatDetail(entry.detail) }}</code></pre>
+                  <pre class="detail-full"><code>{{ formatDetail(entry) }}</code></pre>
                 </td>
               </tr>
             </template>
@@ -270,14 +247,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.admin-audit-filter-grid {
-  grid-template-columns: repeat(4, minmax(140px, 1fr));
-}
-
-.audit-range-field {
-  grid-column: 1 / -1;
-}
-
 .detail-preview {
   display: inline-block;
   max-width: 280px;

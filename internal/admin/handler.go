@@ -204,6 +204,34 @@ func (h *handler) auditAuth(r *http.Request, actor, role, action, targetID, deta
 	}
 }
 
+// authAuditDetail encodes non-sensitive request metadata (client IP, user
+// agent and optional extra fields) as a JSON object for auth audit entries.
+func authAuditDetail(clientIP string, r *http.Request, extra map[string]any) string {
+	payload := map[string]any{}
+	if clientIP != "" {
+		payload["client_ip"] = clientIP
+	}
+	if r != nil {
+		if ua := strings.TrimSpace(r.UserAgent()); ua != "" {
+			if len(ua) > 256 {
+				ua = ua[:256]
+			}
+			payload["user_agent"] = ua
+		}
+	}
+	for key, value := range extra {
+		payload[key] = value
+	}
+	if len(payload) == 0 {
+		return ""
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)

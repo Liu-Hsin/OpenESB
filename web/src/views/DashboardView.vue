@@ -40,6 +40,7 @@ const trend = computed(() => {
   return buckets
 })
 const maxTrend = computed(() => Math.max(1, ...trend.value.map((point) => point.total)))
+const midTrend = computed(() => (maxTrend.value === 1 ? 0.5 : Math.ceil(maxTrend.value / 2)))
 
 async function load(): Promise<void> {
   loading.value = true
@@ -81,7 +82,7 @@ onMounted(load)
       <section class="panel chart-panel">
         <div class="panel-heading"><div><h2>近 24 小时调用趋势</h2><span class="muted">按小时统计 · 已加载 {{ logs.length }} / {{ total24h }} 条</span></div><span class="chart-legend"><i></i>调用量 <i class="legend-error"></i>失败</span></div>
         <div class="trend-chart">
-          <div class="chart-y-labels"><span>{{ maxTrend }}</span><span>{{ Math.ceil(maxTrend / 2) }}</span><span>0</span></div>
+          <div class="chart-y-labels"><span>{{ maxTrend }}</span><span>{{ midTrend }}</span><span>0</span></div>
           <div class="chart-bars">
             <div v-for="(point, index) in trend" :key="point.label" class="bar-group" :title="`${point.label} — ${point.total} 次调用，${point.errors} 次失败`">
               <div class="bar-track"><div class="bar-total" :style="{ height: `${point.total / maxTrend * 100}%` }"></div><div class="bar-error" :style="{ height: `${point.errors / maxTrend * 100}%` }"></div></div>
