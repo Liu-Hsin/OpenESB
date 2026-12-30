@@ -53,6 +53,21 @@ func maskAuditBody(body []byte, fields []string, contentType string) []byte {
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return body
 	}
+	// Fast pre-filter: a sensitive key can only match when its (already
+	// lowercase) field substring appears somewhere in the lowercased body.
+	// Bodies without any candidate substring are returned unchanged without
+	// paying for full JSON decoding and object graph allocation.
+	lowerBody := strings.ToLower(string(body))
+	hasCandidate := false
+	for _, field := range fields {
+		if field != "" && strings.Contains(lowerBody, field) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return body
+	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	var parsed any
