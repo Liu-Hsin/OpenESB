@@ -13,8 +13,12 @@ const detail = ref<CallLog | null>(null)
 const loading = ref(false)
 const selectedTab = ref<'request' | 'response'>('request')
 const bodyLimit = 3000
-const requestLong = computed(() => (detail.value?.req_body.length ?? 0) > bodyLimit)
-const responseLong = computed(() => (detail.value?.resp_body.length ?? 0) > bodyLimit)
+// viewer 账号的详情响应按后端白名单脱敏，不包含 req_body / resp_body，
+// 这里统一兜底为空串，避免在模板和 computed 中读取 undefined 的属性导致渲染崩溃。
+const reqBody = computed(() => detail.value?.req_body ?? '')
+const respBody = computed(() => detail.value?.resp_body ?? '')
+const requestLong = computed(() => reqBody.value.length > bodyLimit)
+const responseLong = computed(() => respBody.value.length > bodyLimit)
 const requestExpanded = ref(false)
 const responseExpanded = ref(false)
 
@@ -90,8 +94,8 @@ async function copyText(value: string): Promise<void> {
               <div class="payload-col">
                 <JsonViewer :value="detail.req_params_json" label="请求参数" />
                 <div class="body-panel">
-                  <div class="json-heading">请求报文 <span>{{ requestLong ? `${detail.req_body.length} 字符` : 'TEXT / BASE64' }}</span><button class="text-button" @click="copyText(detail.req_body)">复制</button></div>
-                  <pre><code>{{ requestLong && !requestExpanded ? `${detail.req_body.slice(0, bodyLimit)}\n…（内容已折叠）` : detail.req_body || '无内容' }}</code></pre>
+                  <div class="json-heading">请求报文 <span>{{ requestLong ? `${reqBody.length} 字符` : reqBody ? 'TEXT / BASE64' : '—' }}</span><button class="text-button" @click="copyText(reqBody)">复制</button></div>
+                  <pre><code>{{ requestLong && !requestExpanded ? `${reqBody.slice(0, bodyLimit)}\n…（内容已折叠）` : reqBody || '无内容' }}</code></pre>
                   <button v-if="requestLong" class="text-button expand-button" @click="requestExpanded = !requestExpanded">{{ requestExpanded ? '收起' : '展开全部' }}</button>
                 </div>
               </div>
@@ -102,8 +106,8 @@ async function copyText(value: string): Promise<void> {
               </div>
               <div class="payload-col">
                 <div class="body-panel">
-                  <div class="json-heading">响应报文 <span>{{ responseLong ? `${detail.resp_body.length} 字符` : 'TEXT / BASE64' }}</span><button class="text-button" @click="copyText(detail.resp_body)">复制</button></div>
-                  <pre><code>{{ responseLong && !responseExpanded ? `${detail.resp_body.slice(0, bodyLimit)}\n…（内容已折叠）` : detail.resp_body || '无内容' }}</code></pre>
+                  <div class="json-heading">响应报文 <span>{{ responseLong ? `${respBody.length} 字符` : respBody ? 'TEXT / BASE64' : '—' }}</span><button class="text-button" @click="copyText(respBody)">复制</button></div>
+                  <pre><code>{{ responseLong && !responseExpanded ? `${respBody.slice(0, bodyLimit)}\n…（内容已折叠）` : respBody || '无内容' }}</code></pre>
                   <button v-if="responseLong" class="text-button expand-button" @click="responseExpanded = !responseExpanded">{{ responseExpanded ? '收起' : '展开全部' }}</button>
                 </div>
               </div>

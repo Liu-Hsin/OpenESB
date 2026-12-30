@@ -133,7 +133,7 @@ onMounted(async () => {
               <td class="nowrap">{{ formatDate(log.created_at) }}</td>
               <td><code class="request-code">{{ log.request_id }}</code></td>
               <td><strong>{{ log.system_code }}</strong><small class="cell-sub">{{ log.service_id }}</small></td>
-              <td><span class="target-cell" :title="log.target_url">{{ log.target_url }}</span></td>
+              <td><span class="target-cell" :title="log.target_url">{{ log.target_url || '—' }}</span></td>
               <td><span class="status-pill" :class="statusClass(log.esb_status)">{{ statusLabel(log.esb_status) }}</span></td>
               <td>{{ log.resp_status || '—' }}</td>
               <td>{{ log.duration_ms }} ms</td>
