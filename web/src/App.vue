@@ -1,13 +1,21 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { RouterLink, RouterView, useRoute } from 'vue-router'
+import { computed, watch } from 'vue'
+import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { can, currentUser, signOut } from './api/auth'
 import { toast } from './api/toast'
 import type { Permission } from './api/types'
 
 const route = useRoute()
+const router = useRouter()
 const title = computed(() => String(route.meta.title ?? '管理台'))
+const isPublic = computed(() => Boolean(route.meta.public))
 const user = currentUser
+
+watch(user, (next) => {
+  if (!next && !isPublic.value) {
+    void router.replace({ path: '/login', query: { redirect: route.fullPath } })
+  }
+})
 
 const navigation = [
   { to: '/dashboard', label: '概览仪表盘', icon: '◫', permission: 'logs:read' as Permission },
@@ -35,7 +43,8 @@ async function handleSignOut(): Promise<void> {
 </script>
 
 <template>
-  <div class="app-shell">
+  <RouterView v-if="isPublic" />
+  <div v-else class="app-shell">
     <aside class="sidebar">
       <RouterLink class="brand" to="/dashboard">
         <span class="brand-mark">O</span>
@@ -66,12 +75,12 @@ async function handleSignOut(): Promise<void> {
       </header>
       <div class="view-container"><RouterView /></div>
     </main>
-    <div class="toast-stack" aria-live="polite">
-      <div v-for="message in toast.state.messages" :key="message.id" class="toast" :class="message.tone">
-        <span>{{ message.tone === 'success' ? '✓' : '!' }}</span>
-        <span>{{ message.text }}</span>
-        <button class="toast-close" aria-label="关闭" @click="toast.dismiss(message.id)">×</button>
-      </div>
+  </div>
+  <div class="toast-stack" aria-live="polite">
+    <div v-for="message in toast.state.messages" :key="message.id" class="toast" :class="message.tone">
+      <span>{{ message.tone === 'success' ? '✓' : '!' }}</span>
+      <span>{{ message.text }}</span>
+      <button class="toast-close" aria-label="关闭" @click="toast.dismiss(message.id)">×</button>
     </div>
   </div>
 </template>
