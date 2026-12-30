@@ -76,8 +76,8 @@ watch(internal, (value) => {
       :auto-apply="false"
       :clearable="false"
       :locale="zhCN"
-      format="yyyy-MM-dd HH:mm"
-      range-separator=" 至 "
+      :formats="{ input: 'yyyy-MM-dd HH:mm' }"
+      :text-input="{ rangeSeparator: ' 至 ' }"
       placeholder="开始 — 结束时间"
       :action-row="{ selectBtnLabel: '查询', cancelBtnLabel: '取消' }"
     />
