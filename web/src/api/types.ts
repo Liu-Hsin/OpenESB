@@ -97,6 +97,35 @@ export interface PageResult<T> {
   total: number
 }
 
+export interface AdminAuditEntry {
+  id: number
+  actor: string
+  role: string
+  action: string
+  target_type: string
+  target_id: string
+  detail: string
+  created_at: number
+}
+
+export interface AdminAuditQuery {
+  page: number
+  page_size: number
+  actor?: string
+  action?: string
+  target_type?: string
+  start_time?: number
+  end_time?: number
+  keyword?: string
+}
+
+export interface AdminAuditPage {
+  items: AdminAuditEntry[]
+  total: number
+  page: number
+  page_size: number
+}
+
 export interface ItemsResult<T> {
   items: T[]
 }

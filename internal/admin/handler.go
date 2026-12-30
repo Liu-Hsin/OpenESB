@@ -124,6 +124,8 @@ func (h *handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleServices(w, r)
 	case r.URL.Path == "/api/logs" || strings.HasPrefix(r.URL.Path, "/api/logs/"):
 		h.handleLogs(w, r)
+	case r.URL.Path == "/api/admin-audit":
+		h.handleAdminAudit(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "API route not found")
 	}
@@ -143,6 +145,8 @@ func permissionForPath(path, method string) (esb.Permission, bool) {
 			return esb.PermissionServiceRead, true
 		}
 		return esb.PermissionServiceWrite, true
+	case path == "/api/admin-audit":
+		return esb.PermissionAccountRead, true
 	case path == "/api/logs" || strings.HasPrefix(path, "/api/logs/"):
 		if strings.HasSuffix(path, "/retry") {
 			return esb.PermissionLogRetry, true
@@ -176,6 +180,27 @@ func (h *handler) auditAdmin(r *http.Request, action, targetType, targetID, deta
 	defer cancel()
 	if err := repo.InsertAdminAudit(ctx, entry); err != nil {
 		slog.Default().Warn("admin audit write failed", "action", action, "target_id", targetID, "error", err)
+	}
+}
+
+// auditAuth records an authentication lifecycle event (login success/failure,
+// logout) with an explicit actor and role so unauthenticated login attempts
+// never lose the attempted username or panic on missing principal. Callers
+// must pass only non-sensitive detail category strings — never passwords or tokens.
+func (h *handler) auditAuth(r *http.Request, actor, role, action, targetID, detail string) {
+	repo, ok := h.cfgRepo.(esb.AdminAuditRepo)
+	if !ok || r == nil {
+		return
+	}
+	entry := &esb.AdminAuditEntry{
+		Actor: actor, Role: role, Action: action,
+		TargetType: "session", TargetID: targetID, Detail: detail,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	if err := repo.InsertAdminAudit(ctx, entry); err != nil {
+		slog.Default().Warn("auth admin audit write failed", "action", action, "error", err)
 	}
 }
 

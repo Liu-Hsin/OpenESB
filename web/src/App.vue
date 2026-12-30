@@ -15,6 +15,7 @@ const navigation = [
   { to: '/services', label: '服务配置', icon: '⌘', permission: 'services:read' as Permission },
   { to: '/logs', label: '调用日志', icon: '≋', permission: 'logs:read' as Permission },
   { to: '/accounts', label: '账号与权限', icon: '◍', permission: 'accounts:read' as Permission },
+  { to: '/admin-audit', label: '管理审计', icon: '☰', permission: 'accounts:read' as Permission },
 ]
 
 const visibleNavigation = computed(() => navigation.filter((item) => can(item.permission)))
