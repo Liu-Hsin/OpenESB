@@ -45,8 +45,9 @@ func (p *transportPool) client(target *url.URL, allowPrivateTarget bool) *http.C
 	dialer := &net.Dialer{Timeout: p.cfg.ConnectTimeout, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConnsPerHost:   64,
-		MaxConnsPerHost:       128,
+		MaxIdleConns:          2048,
+		MaxIdleConnsPerHost:   512,
+		MaxConnsPerHost:       1024,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: p.cfg.ResponseHeaderTimeout,
 		TLSHandshakeTimeout:   5 * time.Second,
@@ -243,6 +244,9 @@ func applyDownstreamAuth(req *http.Request, service esb.Service) error {
 // versions or pagination. Malformed query strings are ignored rather than
 // concatenated verbatim.
 func mergeQuery(targetQuery, requestQuery string) string {
+	if targetQuery == "" && requestQuery == "" {
+		return ""
+	}
 	target, err := url.ParseQuery(targetQuery)
 	if err != nil {
 		return ""
