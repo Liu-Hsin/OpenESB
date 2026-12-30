@@ -35,6 +35,13 @@
 - **修复**：`internal/auditstore/mysql.go` 的 `auditSchema` 与 `requestClaimSchema` 末尾显式追加 `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`。InnoDB 3072 字节索引上限可容纳 1024 字节联合主键。新增 `internal/auditstore/schema_engine_test.go` 断言两条 DDL 均固定引擎与字符集；既有 sqlmock 测试（`regexp.QuoteMeta(auditSchema)`）同步通过。
 - **边界说明**：`CREATE TABLE IF NOT EXISTS` **只对新部署建表生效**，不会自动迁移既有表（避免隐式锁表）；既有 MyISAM 表如需迁移，应在维护窗口手工执行 `ALTER TABLE ... ENGINE=InnoDB`（utf8mb3 表迁移前建议先评估 `CONVERT TO CHARACTER SET utf8mb4` 对既有索引的影响），本版本未对任何既有表执行 ALTER。
 
+### SCAN-03（中危 · 构建工具链标准库）：首轮 GitHub Actions CI 检出 Go 1.26.0 标准库 2 条漏洞
+
+- **现象**：PR #30 首次 CI（run `52698756819`）中，Go 单测 `-race` 与覆盖率门槛全部通过，但新增的 `govulncheck@v1.11.0` 步骤失败：检出 `GO-2026-7052`（`net/http/httputil` ReverseProxy 大量 trailers CPU 耗尽）与 `GO-2026-7051`（`net/http` IDNA 处理 CPU 消耗），均来自标准库 `net/http@go1.26`，修复版本为 `net/http@go1.26.12`。
+- **根因**：CI 的 `actions/setup-go` 配置为 `go-version-file: go.mod`，而 `go.mod` 写的是 `go 1.26.0`，因此 runner 安装了初始补丁版 `go1.26.0`；开发本机安装的是 `go1.27.5`（已含修复），导致本地 `govulncheck` 扫描结果为 0、与 CI 结果不一致。这也说明「CI 实跑」这道闸不可省略。
+- **修复**：`go.mod` 的 `go` 指令改为 `go 1.26.12`（当前 1.26 系列最新补丁版），同步 README 与 Linux 部署说明的最低 Go 版本为 `1.26.12+`；`Dockerfile` 使用 `golang:1.26-bookworm`（浮动最新 1.26 补丁）不受影响。
+- **验证**：本地用 `GOTOOLCHAIN=go1.26.12` 强制下载并切换至 `go1.26.12` 工具链实测：`go build ./...` 通过，`govulncheck@v1.11.0 ./...` 输出 `No vulnerabilities found.`，随后推送触发 CI 复跑。
+
 ## 3. 其他审查结论（确认无问题或留档边界）
 
 | 检查点 | 结论 |

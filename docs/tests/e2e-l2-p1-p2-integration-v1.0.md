@@ -24,6 +24,7 @@
 2. 合并后交叉回归发现并修复 2 项缺陷（详见扫描报告）：
    - **SCAN-01**：脱敏子串预过滤的 JSON `\u` 转义键绕过风险 → 含反斜杠报文一律走完整 JSON Decode，并补充 4 个转义键测试用例；交叉测试还当场拦截了一次修复中间态的判断失误。
    - **SCAN-02**：审计与占位表 DDL 未指定存储引擎/字符集导致继承主机默认 MyISAM + utf8mb3 → DDL 显式固定 `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4` 并补测试。
+3. **PR #30 首轮 CI 复验与工具链修复**：首次推送后 `Go vet, test and build` 中的单测/覆盖率通过，但新加的 `govulncheck` 检出 Go 1.26.0 标准库 2 条 `net/http` 漏洞（修复于 `go1.26.12`，本机 Go 1.27.5 故本地未扫出）→ `go.mod` `go` 指令抬至 `go 1.26.12`，经 `GOTOOLCHAIN=go1.26.12` 本地复扫 0 漏洞后重推（详见扫描报告 SCAN-03）。
 
 ## 3. 全量回归结果（集成修复后实测）
 
@@ -71,7 +72,7 @@
 
 以下项本机条件不足或未获远程授权，**未执行**，需推 PR 后 CI 或目标主机补齐：
 
-1. **GitHub Actions 实跑**：新增覆盖率门槛与 `govulncheck@v1.11.0` 步骤在本地通过脚本/YAML 验证，但真实 Actions runner（`ubuntu-latest` + `proxy.golang.org` 网络）尚未运行；推送建 PR 后由 CI 验证。
+1. **GitHub Actions 实跑**：PR #30 首轮 CI 已验证覆盖率门槛在 runner 上通过、`govulncheck` 能正确检出标准库漏洞；`go 1.26.12` 修复后复跑的 CI 结果以合并前最终检查为准。
 2. **保留期归档真实 MySQL 联调与恢复演练**：`retention.go` 单测使用 `sqlmock` 与临时目录，未在真实 MySQL 上对过期行做 JSONL 归档后删除再回导验证。
    - 目标主机步骤：配置 `ESB_AUDIT_RETENTION_DAYS=30`、`ESB_AUDIT_ARCHIVE_DIR=/var/lib/openesb/archive`（先保持 `DELETE=false` 观察一轮日志与文件内容），确认无误后再开 `DELETE=true`；演练时将 JSONL 回导临时表核对行数与关键字段。
 3. **管理审计浏览器人工 E2E**：`AdminAuditView.vue` 已通过类型检查与生产构建，后端 API 有 httptest 覆盖；未在浏览器手工点击验证分页/筛选交互。
