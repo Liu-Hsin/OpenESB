@@ -50,10 +50,22 @@ func TestValidServiceSSRFMatchesProxyPolicy(t *testing.T) {
 		}
 	}
 
+	// Baseline host policy always applies, even with ESB_STRICT_SSRF=false:
+	// the admin API can no longer save loopback/metadata targets that a
+	// non-strict proxy would still refuse at validateTarget.
 	h.cfg.StrictSSRF = false
-	for _, url := range []string{"http://127.0.0.1/hook", "http://metadata/hook"} {
-		if !target(url, false) {
-			t.Errorf("non-strict admin rejected target %s that a non-strict proxy accepts", url)
+	for _, url := range []string{"http://127.0.0.1/hook", "http://metadata/hook", "http://localhost/hook", "http://metadata.google.internal/hook"} {
+		if target(url, false) {
+			t.Errorf("non-strict admin accepted baseline-blocked target %s", url)
 		}
+		if target(url, true) {
+			t.Errorf("non-strict admin accepted baseline-blocked target %s even with AllowPrivateTarget", url)
+		}
+	}
+	if !target("http://192.168.1.10/hook", true) {
+		t.Error("non-strict admin rejected RFC1918 target that AllowPrivateTarget permits")
+	}
+	if target("http://10.20.30.40/hook", false) {
+		t.Error("non-strict admin accepted private target without AllowPrivateTarget")
 	}
 }

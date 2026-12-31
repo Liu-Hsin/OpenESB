@@ -205,12 +205,12 @@ func (h *handler) validService(service esb.Service) bool {
 		(u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
-	if h.cfg.StrictSSRF {
-		// Share the data plane's host/IP policy so an admin can only save a
-		// target the proxy would accept at runtime.
-		if err := netguard.ValidateHost(u.Hostname(), service.AllowPrivateTarget); err != nil {
-			return false
-		}
+	// Share the data plane's host/IP policy so an admin can only save a
+	// target the proxy would accept at runtime. This baseline check always
+	// runs: ESB_STRICT_SSRF=false only disables the dial-layer deep
+	// validation, never the hostname blacklist or the public-IP rule.
+	if err := netguard.ValidateHost(u.Hostname(), service.AllowPrivateTarget); err != nil {
+		return false
 	}
 	if strings.TrimSpace(service.TransformRuleJSON) != "" {
 		var value struct {
