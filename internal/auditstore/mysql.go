@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -86,6 +87,11 @@ func NewMySQL(cfg MySQLConfig) (*MySQLStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate MySQL request claim schema: %w", err)
 	}
+	// The migration context is deliberately independent of the 5s bootstrap
+	// timeout above: rebuilding a large legacy MyISAM table can legitimately
+	// take minutes. Failures are logged and swallowed so a legacy database
+	// that cannot be rebuilt still lets the process start.
+	ensureCallLogInnoDB(context.Background(), db, nil)
 	return &MySQLStore{db: db}, nil
 }
 
@@ -138,6 +144,11 @@ const (
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'esb_request_claim' AND COLUMN_NAME = 'system_code'`
 
 	requestClaimSystemCodeAlterSQL = `ALTER TABLE esb_request_claim MODIFY COLUMN system_code VARCHAR(128) NOT NULL`
+
+	callLogEngineCheckSQL = `SELECT ENGINE FROM information_schema.TABLES
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'esb_call_log'`
+
+	callLogInnoDBMigrateSQL = `ALTER TABLE esb_call_log ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
 )
 
 // ensureRequestClaimSystemCode widens esb_request_claim.system_code on tables
@@ -161,6 +172,44 @@ func ensureRequestClaimSystemCode(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("widen esb_request_claim.system_code: %w", err)
 	}
 	return nil
+}
+
+// ensureCallLogInnoDB migrates a legacy esb_call_log table from MyISAM (the
+// utf8mb3 era default) to InnoDB + utf8mb4 in a single ALTER. It is
+// idempotent: tables already running InnoDB are skipped after an
+// information_schema lookup. Failures are logged as warnings and swallowed so
+// a legacy database that cannot be rebuilt does not block startup; the
+// migration is simply retried on the next start. Compatibility notes: the
+// MyISAM→InnoDB conversion locks and rebuilds the table, so the first
+// upgrade should run in a low-traffic window; the utf8mb4 conversion removes
+// the utf8mb3 write restrictions of the legacy columns.
+func ensureCallLogInnoDB(ctx context.Context, db *sql.DB, logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var engine string
+	err := db.QueryRowContext(ctx, callLogEngineCheckSQL).Scan(&engine)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Table absent: auditSchema's CREATE TABLE IF NOT EXISTS owns creation.
+		return
+	}
+	if err != nil {
+		logger.Warn("esb_call_log engine inspection failed; skipping InnoDB migration", "error", err)
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(engine), "InnoDB") {
+		return
+	}
+	started := time.Now()
+	logger.Info("migrating esb_call_log to InnoDB/utf8mb4; this locks and rebuilds the table",
+		"current_engine", engine)
+	if _, err := db.ExecContext(ctx, callLogInnoDBMigrateSQL); err != nil {
+		logger.Warn("esb_call_log InnoDB migration failed; keeping legacy engine until next start",
+			"current_engine", engine, "duration_ms", time.Since(started).Milliseconds(), "error", err)
+		return
+	}
+	logger.Info("esb_call_log migrated to InnoDB/utf8mb4",
+		"previous_engine", engine, "duration_ms", time.Since(started).Milliseconds())
 }
 
 func (s *MySQLStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }

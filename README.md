@@ -171,6 +171,8 @@ L2-P0 提供容器与 Linux 交付模板（模板中的口令/密钥均为占位
 | `ESB_AUDIT_RETENTION_DAYS` / `ESB_AUDIT_RETENTION_INTERVAL` | `0` / `24h` | `esb-admin` 侧 `esb_call_log` 保留期作业：保留天数 `>0` 才启用；间隔默认 24h（最短 5m）。详见 [审计保留期运维手册](docs/operations/audit-retention-v1.0.md) |
 | `ESB_AUDIT_ARCHIVE_DIR` | 空 | 过期审计 JSONL 归档目录；设置后先导出并回读校验行数，未配置时默认拒绝删除 |
 | `ESB_AUDIT_RETENTION_DELETE` / `ESB_AUDIT_RETENTION_ALLOW_NO_ARCHIVE` | `false` / `false` | 删除开关：仅 `DELETE=true` 且归档校验成功（或显式开启 `ALLOW_NO_ARCHIVE=true`）才按批删除过期行；默认只归档不删除 |
+| `ESB_CLAIM_RETENTION_DAYS` | `0` | `esb-admin` 侧 `esb_request_claim` 终态行（`claim_status='OK'` 幂等成功记录）保留天数：`>0` 才启用，按 `updated_at` 分批删除；`0` 永久保留。PENDING/失败行仍由 `ReapStaleClaims` 回收；清理周期复用 `ESB_AUDIT_RETENTION_INTERVAL` |
+| `ESB_ADMIN_AUDIT_RETENTION_DAYS` | `0` | `esb-admin` 侧 `sys_admin_audit` 管理审计保留天数：`>0` 才启用，按 `created_at` 周期清理过期审计并输出删除行数；`0` 永久保留。清理间隔复用 `ESB_AUDIT_RETENTION_INTERVAL`（默认 1h） |
 | `ESB_PROXY_TLS_CERT` / `ESB_PROXY_TLS_KEY` | 空 | 同时设置时启用 TLS（最低 TLS 1.2），未设置则明文监听 |
 | `ESB_REQUEST_TIMEOUT_MS` | `10000` | 同步转发默认超时（上限 300000） |
 | `ESB_MAX_BODY_BYTES` | `1048576` | 请求/响应报文上限 |

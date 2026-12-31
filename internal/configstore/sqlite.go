@@ -163,6 +163,22 @@ func (s *SQLiteStore) ListAdminAudit(ctx context.Context, limit int) ([]esb.Admi
 	return items, nil
 }
 
+// DeleteAdminAuditBefore removes administrative audit records created before
+// cutoffMillis (Unix epoch milliseconds) and returns the removed row count.
+// It backs the ESB_ADMIN_AUDIT_RETENTION_DAYS retention job so sys_admin_audit
+// does not grow without bound.
+func (s *SQLiteStore) DeleteAdminAuditBefore(ctx context.Context, cutoffMillis int64) (int64, error) {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM sys_admin_audit WHERE created_at < ?`, cutoffMillis)
+	if err != nil {
+		return 0, fmt.Errorf("delete admin audit before cutoff: %w", err)
+	}
+	removed, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete admin audit before cutoff: %w", err)
+	}
+	return removed, nil
+}
+
 // ensureSystemSchema creates the system table and migrates legacy layouts.
 //
 // Legacy databases stored a NOT NULL UNIQUE system_name column that carried
