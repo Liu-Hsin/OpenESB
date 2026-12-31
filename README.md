@@ -4,9 +4,9 @@
 
 OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系统调用统一入口 `/Esb/Service/{system_code}`，携带系统名、服务编号与请求标识；OpenESB 校验归属、查 SQLite 配置台账、同步调用 B 系统并原样回传响应；在配置 `ESB_MYSQL_DSN` 的前提下，请求/响应头、参数与报文经脱敏后全量异步落 MySQL 审计。系统**不自动重试**，失败仅记录，由运维在管理台手动重试。
 
-> **项目文档**：想完整了解项目结构、工作原理、代码实现、部署、服务管理与运维实施，请阅读 [项目介绍与技术白皮书](docs/overview/project-overview-v1.0.md)；当前完整需求基线见 [需求文档 v3.0](docs/requirements/requirements-v3.0.md)。
+> **项目文档**：想完整了解项目结构、工作原理、代码实现、部署、服务管理与运维实施，请阅读 [项目介绍与技术白皮书](docs/overview/project-overview-v1.0.md)；当前完整需求基线见 [需求文档 v3.1](docs/requirements/requirements-v3.1.md)。
 
-> **当前状态**：最新发布 `v0.5.0`（遵循 SemVer 0.x：核心契约仍在演进，跨版本升级请阅读「升级与迁移说明」与 [CHANGELOG.md](CHANGELOG.md)）；`master` 已合流 L1 全部里程碑、代码审计 v1.0 全量修复（H/M/L/S）、残留安全加固两批（PR #32/#33：透传白名单交集、审计三级截断、重试脱敏解耦、登录限长、最后管理员事务化、query 签名一致性、SSRF 基线恒定化、路由目标管理员专属）与运维加固批次（PR #34：调用日志/幂等 claim/管理审计三类保留期、`esb_call_log` 自动迁移 InnoDB+utf8mb4），并通过真库与三进程冒烟回归。发布物由 tag 触发的 CI 自动产出（linux amd64/arm64、darwin arm64、windows amd64）。
+> **当前状态**：最新发布 `v0.5.0`（遵循 SemVer 0.x：核心契约仍在演进，跨版本升级请阅读「升级与迁移说明」与 [CHANGELOG.md](CHANGELOG.md)）；`master` 已合流 L1 全部里程碑、代码审计 v1.0 全量修复（H/M/L/S）、残留安全加固两批（PR #32/#33：透传白名单交集、审计三级截断、重试脱敏解耦、登录限长、最后管理员事务化、query 签名一致性、SSRF 基线恒定化、路由目标管理员专属）、运维加固批次（PR #34：调用日志/幂等 claim/管理审计三类保留期、`esb_call_log` 自动迁移 InnoDB+utf8mb4）与验收收尾批次（PR #38：保留期裸跑 `RunOnce` 补齐 claim 清理；PR #39：审计 MySQL 连接池启动预热 + 空闲连接 60s 新鲜度淘汰 + 管理台读路径对陈旧连接单次自愈重试，消除"空闲后首查 500"问题），并通过真库保留期演练、管理审计与四页管理台浏览器 E2E、真库与三进程冒烟回归。发布物由 tag 触发的 CI 自动产出（linux amd64/arm64、darwin arm64、windows amd64）。
 > v1.0 的异步 WAL 消息队列基线保留在 `cmd/forwardmq` 与 `internal/gateway`、`internal/queue`、`internal/dispatcher`、`internal/forwarder`、`internal/retry` 中，不参与同步主链路。
 
 ## 目录
@@ -38,7 +38,7 @@ OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系
 | **跨实例原子去重（P0/三批）** | 转发前在 MySQL `esb_request_claim` 以 `(system_code, request_id)` 联合主键原子占位（409 / `ESB_40901`），失败释放占位；`system_code` 列宽 128 与系统码上限对齐（旧表自动扩宽），后台每分钟清理超过 15 分钟的 `CLAIMED` 残留；DB 不可达 fail-open 并计入 `esb_dedup_fallback_total` 与 ready 的 `dedup_fallbacks` |
 | **可观测性（P1）** | `/healthz/live` 与 `/healthz/ready` 分离、官方 OpenTelemetry + OTLP HTTP trace、Prometheus `/metrics`（默认仅回环或 `ESB_METRICS_TOKEN`）、`trace_id` 贯通日志与链路；OTLP 导出失败、丢弃 span、审计禁用与去重降级均可在指标与健康检查中观测 |
 | **安全治理（P1/二批/审计 v1）** | 可选数据面 HMAC-SHA256 入站认证（401 / `ESB_40101`，签名绑定方法、路径、排序 Query 与报文；配置密钥默认要求校验）、三进程可选 TLS 1.2+、管理端默认仅监听回环、RBAC 三角色与 `viewer` 白名单裁剪、登录失败限流（按 `(IP, 用户名)` + 全局用户名/IP 二级上限）、敏感头/JSON 字段/Query 参数脱敏、调用方凭据头默认不透传、会话令牌 SHA-256 哈希落库、AES-GCM 凭据密钥环（v2 以 `kid` 作 AAD）、运行时口令强度校验、最后管理员与自身账号保护、管理操作写入 `sys_admin_audit`、管理端与前端安全响应头、严格 SSRF（`pkg/netguard` 共享策略） |
-| **运维友好** | Vue 3 管理台、同源 `/api` 反向代理（无需 CORS）、受控手动重试（拒绝重试含脱敏字段的记录）、Windows 一键部署脚本 |
+| **运维友好** | Vue 3 管理台、同源 `/api` 反向代理（无需 CORS）、受控手动重试（拒绝重试含脱敏字段的记录）、审计连接池启动预热与空闲连接新鲜度淘汰（管理台读路径对陈旧连接单次自愈重试）、三类审计数据保留期治理、Windows 一键部署脚本 |
 
 ## 架构与故障隔离
 
@@ -355,6 +355,13 @@ B 系统的状态码、响应头与响应体原样返回给 A 系统；同时 `X
 - **响应头与写超时**：`esb-web` / `esb-admin` 统一输出 CSP、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`（TLS 下加 HSTS），写超时 60s；`viewer` 角色的日志详情改为白名单字段
 - **`deploy.ps1` 默认值**：脚本默认 `ESB_ADMIN_ADDR=127.0.0.1:8081`、`ESB_TRUSTED_PROXIES=127.0.0.1,::1`；`ESB_MYSQL_DSN` 为空且 `ESB_ALLOW_NO_AUDIT` 不为 `true` 时直接失败
 
+v0.5.0 验收收尾批次（PR #38 / #39）带来的行为变更（均向后兼容）：
+
+- **保留期裸跑补齐 claim 清理**：直接调用 `RunOnce`（如运维手动触发或自定义调度）时也会执行幂等 claim 过期清理，与周期作业行为一致
+- **审计连接池新鲜度**：连接最长寿命 30 分钟缩短为 5 分钟、空闲 60 秒的连接自动淘汰；`esb-admin` 与 `esb-proxy` 启动时后台预热 2 条连接（不阻断启动、失败仅 WARN）
+- **管理台读路径自愈**：调用日志列表/详情查询遇陈旧池连接（`invalid connection`）自动重试一次；其余错误仍走固定安全诊断文案（`AUDIT_QUERY_FAILED`）
+- **诊断文案收敛**：审计查询失败统一返回 500 `AUDIT_QUERY_FAILED`（固定文案），真实错误仅落服务端日志且经凭据/SQL 脱敏
+
 ## 主要端点
 
 | 进程 | 路径 | 说明 |
@@ -390,6 +397,8 @@ go vet ./...
 - `docs/development/l2-roadmap-v1.0.md` — L2 生产交付与治理路线图（P0/P1/P2）
 - `docs/operations/slo-v1.0.md` — 服务等级目标（SLI、错误预算、告警对应与降级口径）
 - `docs/operations/audit-retention-v1.0.md` — `esb_call_log` 审计保留期与 JSONL 归档运维手册
+- `docs/operations/audit-pool-warmup-v1.0.md` — 审计连接池预热与陈旧连接自愈方案（根因分析、三层防线、测试计划）
+- `docs/development/l2-p0-diagnostics-dev-v1.0.md` — L2-P0 可诊断性任务书（审计查询失败固定文案与脱敏日志）
 - `docs/development/l2-p1-governance-perf-dev-v1.0.md`、`l2-p2-engineering-dev-v1.0.md` — L2-P1（治理与性能）与 L2-P2（工程规范化）任务书
 - `docs/development/module-name-assessment-v1.0.md` — `go.mod` 模块名改名影响评估与迁移建议
 - `docs/tests/e2e-l2-p1-p2-integration-v1.0.md`、`security-scan-l2-p1-p2-v1.0.md` — L2-P1/P2 集成回归与漏洞/缺陷扫描报告
@@ -397,7 +406,8 @@ go vet ./...
 - `docs/tests/e2e-l2-p0-integration-v1.0.md` — L2-P0 集成与全量回归测试报告（含目标机实机验收清单）
 - `docs/tests/security-scan-l2-p0-v1.0.md` — L2-P0 漏洞与缺陷扫描报告（govulncheck 依赖漏洞与集成修复）
 - `docs/tests/unit-l2-p0-*.md` — L2-P0 各小项单元测试与静态验证文档
-- `docs/requirements/requirements-v3.0.md` — **当前完整需求文档（v3.0）**：按能力域重写，纳入全部已实现能力、接口、数据模型、验收要求与差距清单（取代 v2.0）
+- `docs/requirements/requirements-v3.1.md` — **当前完整需求文档（v3.1）**：在 v3.0 基线上纳入 L2-P0/P1/P2 验收收尾成果（审计数据治理、连接池预热自愈、可诊断性），更新差距清单与版本记录（取代 v3.0）
+- `docs/requirements/requirements-v3.0.md` — 历史需求文档（v3.0，保留归档）
 - `docs/requirements/requirements-v2.0.md` — 历史需求文档（v2.0，保留归档）
 - `docs/development/agent-a-dev-v2.0.md`、`agent-b-dev-v2.0.md`、`agent-c-dev-v2.0.md` — v2 三 Agent 开发文档
 - `docs/development/l1-roadmap-v1.0.md` — L1 生产级改造路线图

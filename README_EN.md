@@ -4,9 +4,9 @@
 
 OpenESB is a lightweight enterprise service bus built with **Go + Vue 3**. System A calls a unified entry `/Esb/Service/{system_code}` with its system name, service ID and request ID. OpenESB verifies ownership, looks up the SQLite configuration catalog, synchronously invokes System B and returns B's response verbatim. With `ESB_MYSQL_DSN` configured, request/response headers, parameters and payloads are masked and asynchronously persisted to MySQL for audit. The bus **never retries automatically**; failures are recorded and retried manually by operators in the admin UI.
 
-> **Project documentation**: for a complete picture of the project layout, internals, code implementation, deployment, service management and operations, read the [Project Overview & Technical Whitepaper](docs/overview/project-overview-v1.0.md); the current requirements baseline is [Requirements v3.0](docs/requirements/requirements-v3.0.md).
+> **Project documentation**: for a complete picture of the project layout, internals, code implementation, deployment, service management and operations, read the [Project Overview & Technical Whitepaper](docs/overview/project-overview-v1.0.md); the current requirements baseline is [Requirements v3.1](docs/requirements/requirements-v3.1.md).
 
-> **Status**: latest release `v0.5.0` (SemVer 0.x: core contracts are still evolving — read "Upgrade & Migration Notes" and [CHANGELOG.md](CHANGELOG.md) before upgrading); `master` has integrated all L1 milestones, the full v1.0 code-audit remediation (H/M/L/S), two residual hardening batches (PR #32/#33: allowlist intersection, audit truncation, config-independent masked-retry refusal, login length caps, transactional last-admin guard, query signature consistency, always-on SSRF baseline policy, admin-only routing target changes) and the ops-hardening batch (PR #34: retention for call logs / request claims / admin audit, automatic InnoDB+utf8mb4 migration of `esb_call_log`), verified by real-MySQL and three-process smoke regressions. Release artifacts are produced automatically by tag-triggered CI (linux amd64/arm64, darwin arm64, windows amd64).
+> **Status**: latest release `v0.5.0` (SemVer 0.x: core contracts are still evolving — read "Upgrade & Migration Notes" and [CHANGELOG.md](CHANGELOG.md) before upgrading); `master` has integrated all L1 milestones, the full v1.0 code-audit remediation (H/M/L/S), two residual hardening batches (PR #32/#33: allowlist intersection, audit truncation, config-independent masked-retry refusal, login length caps, transactional last-admin guard, query signature consistency, always-on SSRF baseline policy, admin-only routing target changes), the ops-hardening batch (PR #34: retention for call logs / request claims / admin audit, automatic InnoDB+utf8mb4 migration of `esb_call_log`) and the acceptance-close-out batch (PR #38: bare `RunOnce` retention passes now also prune expired claims; PR #39: audit MySQL pool startup warm-up + 60s idle-connection freshness retirement + single self-heal retry on stale pooled connections for admin reads, eliminating the "first query after idle returns 500" issue), verified by real-MySQL retention drills, admin-audit and four-page admin UI browser E2E patrols, and real-MySQL three-process smoke regressions. Release artifacts are produced automatically by tag-triggered CI (linux amd64/arm64, darwin arm64, windows amd64).
 > The v1 asynchronous WAL message queue baseline remains in `cmd/forwardmq`, `internal/gateway`, `internal/queue`, `internal/dispatcher`, `internal/forwarder` and `internal/retry`; it is not part of the synchronous main path.
 
 ## Contents
@@ -38,7 +38,7 @@ OpenESB is a lightweight enterprise service bus built with **Go + Vue 3**. Syste
 | **Cross-instance atomic dedup (P0/batch 3)** | Atomic claim on `(system_code, request_id)` in MySQL `esb_request_claim` before forwarding (`409 / ESB_40901`), released on failure; `system_code` is 128 chars wide to match the code limit (older tables are widened automatically) and a background reaper clears `CLAIMED` rows older than 15 minutes; DB unreachable fails open and is counted in `esb_dedup_fallback_total` and the readiness `dedup_fallbacks` field |
 | **Observability (P1)** | Split `/healthz/live` and `/healthz/ready`, official OpenTelemetry + OTLP HTTP trace, Prometheus `/metrics` (loopback or `ESB_METRICS_TOKEN` only), `trace_id` correlating logs and spans; OTLP export failures, dropped spans, disabled audit and dedup fallbacks are observable |
 | **Security governance (P1/batch 2/audit v1)** | Optional data-plane HMAC-SHA256 inbound auth (`401 / ESB_40101`; signature binds method, path, canonical query and body; a configured secret enforces verification by default), optional TLS 1.2+ on all three processes, admin bound to loopback by default, three-role RBAC with `viewer` allow-list trimming, login rate limiting (per `(IP, username)` plus global per-username/per-IP caps), sensitive header/JSON field/query parameter masking, caller credential headers withheld by default, SHA-256 hashed session tokens, AES-GCM credential keyring (v2 bound to `kid` via AAD), runtime password strength validation, last-admin and self-account protection, admin mutations recorded in `sys_admin_audit`, security response headers on admin and web, strict SSRF (shared `pkg/netguard` policy) |
-| **Operations friendly** | Vue 3 admin UI, same-origin `/api/` reverse proxy (no CORS), controlled manual retry (records with masked fields are refused), Windows one-click deployment script |
+| **Operations friendly** | Vue 3 admin UI, same-origin `/api/` reverse proxy (no CORS), controlled manual retry (records with masked fields are refused), audit pool startup warm-up with idle-connection freshness retirement and single self-heal retry on admin reads, three-tier audit retention governance, Windows one-click deployment script |
 
 ## Architecture & Fault Isolation
 
@@ -353,6 +353,13 @@ Upgrade notes introduced by the audit v1.0 fixes:
 - **Response headers and write timeouts**: `esb-web`/`esb-admin` emit CSP, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` (plus HSTS under TLS) and use a 60s write timeout; the `viewer` log detail is now an allow-list
 - **`deploy.ps1` defaults**: the script defaults `ESB_ADMIN_ADDR=127.0.0.1:8081` and `ESB_TRUSTED_PROXIES=127.0.0.1,::1`; an empty `ESB_MYSQL_DSN` without `ESB_ALLOW_NO_AUDIT=true` fails immediately
 
+Behavior changes from the v0.5.0 acceptance close-out batches (PR #38 / #39, all backward compatible):
+
+- **Bare retention passes also prune claims**: invoking `RunOnce` directly (manual trigger or custom scheduling) now executes the expired-claim cleanup as well, matching the periodic job; either gate can be disabled independently without short-circuiting the other
+- **Audit pool freshness**: connection lifetime reduced from 30m to 5m and idle connections are retired after 60s; `esb-admin` and `esb-proxy` warm 2 pool connections in the background at startup (non-blocking, WARN only on failure)
+- **Admin read self-heal**: log list/detail queries retry exactly once on stale pooled connections (`invalid connection`); other errors keep the fixed `AUDIT_QUERY_FAILED` diagnostic path
+- **Diagnostic message hardening**: audit query failures return 500 `AUDIT_QUERY_FAILED` with a fixed safe message; the real error is only written to server logs, redacted for DSN credentials and SQL fragments
+
 ## Main Endpoints
 
 | Process | Path | Description |
@@ -388,6 +395,7 @@ Documentation is organized under `requirements/`, `development/`, `operations/`,
 - `docs/development/l2-roadmap-v1.0.md` — L2 production delivery & governance roadmap (P0/P1/P2)
 - `docs/operations/slo-v1.0.md` — Service level objectives (SLIs, error budget, alert mapping, degraded-mode semantics)
 - `docs/operations/audit-retention-v1.0.md` — `esb_call_log` audit retention and JSONL archive runbook
+- `docs/operations/audit-pool-warmup-v1.0.md` — audit pool warm-up and stale-connection self-heal design (root cause, three-layer defense, test plan)
 - `docs/development/l2-p1-governance-perf-dev-v1.0.md`, `l2-p2-engineering-dev-v1.0.md` — L2-P1 (governance & performance) and L2-P2 (engineering) task briefs
 - `docs/development/module-name-assessment-v1.0.md` — `go.mod` module rename impact assessment and migration advice
 - `docs/tests/e2e-l2-p1-p2-integration-v1.0.md`, `security-scan-l2-p1-p2-v1.0.md` — L2-P1/P2 integration regression and vulnerability/defect scan reports
@@ -395,7 +403,9 @@ Documentation is organized under `requirements/`, `development/`, `operations/`,
 - `docs/tests/e2e-l2-p0-integration-v1.0.md` — L2-P0 integration and full regression report (including target-host acceptance checklist)
 - `docs/tests/security-scan-l2-p0-v1.0.md` — L2-P0 vulnerability and defect scan report (govulncheck findings and integration fixes)
 - `docs/tests/unit-l2-p0-*.md` — L2-P0 unit test and static verification docs
-- `docs/requirements/requirements-v3.0.md` — **Current full requirements (v3.0)**: reorganized by capability domain, covering all implemented capabilities, interfaces, data model, acceptance criteria and known gaps (supersedes v2.0)
+- `docs/requirements/requirements-v3.1.md` — **Current full requirements (v3.1)**: on top of the v3.0 baseline, incorporates the L2-P0/P1/P2 acceptance close-out (audit data governance, pool warm-up/self-heal, diagnosability), updated gap list and version history (supersedes v3.0)
+- `docs/requirements/requirements-v3.0.md` — historical requirements doc (v3.0, archived)
+- `docs/requirements/requirements-v2.0.md` — historical requirements doc (v2.0, archived)
 - `docs/requirements/requirements-v2.0.md` — Previous requirements (v2.0, archived)
 - `docs/development/agent-a-dev-v2.0.md`, `agent-b-dev-v2.0.md`, `agent-c-dev-v2.0.md` — v2 Agent development docs
 - `docs/development/l1-roadmap-v1.0.md` — L1 production-grade roadmap
