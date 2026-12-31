@@ -141,7 +141,7 @@ func CheckSecurity(cfg SecurityConfig) []SecurityFinding {
 		add("no_admin_credentials", "no ESB_ADMIN_TOKEN and no administrator account repository; the management console has no way to sign in and every admin API request will be rejected")
 	}
 	if !cfg.StrictSSRF {
-		add("ssrf_relaxed", "ESB_STRICT_SSRF=false relaxes SSRF protection")
+		add("ssrf_relaxed", "ESB_STRICT_SSRF=false only disables the dial-layer DNS resolution and per-IP deep validation; the hostname blacklist (loopback, .local, cloud metadata) and the baseline private-IP literal checks remain enforced for both saved and forwarded targets")
 	}
 	return findings
 }

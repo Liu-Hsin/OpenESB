@@ -122,6 +122,19 @@ func supportedMethod(method string) bool {
 	}
 }
 
+// baselineHostPolicy is the always-on SSRF host policy applied by
+// validateTarget. It is a package variable solely so the test suite can point
+// forwarding requests at httptest loopback upstreams; production code never
+// replaces it.
+var baselineHostPolicy = validatePublicHost
+
+// validateTarget enforces the baseline SSRF host policy on every call: the
+// hostname blacklist (loopback, .local, cloud metadata) and the public-IP
+// requirement for literal IPs (relaxed only by allowPrivateTarget for RFC
+// 1918 / IPv6 ULA) always apply. The strict flag no longer gates this check —
+// it only controls whether the dial layer (transportPool.DialContext) performs
+// the deeper DNS-resolution and per-IP validation, so ESB_STRICT_SSRF=false
+// still cannot admit loopback or metadata targets.
 func validateTarget(raw string, strict, allowPrivateTarget bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -132,10 +145,8 @@ func validateTarget(raw string, strict, allowPrivateTarget bool) error {
 		u.User != nil || u.Opaque != "" {
 		return errors.New("target URL must be an http(s) URL with a host and no user information")
 	}
-	if strict {
-		if err := validatePublicHost(u.Hostname(), allowPrivateTarget); err != nil {
-			return err
-		}
+	if err := baselineHostPolicy(u.Hostname(), allowPrivateTarget); err != nil {
+		return err
 	}
 	return nil
 }
