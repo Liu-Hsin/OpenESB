@@ -87,7 +87,7 @@ func (m *mockAuditRepo) GetByID(context.Context, int64) (*esb.CallLog, error) {
 	copy := m.log
 	return &copy, nil
 }
-func (m *mockAuditRepo) ExistsSuccessfulRequest(context.Context, string) (bool, error) {
+func (m *mockAuditRepo) ExistsSuccessfulRequest(context.Context, string, string) (bool, error) {
 	return false, nil
 }
 func (m *mockAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64, error) {

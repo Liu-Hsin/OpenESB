@@ -33,7 +33,10 @@ type ConfigRepo interface {
 type AuditRepo interface {
 	Insert(ctx context.Context, log *CallLog) (int64, error)
 	GetByID(ctx context.Context, id int64) (*CallLog, error)
-	ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error)
+	// ExistsSuccessfulRequest reports whether the (system_code, request_id)
+	// pair already completed with esb_status OK. Scoping by system_code keeps
+	// replay protection per calling system, mirroring RequestClaimer.
+	ExistsSuccessfulRequest(ctx context.Context, systemCode, requestID string) (bool, error)
 	Query(ctx context.Context, q LogQuery) ([]CallLog, int64, error)
 }
 
