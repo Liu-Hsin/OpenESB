@@ -131,6 +131,11 @@ func mapRepoError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "SYSTEM_HAS_SERVICES", "system still has services")
 	case errors.Is(err, esb.ErrNotFound):
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "record not found")
+	case errors.Is(err, esb.ErrLastAdmin):
+		// The repository-level last-admin guard tripped (for example the
+		// pre-check raced with a concurrent demotion). Surface the exact
+		// response the API pre-check would have produced.
+		writeError(w, http.StatusConflict, "LAST_ADMIN", "at least one enabled administrator account must remain")
 	default:
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "repository operation failed")
 	}

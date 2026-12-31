@@ -214,6 +214,58 @@ func TestLoginRejectsDisabledAccount(t *testing.T) {
 	}
 }
 
+func TestLoginRejectsOversizedCredentials(t *testing.T) {
+	repo := newMemoryAccountRepo()
+	repo.seedAccount(t, "alice", "secret-pw", esb.RoleAdmin, true)
+	limiter := newLoginLimiter(defaultLoginLimiterConfig())
+	h := &handler{
+		cfg:          AdminConfig{StrictSSRF: true}.withDefaults(),
+		cfgRepo:      &mockConfigRepo{},
+		auditRepo:    &mockAuditRepo{},
+		accountRepo:  repo,
+		retryer:      &mockRetryer{},
+		loginLimiter: limiter,
+	}
+
+	post := func(username, secret string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/api/auth/login",
+			strings.NewReader(`{"username":"`+username+`","password":"`+secret+`"}`))
+		response := httptest.NewRecorder()
+		h.handleLogin(response, request)
+		return response
+	}
+
+	// A username longer than 128 bytes is rejected before it can reach the
+	// limiter whose LRU keys embed the username verbatim.
+	response := post(strings.Repeat("u", 129), "secret-pw")
+	assertErrorCode(t, response, http.StatusBadRequest, "INVALID_PARAM")
+
+	// A password longer than 1024 bytes is rejected for the same reason.
+	response = post("alice", strings.Repeat("p", 1025))
+	assertErrorCode(t, response, http.StatusBadRequest, "INVALID_PARAM")
+
+	limiter.mu.Lock()
+	entries := len(limiter.entries)
+	limiter.mu.Unlock()
+	if entries != 0 {
+		t.Fatalf("oversized credentials polluted the login limiter: %d entries", entries)
+	}
+
+	// Payloads at the boundary pass the length gate and reach credential
+	// verification (401 for unknown user / wrong password, not 400).
+	if response := post(strings.Repeat("u", 128), "secret-pw"); response.Code != http.StatusUnauthorized {
+		t.Fatalf("128-byte username status=%d body=%s, want 401", response.Code, response.Body.String())
+	}
+	if response := post("alice", strings.Repeat("p", 1024)); response.Code != http.StatusUnauthorized {
+		t.Fatalf("1024-byte password status=%d body=%s, want 401", response.Code, response.Body.String())
+	}
+
+	// Normal sign-in is unaffected.
+	if response := post("alice", "secret-pw"); response.Code != http.StatusOK {
+		t.Fatalf("normal login status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestLogoutInvalidatesSession(t *testing.T) {
 	repo := newMemoryAccountRepo()
 	repo.seedAccount(t, "alice", "secret-pw", esb.RoleAdmin, true)
@@ -676,6 +728,31 @@ func TestLastAdminProtectedFromDisableAndDemotion(t *testing.T) {
 	if demoteOK.Code != http.StatusOK {
 		t.Fatalf("demote with backup admin status=%d body=%s", demoteOK.Code, demoteOK.Body.String())
 	}
+}
+
+// lastAdminRaceRepo simulates a repository whose transactional last-admin
+// guard trips after the API pre-check passed, as happens when two updates
+// race. It models the SQLiteStore behavior introduced to close the TOCTOU.
+type lastAdminRaceRepo struct {
+	*memoryAccountRepo
+}
+
+func (m *lastAdminRaceRepo) UpdateAccount(_ context.Context, _ *esb.Account) error {
+	return esb.ErrLastAdmin
+}
+
+func TestUpdateAccountMapsRepoLastAdminErrorToConflict(t *testing.T) {
+	repo := &lastAdminRaceRepo{memoryAccountRepo: newMemoryAccountRepo()}
+	repo.seedAccount(t, "root", "secret-pw", esb.RoleAdmin, true)
+	repo.seedAccount(t, "bob", "secret-pw", esb.RoleAdmin, true)
+	handler := NewHandlerWithAccounts(AdminConfig{APIToken: "shared", StrictSSRF: true},
+		&mockConfigRepo{}, &mockAuditRepo{}, repo, &mockRetryer{})
+
+	// Two enabled admins pass the API pre-check; the repository-level guard
+	// must surface as the same LAST_ADMIN conflict the pre-check produces.
+	response := accountWriteRequest(t, handler, http.MethodPut, "/api/accounts/2", "shared",
+		`{"username":"bob","display_name":"Bob","role":"viewer","enabled":true}`)
+	assertErrorCode(t, response, http.StatusConflict, "LAST_ADMIN")
 }
 
 func TestSelfAccountCannotBeDeletedDisabledOrDemoted(t *testing.T) {

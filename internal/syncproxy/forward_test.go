@@ -86,7 +86,7 @@ func TestServicePassThroughHeadersCannotWidenTheGlobalAllowList(t *testing.T) {
 		service: esb.Service{
 			SystemID: 11, ServiceID: "SVC", TargetURL: upstream.URL + "/resource",
 			HTTPMethod: http.MethodPost, TimeoutMS: 1000, Enabled: true,
-			PassThroughHeaders: []string{"X-Service"},
+			PassThroughHeaders: []string{"X-Global", "X-Service"},
 		},
 	}, audit)
 
@@ -96,11 +96,37 @@ func TestServicePassThroughHeadersCannotWidenTheGlobalAllowList(t *testing.T) {
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 
-	if received.Get("X-Service") != "service" {
-		t.Fatalf("service header was not forwarded: %v", received)
+	if response.Code != http.StatusOK {
+		t.Fatalf("response = %d body=%s", response.Code, response.Body.String())
 	}
-	if received.Get("X-Global") != "" {
+	if received.Get("X-Global") != "global" {
+		t.Fatalf("header named by both allow lists was not forwarded: %v", received)
+	}
+	if received.Get("X-Service") != "" {
 		t.Fatalf("service allow list widened the global list: %v", received)
+	}
+}
+
+func TestAllowedOutboundHeaderIntersectsServiceAndGlobalAllowlists(t *testing.T) {
+	global := []string{"X-Tenant", "X-Trace-Id"}
+	service := []string{"X-Tenant", "X-Region"}
+	if !allowedOutboundHeader("X-Tenant", global, service) {
+		t.Fatal("header named by both allow lists must be forwarded (intersection hit)")
+	}
+	if allowedOutboundHeader("X-Region", global, service) {
+		t.Fatal("header only in the service list must be withheld when a global list exists (intersection miss)")
+	}
+	if allowedOutboundHeader("X-Service-Only", global, []string{"X-Service-Only"}) {
+		t.Fatal("header in the service list only must be withheld because the global list exists")
+	}
+	if allowedOutboundHeader("X-Global-Only", []string{"X-Global-Only"}, service) {
+		t.Fatal("header in the global list only must be withheld because the service list exists")
+	}
+	if !allowedOutboundHeader("X-Trace-Id", nil, nil) {
+		t.Fatal("with no allow lists a non-sensitive header must be forwarded")
+	}
+	if allowedOutboundHeader("Authorization", nil, nil) {
+		t.Fatal("with no allow lists a credential header must be withheld")
 	}
 }
 

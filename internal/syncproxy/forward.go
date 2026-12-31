@@ -156,8 +156,9 @@ var blockedDefaultOutboundHeaders = map[string]bool{
 // The process-wide allow list narrows the set of headers the bus forwards at
 // all. A service may narrow it further by naming the headers it wants
 // passed through, but it can never widen it beyond what the deployment
-// allows. Hop-by-hop headers and the X-ESB-* namespace are always refused
-// because they belong to the bus itself.
+// allows: when both allow lists are configured a header must appear in
+// their intersection to be forwarded. Hop-by-hop headers and the X-ESB-*
+// namespace are always refused because they belong to the bus itself.
 //
 // When neither allow list is configured non-sensitive headers pass through,
 // but credential headers (Authorization, Cookie, X-Api-Key, X-Auth-Token,
@@ -173,6 +174,11 @@ func allowedOutboundHeader(name string, allowlist, serviceAllowlist []string) bo
 		return false
 	}
 	if len(serviceAllowlist) > 0 {
+		if len(allowlist) > 0 {
+			// The service list may only narrow the process-wide list:
+			// forward the header only when both lists name it.
+			return headerNameAllowed(name, serviceAllowlist) && headerNameAllowed(name, allowlist)
+		}
 		return headerNameAllowed(name, serviceAllowlist)
 	}
 	if len(allowlist) == 0 {

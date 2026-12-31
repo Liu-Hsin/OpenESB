@@ -196,8 +196,17 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	return call, nil
 }
 
+// maxMaskScanDepth bounds the recursion depth when scanning JSON values for
+// the audit mask placeholder so hostile or deeply nested payloads cannot
+// exhaust the goroutine stack.
+const maxMaskScanDepth = 32
+
 // recordContainsMaskedData reports whether a historical CallLog still carries
 // audit-masked "***" placeholders that make a faithful replay impossible.
+// The check is deliberately independent of the currently configured
+// AuditMaskFields: a record masked under an older configuration (or one whose
+// mask fields an administrator has since removed) must still be refused,
+// because the literal "***" placeholder can never be replayed safely.
 func (h *Handler) recordContainsMaskedData(old *esb.CallLog) bool {
 	for _, value := range old.ReqHeaders {
 		if value == auditMaskValue {
@@ -215,7 +224,60 @@ func (h *Handler) recordContainsMaskedData(old *esb.CallLog) bool {
 	if err != nil || len(body) == 0 {
 		return false
 	}
+	// Primary check: any JSON string value that is exactly "***" is treated as
+	// a mask placeholder, regardless of the current mask configuration.
+	if jsonContainsMaskedValue(body) {
+		return true
+	}
+	// Supplementary check under the current configuration.
 	return jsonContainsMaskedField(body, h.cfg.AuditMaskFields)
+}
+
+// jsonContainsMaskedValue walks a JSON document looking for any string value
+// that is exactly the audit mask placeholder "***". Unlike
+// jsonContainsMaskedField it does not depend on the currently configured mask
+// field names, so records masked under a previous configuration remain
+// detectable after the configuration changes. Values merely containing "***"
+// as a substring (e.g. "***abc") are not placeholders and are ignored.
+func jsonContainsMaskedValue(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var parsed any
+	if err := decoder.Decode(&parsed); err != nil {
+		return false
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err == nil {
+		return false
+	}
+	return jsonValueHasMaskedValue(parsed, 0)
+}
+
+func jsonValueHasMaskedValue(value any, depth int) bool {
+	if depth >= maxMaskScanDepth {
+		return false
+	}
+	switch typed := value.(type) {
+	case string:
+		return typed == auditMaskValue
+	case map[string]any:
+		for _, child := range typed {
+			if jsonValueHasMaskedValue(child, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range typed {
+			if jsonValueHasMaskedValue(child, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // jsonContainsMaskedField walks a JSON document looking for a field whose name

@@ -135,3 +135,31 @@ func TestServeHTTPTruncatesAuditSrcPathTo512Runes(t *testing.T) {
 		})
 	}
 }
+
+func TestTruncateErrorMsgPassesShortMessagesThrough(t *testing.T) {
+	short := "upstream returned HTTP 502"
+	if got := truncateErrorMsg(short); got != short {
+		t.Fatalf("truncateErrorMsg(%q) = %q, want unchanged", short, got)
+	}
+	exactly := strings.Repeat("a", maxErrorMsgRunes)
+	if got := truncateErrorMsg(exactly); got != exactly {
+		t.Fatalf("message at the rune limit must stay unchanged")
+	}
+}
+
+func TestTruncateErrorMsgCutsOversizedMessagesAt512Runes(t *testing.T) {
+	long := strings.Repeat("a", maxErrorMsgRunes+100)
+	got := truncateErrorMsg(long)
+	if want := strings.Repeat("a", maxErrorMsgRunes) + "...[truncated]"; got != want {
+		t.Fatalf("truncateErrorMsg cut to %d runes, want %d with marker", utf8.RuneCountInString(got), maxErrorMsgRunes)
+	}
+}
+
+func TestTruncateErrorMsgCountsRunesNotBytes(t *testing.T) {
+	// Each 'é' is two bytes, so a byte-based cut would truncate too early.
+	long := strings.Repeat("é", maxErrorMsgRunes+50)
+	got := truncateErrorMsg(long)
+	if want := strings.Repeat("é", maxErrorMsgRunes) + "...[truncated]"; got != want {
+		t.Fatalf("truncateErrorMsg must truncate by runes, not bytes")
+	}
+}
