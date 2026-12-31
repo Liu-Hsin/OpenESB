@@ -29,6 +29,10 @@ const (
 type RetentionConfig struct {
 	// Days is the retention window in days. Values <= 0 disable the job.
 	Days int
+	// ClaimDays is the retention window in days for completed
+	// (claim_status='OK') esb_request_claim rows. Values <= 0 keep claim
+	// rows forever; PENDING/failed claims are handled by ReapStaleClaims.
+	ClaimDays int
 	// Interval between runs. Defaults to 24h and is clamped to >= 5m.
 	Interval time.Duration
 	// ArchiveDir receives JSONL export files. Empty disables archiving.
@@ -46,6 +50,7 @@ type RetentionConfig struct {
 func RetentionConfigFromEnv() RetentionConfig {
 	return RetentionConfig{
 		Days:           envIntDefault("ESB_AUDIT_RETENTION_DAYS", 0),
+		ClaimDays:      envIntDefault("ESB_CLAIM_RETENTION_DAYS", 0),
 		Interval:       envDurationDefault("ESB_AUDIT_RETENTION_INTERVAL", defaultRetentionInterval),
 		ArchiveDir:     strings.TrimSpace(os.Getenv("ESB_AUDIT_ARCHIVE_DIR")),
 		Delete:         envBoolDefault("ESB_AUDIT_RETENTION_DELETE", false),
@@ -101,6 +106,9 @@ func (c RetentionConfig) withDefaults() RetentionConfig {
 // Enabled reports whether the retention job itself is enabled.
 func (c RetentionConfig) Enabled() bool { return c.Days > 0 }
 
+// ClaimEnabled reports whether completed-claim retention is enabled.
+func (c RetentionConfig) ClaimEnabled() bool { return c.ClaimDays > 0 }
+
 // RetentionStats summarizes one run of the retention job.
 type RetentionStats struct {
 	Skipped      bool // another run held the in-process lock
@@ -144,17 +152,18 @@ func NewStoreRetentionJob(store *MySQLStore, cfg RetentionConfig, logger *slog.L
 // Run executes one run on startup and then on every interval tick until ctx
 // is cancelled. It is safe to call on a disabled job (no-op).
 func (j *RetentionJob) Run(ctx context.Context) {
-	if j == nil || j.db == nil || !j.cfg.Enabled() {
+	if j == nil || j.db == nil || (!j.cfg.Enabled() && !j.cfg.ClaimEnabled()) {
 		return
 	}
 	j.logger.Info("audit retention job started",
 		"days", j.cfg.Days, "interval", j.cfg.Interval.String(),
 		"archive_dir", j.cfg.ArchiveDir, "delete", j.cfg.Delete,
-		"allow_no_archive", j.cfg.AllowNoArchive)
+		"allow_no_archive", j.cfg.AllowNoArchive, "claim_days", j.cfg.ClaimDays)
 	if ctx.Err() != nil {
 		return
 	}
 	j.RunOnce(ctx)
+	j.runClaimRetention(ctx)
 	ticker := time.NewTicker(j.cfg.Interval)
 	defer ticker.Stop()
 	for {
@@ -164,6 +173,7 @@ func (j *RetentionJob) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			j.RunOnce(ctx)
+			j.runClaimRetention(ctx)
 		}
 	}
 }
@@ -397,6 +407,94 @@ func (j *RetentionJob) deleteByIDs(ctx context.Context, items []esb.CallLog) (in
 	}
 	result, err := j.db.ExecContext(ctx,
 		"DELETE FROM esb_call_log WHERE id IN ("+strings.Join(placeholders, ", ")+")", args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// runClaimRetention deletes completed esb_request_claim rows (the successful
+// idempotency records with claim_status='OK') older than the configured
+// claim retention window. Unlike the esb_call_log pipeline it never archives:
+// a successful claim carries no payload worth re-exporting, so the rows are
+// batch-deleted directly by their composite (system_code, request_id) key.
+// PENDING and failed claims are intentionally untouched; ReapStaleClaims
+// already reclaims rows leaked by crashed workers. Failures log and keep the
+// remaining rows for the next run.
+func (j *RetentionJob) runClaimRetention(ctx context.Context) {
+	if j == nil || j.db == nil || !j.cfg.ClaimEnabled() {
+		return
+	}
+	started := j.now()
+	cutoffMillis := j.now().UTC().AddDate(0, 0, -j.cfg.ClaimDays).UnixMilli()
+	var total int64
+	for ctx.Err() == nil {
+		batch, err := j.selectClaimBatch(ctx, cutoffMillis)
+		if err != nil {
+			j.logger.Error("claim retention select batch failed", "error", err)
+			break
+		}
+		if len(batch) == 0 {
+			break
+		}
+		deleted, err := j.deleteClaimBatch(ctx, batch)
+		if err != nil {
+			j.logger.Error("claim retention delete failed; remaining rows kept",
+				"batch_rows", len(batch), "deleted", deleted, "error", err)
+			break
+		}
+		total += deleted
+		if len(batch) < j.cfg.BatchSize {
+			break
+		}
+	}
+	j.logger.Info("claim retention run finished",
+		"claim_days", j.cfg.ClaimDays, "deleted", total,
+		"duration_ms", j.now().Sub(started).Milliseconds())
+}
+
+// selectClaimBatch returns one page of expired completed claims ordered by
+// their composite primary key.
+func (j *RetentionJob) selectClaimBatch(ctx context.Context, cutoffMillis int64) ([][2]string, error) {
+	rows, err := j.db.QueryContext(ctx,
+		`SELECT system_code, request_id FROM esb_request_claim
+		 WHERE claim_status = 'OK' AND updated_at < ?
+		 ORDER BY system_code ASC, request_id ASC LIMIT ?`,
+		cutoffMillis, j.cfg.BatchSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	batch := make([][2]string, 0, j.cfg.BatchSize)
+	for rows.Next() {
+		var systemCode, requestID string
+		if err := rows.Scan(&systemCode, &requestID); err != nil {
+			return nil, fmt.Errorf("scan claim retention row: %w", err)
+		}
+		batch = append(batch, [2]string{systemCode, requestID})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return batch, nil
+}
+
+// deleteClaimBatch removes one batch of claims via a composite-key IN clause;
+// MySQL row constructors keep the (system_code, request_id) pairs exact.
+func (j *RetentionJob) deleteClaimBatch(ctx context.Context, batch [][2]string) (int64, error) {
+	placeholders := make([]string, len(batch))
+	args := make([]any, 0, len(batch)*2)
+	for i, key := range batch {
+		placeholders[i] = "(?, ?)"
+		args = append(args, key[0], key[1])
+	}
+	result, err := j.db.ExecContext(ctx,
+		"DELETE FROM esb_request_claim WHERE (system_code, request_id) IN ("+strings.Join(placeholders, ", ")+")",
+		args...)
 	if err != nil {
 		return 0, err
 	}
