@@ -28,6 +28,59 @@ var (
 	_ esb.RequestClaimer = (*MySQLStore)(nil)
 )
 
+// Connection freshness tuning: idle connections are the observed source of
+// first-query failures ("invalid connection" after the OS or MySQL silently
+// reaps a loopback connection). A short idle deadline retires stale pooled
+// connections before they can be handed to a query; a 5-minute lifetime
+// stays far below MySQL's default wait_timeout (28800s).
+const (
+	connMaxLifetime = 5 * time.Minute
+	connMaxIdleTime = 60 * time.Second
+)
+
+func applyFreshnessTuning(db *sql.DB) {
+	db.SetConnMaxLifetime(connMaxLifetime)
+	db.SetConnMaxIdleTime(connMaxIdleTime)
+}
+
+// Warmup primes up to n pool connections in a background goroutine so the
+// first admin query never hits an empty or stale pool. It never blocks the
+// caller and never fails the process: if the database is unreachable the
+// failure is logged and the lazy-open contract is preserved.
+func (s *MySQLStore) Warmup(n int, logger *slog.Logger) {
+	if n < 1 {
+		n = 1
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for i := 0; i < n; i++ {
+			conn, err := s.db.Conn(ctx)
+			if err != nil {
+				logWarmupFailure(logger, err, i+1)
+				return
+			}
+			if err := conn.PingContext(ctx); err != nil {
+				_ = conn.Close()
+				logWarmupFailure(logger, err, i+1)
+				return
+			}
+			_ = conn.Close() // returned to the pool; MaxIdleConns keeps it warm
+		}
+		if logger != nil {
+			logger.Info("audit MySQL pool warmed up", "connections", n)
+		}
+	}()
+}
+
+func logWarmupFailure(logger *slog.Logger, err error, attempt int) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("audit MySQL pool warmup failed; first query may open a fresh connection",
+		"error", err, "attempt", attempt)
+}
+
 // NewLazyMySQL opens the MySQL driver without pinging or creating the schema.
 // It lets the admin process start even while the audit database is unavailable.
 func NewLazyMySQL(cfg MySQLConfig) (*MySQLStore, error) {
@@ -47,7 +100,7 @@ func NewLazyMySQL(cfg MySQLConfig) (*MySQLStore, error) {
 	}
 	db.SetMaxOpenConns(cfg.MaxOpenConns)
 	db.SetMaxIdleConns(cfg.MaxIdleConns)
-	db.SetConnMaxLifetime(30 * time.Minute)
+	applyFreshnessTuning(db)
 	return &MySQLStore{db: db}, nil
 }
 
@@ -68,7 +121,7 @@ func NewMySQL(cfg MySQLConfig) (*MySQLStore, error) {
 	}
 	db.SetMaxOpenConns(cfg.MaxOpenConns)
 	db.SetMaxIdleConns(cfg.MaxIdleConns)
-	db.SetConnMaxLifetime(30 * time.Minute)
+	applyFreshnessTuning(db)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
