@@ -299,3 +299,21 @@ func TestLoadConfigReadsMetricsToken(t *testing.T) {
 		t.Fatalf("MetricsToken = %q, want empty", got)
 	}
 }
+
+func TestLoadConfigReadsPassThroughHeaders(t *testing.T) {
+	t.Setenv("ESB_PASS_THROUGH_HEADERS", "  Authorization , , X-Custom-Id ,x-custom-id,Authorization  ")
+	got := loadConfig().PassThroughHeaders
+	want := []string{"Authorization", "X-Custom-Id"}
+	if len(got) != len(want) {
+		t.Fatalf("PassThroughHeaders = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("PassThroughHeaders = %v, want %v", got, want)
+		}
+	}
+	t.Setenv("ESB_PASS_THROUGH_HEADERS", "")
+	if got := loadConfig().PassThroughHeaders; got != nil {
+		t.Fatalf("PassThroughHeaders = %v, want nil", got)
+	}
+}
