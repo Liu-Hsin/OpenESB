@@ -131,8 +131,9 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.auditAdmin(r, "service.create", "service", strconv.FormatInt(service.ID, 10),
-			fmt.Sprintf("system_id=%d service_id=%s target_url=%s auth_type=%s enabled=%t",
-				service.SystemID, service.ServiceID, service.TargetURL, service.AuthType, service.Enabled))
+			fmt.Sprintf("system_id=%d service_id=%s target_url=%s auth_type=%s enabled=%t credential_passthrough=%t",
+				service.SystemID, service.ServiceID, service.TargetURL, service.AuthType, service.Enabled,
+				containsCredentialHeader(service.PassThroughHeaders)))
 		writeJSON(w, http.StatusCreated, newServiceView(*service))
 	case r.Method == http.MethodPut && !isCollection:
 		var input serviceInput
@@ -173,9 +174,19 @@ func (h *handler) handleServices(w http.ResponseWriter, r *http.Request) {
 			mapRepoError(w, err)
 			return
 		}
+		// Record the routing-target transition (old -> new) so a reroute of
+		// a credential-bearing service is traceable in the audit trail. An
+		// unchanged target is logged as the stored value only. Passthrough
+		// headers are reduced to a boolean — header values and downstream
+		// credentials never enter the audit detail.
+		targetDetail := service.TargetURL
+		if existing != nil && existing.TargetURL != service.TargetURL {
+			targetDetail = fmt.Sprintf("%s -> %s", existing.TargetURL, service.TargetURL)
+		}
 		h.auditAdmin(r, "service.update", "service", strconv.FormatInt(service.ID, 10),
-			fmt.Sprintf("system_id=%d service_id=%s target_url=%s auth_type=%s enabled=%t",
-				service.SystemID, service.ServiceID, service.TargetURL, service.AuthType, service.Enabled))
+			fmt.Sprintf("system_id=%d service_id=%s target_url=%s auth_type=%s enabled=%t credential_passthrough=%t",
+				service.SystemID, service.ServiceID, targetDetail, service.AuthType, service.Enabled,
+				containsCredentialHeader(service.PassThroughHeaders)))
 		writeJSON(w, http.StatusOK, newServiceView(*service))
 	case r.Method == http.MethodDelete && !isCollection:
 		if id < 1 {
