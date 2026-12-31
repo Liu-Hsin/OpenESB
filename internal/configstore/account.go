@@ -122,12 +122,49 @@ func (s *SQLiteStore) CreateAccount(ctx context.Context, account *esb.Account) e
 	return nil
 }
 
+// UpdateAccount persists new account fields. When the stored account is an
+// enabled administrator and the update would disable or demote it, the
+// last-admin check and the write run inside one transaction: the guard reads
+// the count of other enabled administrators from the same snapshot the write
+// is applied to, so two concurrent demotions can never both pass and leave
+// the installation without any enabled administrator (esb.ErrLastAdmin).
 func (s *SQLiteStore) UpdateAccount(ctx context.Context, account *esb.Account) error {
 	if account == nil || account.ID < 1 {
 		return errors.New("valid account is required")
 	}
 	now := time.Now().UnixMilli()
-	result, err := s.db.ExecContext(ctx, `UPDATE sys_account SET username = ?, display_name = ?,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin account update: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	var currentRole string
+	var currentEnabled int
+	err = tx.QueryRowContext(ctx, `SELECT role, enabled FROM sys_account WHERE id = ?`, account.ID).
+		Scan(&currentRole, &currentEnabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return esb.ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("read account for update: %w", err)
+	}
+	if currentEnabled != 0 && currentRole == string(esb.RoleAdmin) &&
+		(!account.Enabled || account.Role != esb.RoleAdmin) {
+		var others int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_account
+			WHERE id <> ? AND enabled = 1 AND role = ?`, account.ID, string(esb.RoleAdmin)).Scan(&others); err != nil {
+			return fmt.Errorf("count other enabled administrators: %w", err)
+		}
+		if others == 0 {
+			return esb.ErrLastAdmin
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE sys_account SET username = ?, display_name = ?,
 		role = ?, enabled = ?, password_hash = ?, updated_at = ? WHERE id = ?`,
 		account.Username, account.DisplayName, string(account.Role),
 		boolInt(account.Enabled), account.PasswordHash, now, account.ID)
@@ -137,6 +174,10 @@ func (s *SQLiteStore) UpdateAccount(ctx context.Context, account *esb.Account) e
 	if err := requireChanged(result); err != nil {
 		return err
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit account update: %w", err)
+	}
+	committed = true
 	account.UpdatedAt = now
 	return nil
 }
