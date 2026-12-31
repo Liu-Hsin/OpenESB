@@ -10,9 +10,25 @@ import (
 	"strconv"
 	"strings"
 
+	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/openesb/forwardmq/internal/syncproxy"
 	"github.com/openesb/forwardmq/pkg/esb"
 )
+
+// isInvalidConn reports whether err is a driver-level stale pooled
+// connection ("invalid connection"): the OS or MySQL reaped the loopback
+// connection while it sat idle and database/sql does not retry
+// driver.ErrInvalidConn on behalf of the caller. Such reads are idempotent,
+// so the handler retries once before surfacing the failure.
+func isInvalidConn(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gomysql.ErrInvalidConn) {
+		return true
+	}
+	return strings.Contains(err.Error(), "invalid connection")
+}
 
 var (
 	// dsnUserInfoPattern matches user:password@tcp(...) style driver DSNs,
@@ -121,6 +137,12 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			PageSize:   pageSize,
 		}
 		items, total, err := h.auditRepo.Query(r.Context(), query)
+		if isInvalidConn(err) {
+			// Stale pooled connection: retrying on a fresh one is safe
+			// because the read is idempotent.
+			slog.Default().Warn("audit log query hit a stale pooled connection; retrying once")
+			items, total, err = h.auditRepo.Query(r.Context(), query)
+		}
 		if err != nil {
 			slog.Default().Error("audit log query failed",
 				"error", redactAuditQueryError(err),
@@ -147,6 +169,10 @@ func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log, err := h.auditRepo.GetByID(r.Context(), id)
+		if isInvalidConn(err) {
+			slog.Default().Warn("audit log fetch hit a stale pooled connection; retrying once")
+			log, err = h.auditRepo.GetByID(r.Context(), id)
+		}
 		if err != nil {
 			mapRepoError(w, err)
 			return
