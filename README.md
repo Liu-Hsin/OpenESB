@@ -6,7 +6,7 @@ OpenESB 是一套用 **Go + Vue 3** 实现的轻量级企业服务总线：A 系
 
 > **项目文档**：想完整了解项目结构、工作原理、代码实现、部署、服务管理与运维实施，请阅读 [项目介绍与技术白皮书](docs/overview/project-overview-v1.0.md)；当前完整需求基线见 [需求文档 v3.0](docs/requirements/requirements-v3.0.md)。
 
-> **当前状态**：最新预发布 `v0.3.0`（遵循 SemVer 0.x：核心契约仍在演进，跨版本升级请阅读「升级与迁移说明」）；`master` 已合流 L1 P0（限流、熔断、共享幂等）、L1 P1（live/ready、OTel trace、登录限流、会话哈希、凭据密钥环、启动期安全策略）、外部评审修复第一至三批（入站 HMAC 认证、可选 TLS、登录计时均衡、审计脱敏与角色裁剪、审计 DSN 必填、原子去重占位）及 V-01 内部重试端点收敛，并通过真库全流程回归。本分支 `fix/audit-v1-all` 进一步合流全量代码审计 v1.0 的 38 条发现修复（H1–H4 / M1–M17 / L1–L17，47 个修复提交）与补充加固 S1–S3，逐条对照见 [docs/tests/audit-fixes-v1.0.md](docs/tests/audit-fixes-v1.0.md)，审计原文见 [docs/tests/code-audit-v1.0.md](docs/tests/code-audit-v1.0.md)。
+> **当前状态**：最新发布 `v0.5.0`（遵循 SemVer 0.x：核心契约仍在演进，跨版本升级请阅读「升级与迁移说明」与 [CHANGELOG.md](CHANGELOG.md)）；`master` 已合流 L1 全部里程碑、代码审计 v1.0 全量修复（H/M/L/S）、残留安全加固两批（PR #32/#33：透传白名单交集、审计三级截断、重试脱敏解耦、登录限长、最后管理员事务化、query 签名一致性、SSRF 基线恒定化、路由目标管理员专属）与运维加固批次（PR #34：调用日志/幂等 claim/管理审计三类保留期、`esb_call_log` 自动迁移 InnoDB+utf8mb4），并通过真库与三进程冒烟回归。发布物由 tag 触发的 CI 自动产出（linux amd64/arm64、darwin arm64、windows amd64）。
 > v1.0 的异步 WAL 消息队列基线保留在 `cmd/forwardmq` 与 `internal/gateway`、`internal/queue`、`internal/dispatcher`、`internal/forwarder`、`internal/retry` 中，不参与同步主链路。
 
 ## 目录
