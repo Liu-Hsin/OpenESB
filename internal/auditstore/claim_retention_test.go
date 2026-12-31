@@ -162,3 +162,41 @@ func TestRunDisabledWhenBothRetentionsOff(t *testing.T) {
 		t.Fatal("Run must return immediately when call-log and claim retention are both disabled")
 	}
 }
+
+func TestRunOnceAlsoPrunesExpiredOKClaims(t *testing.T) {
+	job, mock := newRetentionMock(t)
+	job.cfg = RetentionConfig{ClaimDays: 7}.withDefaults()
+
+	// Claim-only config: RunOnce skips the call-log pass entirely (Days <= 0
+	// would make the cutoff degenerate to "now") and runs the claim pass.
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT system_code, request_id FROM esb_request_claim")).
+		WithArgs(sqlmock.AnyArg(), 500).
+		WillReturnRows(sqlmock.NewRows([]string{"system_code", "request_id"}).AddRow("ERP", "req-old"))
+	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM esb_request_claim WHERE (system_code, request_id) IN")).
+		WithArgs("ERP", "req-old").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	stats := job.RunOnce(context.Background())
+	if stats.ArchivedRows != 0 || stats.DeletedRows != 0 {
+		t.Fatalf("unexpected call-log stats: %+v", stats)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunOnceSkipsClaimPassWhenDisabled(t *testing.T) {
+	job, mock := newRetentionMock(t)
+	job.cfg = RetentionConfig{Days: 7, ArchiveDir: t.TempDir(), Delete: true}.withDefaults() // ClaimDays unset
+
+	mock.ExpectQuery("SELECT id, request_id").WithArgs(sqlmock.AnyArg(), int64(0), 500).
+		WillReturnRows(sqlmock.NewRows(retentionTestColumns))
+
+	stats := job.RunOnce(context.Background())
+	if stats.ArchivedRows != 0 || stats.DeletedRows != 0 {
+		t.Fatalf("unexpected call-log stats: %+v", stats)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}

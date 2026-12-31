@@ -194,7 +194,7 @@ func (j *RetentionJob) deleteAllowed() bool {
 func (j *RetentionJob) RunOnce(ctx context.Context) RetentionStats {
 	started := j.now()
 	stats := RetentionStats{}
-	if j == nil || j.db == nil || !j.cfg.Enabled() {
+	if j == nil || j.db == nil || (!j.cfg.Enabled() && !j.cfg.ClaimEnabled()) {
 		return stats
 	}
 	if !j.mu.TryLock() {
@@ -204,6 +204,21 @@ func (j *RetentionJob) RunOnce(ctx context.Context) RetentionStats {
 	}
 	defer j.mu.Unlock()
 
+	// The call-log pass only runs when call-log retention is enabled: with
+	// Days <= 0 the cutoff would degenerate to "now" and treat every row as
+	// expired. Claim-only deployments therefore skip straight to the claim
+	// pass at the end of RunOnce.
+	if j.cfg.Enabled() {
+		stats = j.runCallLogRetention(ctx, started)
+	}
+	j.runClaimRetention(ctx)
+	return stats
+}
+
+// runCallLogRetention performs one archive/delete pass over expired
+// esb_call_log rows. Caller must hold j.mu.
+func (j *RetentionJob) runCallLogRetention(ctx context.Context, started time.Time) RetentionStats {
+	stats := RetentionStats{}
 	if j.cfg.Delete && j.cfg.ArchiveDir == "" && !j.cfg.AllowNoArchive {
 		stats.Refused = true
 		stats.Duration = j.now().Sub(started)
