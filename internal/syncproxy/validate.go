@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/openesb/forwardmq/pkg/netguard"
 )
@@ -22,8 +23,42 @@ func validateRequiredHeaders(header mapHeader) error {
 		if len(value) > 128 {
 			return fmt.Errorf("header %s exceeds 128 characters", name)
 		}
+		if !utf8.ValidString(value) {
+			return fmt.Errorf("header %s is not valid UTF-8", name)
+		}
+		if hasControlCharacter(value) {
+			return fmt.Errorf("header %s contains control characters", name)
+		}
+		if hasFourByteRune(value) {
+			return fmt.Errorf("header %s contains four-byte UTF-8 characters", name)
+		}
 	}
 	return nil
+}
+
+// hasControlCharacter reports whether value contains a C0 or C1 control rune
+// or DEL. Such bytes — including tab — cannot be stored in a utf8mb3 column
+// without corrupting audit rows, so callers reject them outright.
+func hasControlCharacter(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasFourByteRune reports whether value contains a rune outside the BMP.
+// Four-byte UTF-8 sequences (emoji and other astral runes) exceed the utf8mb3
+// charset of the audit tables and would fail the audit insert with MySQL
+// error 1366, so requests carrying them are rejected up front.
+func hasFourByteRune(value string) bool {
+	for _, r := range value {
+		if r > 0xFFFF {
+			return true
+		}
+	}
+	return false
 }
 
 // rejectAbbreviatedHeaders reports the use of a header spelling the bus
