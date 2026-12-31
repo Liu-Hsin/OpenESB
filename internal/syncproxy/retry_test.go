@@ -188,13 +188,13 @@ func TestRetryRefusesMaskedRecords(t *testing.T) {
 		})
 	}
 
-	t.Run("unmatched literal stars are allowed", func(t *testing.T) {
+	t.Run("literal stars as substring are allowed", func(t *testing.T) {
 		audit := &testAuditRepo{}
 		handler := newRetryTestHandler(HandlerConfig{}, upstream.URL, audit)
 		old := retryCandidate()
-		old.ReqBody = `{"note":"***"}`
+		old.ReqBody = `{"note":"***abc","other":"end***"}`
 		if _, err := handler.Retry(context.Background(), old); err != nil {
-			t.Fatalf("unexpected refusal for unmatched field: %v", err)
+			t.Fatalf("unexpected refusal for substring values: %v", err)
 		}
 		if upstreamHits != 1 {
 			t.Fatalf("upstream hits=%d, want 1", upstreamHits)
@@ -354,5 +354,124 @@ func TestRetryAttemptCap(t *testing.T) {
 	old.AttemptNo = maxRetryAttempts - 1
 	if _, err := handler.Retry(context.Background(), old); err != nil {
 		t.Fatalf("attempt below cap should be allowed: %v", err)
+	}
+}
+
+// TestRetryRefusesMaskedRecordsAfterConfigChange verifies that the "***"
+// placeholder detection does not depend on the currently configured
+// AuditMaskFields: records masked under an older configuration must still be
+// refused after an administrator narrows or replaces the mask field list.
+func TestRetryRefusesMaskedRecordsAfterConfigChange(t *testing.T) {
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+
+	cases := []struct {
+		name   string
+		mutate func(*esb.CallLog)
+	}{
+		{"masked header for removed field", func(c *esb.CallLog) {
+			c.ReqHeaders = map[string]string{"Authorization": "***", "Content-Type": "application/json"}
+		}},
+		{"masked query param for removed field", func(c *esb.CallLog) {
+			c.ReqParams = map[string][]string{"password": {"***"}}
+		}},
+		{"masked json body field for removed field", func(c *esb.CallLog) {
+			c.ReqBody = `{"password":"***","note":"keep"}`
+		}},
+		{"masked base64 json body field for removed field", func(c *esb.CallLog) {
+			c.ReqBody = "base64:" + base64Encode([]byte(`{"api_key":"***"}`))
+		}},
+		{"masked placeholder inside array", func(c *esb.CallLog) {
+			c.ReqBody = `{"items":["***","real"]}`
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/narrowed", func(t *testing.T) {
+			audit := &testAuditRepo{}
+			// Current config no longer masks password/token/authorization.
+			handler := newRetryTestHandler(HandlerConfig{AuditMaskFields: parseAuditMaskFields("note")},
+				upstream.URL, audit)
+			old := retryCandidate()
+			tc.mutate(old)
+			call, err := handler.Retry(context.Background(), old)
+			if !errors.Is(err, ErrMaskedRecordRetryRefused) {
+				t.Fatalf("err=%v, want ErrMaskedRecordRetryRefused", err)
+			}
+			if !strings.Contains(err.Error(), old.RequestID) {
+				t.Fatalf("err=%v, want it to mention request id %q", err, old.RequestID)
+			}
+			if call != nil {
+				t.Fatalf("refused retry returned call: %+v", call)
+			}
+			if upstreamHits != 0 {
+				t.Fatalf("upstream received %d request(s) for a masked record", upstreamHits)
+			}
+			if logs := audit.snapshot(); len(logs) != 0 {
+				t.Fatalf("masked retry was audited: %+v", logs)
+			}
+		})
+		t.Run(tc.name+"/disabled", func(t *testing.T) {
+			audit := &testAuditRepo{}
+			// Masking explicitly disabled via an empty field list.
+			handler := newRetryTestHandler(HandlerConfig{AuditMaskFields: []string{}},
+				upstream.URL, audit)
+			old := retryCandidate()
+			tc.mutate(old)
+			if _, err := handler.Retry(context.Background(), old); !errors.Is(err, ErrMaskedRecordRetryRefused) {
+				t.Fatalf("err=%v, want ErrMaskedRecordRetryRefused", err)
+			}
+		})
+	}
+}
+
+// TestRetryRejectsOnlyExactPlaceholderValues verifies that values merely
+// containing "***" as a substring are replayed without refusal.
+func TestRetryRejectsOnlyExactPlaceholderValues(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Key") != "***abc" {
+			t.Errorf("header value was not replayed: %q", r.Header.Get("X-Key"))
+		}
+		if r.URL.Query().Get("note") != "end***" {
+			t.Errorf("query value was not replayed: %q", r.URL.Query().Get("note"))
+		}
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `{"value":"***abc","nested":{"list":["end***"]}}` {
+			t.Errorf("replayed body=%q", body)
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+
+	handler := newRetryTestHandler(HandlerConfig{}, upstream.URL, &testAuditRepo{})
+	old := retryCandidate()
+	old.ReqHeaders = map[string]string{"X-Key": "***abc", "Content-Type": "application/json"}
+	old.ReqParams = map[string][]string{"note": {"end***"}}
+	old.ReqBody = `{"value":"***abc","nested":{"list":["end***"]}}`
+	if _, err := handler.Retry(context.Background(), old); err != nil {
+		t.Fatalf("substring values should not be refused: %v", err)
+	}
+}
+
+// TestJSONContainsMaskedValueDeepNesting verifies that deeply nested payloads
+// beyond the scan depth limit neither panic nor trip the detector.
+func TestJSONContainsMaskedValueDeepNesting(t *testing.T) {
+	deepBody := func(levels int, leaf string) []byte {
+		for i := 0; i < levels; i++ {
+			leaf = `{"child":` + leaf + `}`
+		}
+		return []byte(leaf)
+	}
+	if !jsonContainsMaskedValue(deepBody(maxMaskScanDepth-1, `"***"`)) {
+		t.Fatal("placeholder within the depth limit was not detected")
+	}
+	if jsonContainsMaskedValue(deepBody(maxMaskScanDepth+10, `"***"`)) {
+		t.Fatal("placeholder beyond the depth limit must not be detected (depth-bounded scan)")
+	}
+	if jsonContainsMaskedValue(deepBody(maxMaskScanDepth+10, `"plain"`)) {
+		t.Fatal("plain value beyond the depth limit was flagged")
 	}
 }
