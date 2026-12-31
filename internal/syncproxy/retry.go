@@ -125,7 +125,7 @@ func (h *Handler) Retry(ctx context.Context, old *esb.CallLog) (*esb.CallLog, er
 	retryCtx, cancel := context.WithTimeout(ctx, serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
 	breakerRecord = true
-	response, err := h.forward(retryCtx, target, call.HTTPMethod, inbound, forwardBody,
+	response, err := h.forward(retryCtx, target, call.HTTPMethod, inbound, query.Encode(), forwardBody,
 		system.SystemCode, old.ServiceID, call.RequestID, service.AllowPrivateTarget, *service)
 	if err == nil && response != nil {
 		breakerOutcome = response.StatusCode < 500

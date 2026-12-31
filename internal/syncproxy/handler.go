@@ -60,11 +60,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requestBody, readErr = io.ReadAll(io.LimitReader(r.Body, h.cfg.MaxBodyBytes+1))
 		_ = r.Body.Close()
 	}
+	// Parse the inbound query explicitly instead of relying on URL.Query():
+	// URL.Query() silently discards url.ParseQuery errors, so a request whose
+	// query only partially parses (for example "id=123&x=%zz") would be signed
+	// over the surviving parameters while the forwarding chain still sees the
+	// full RawQuery. Parsing here lets the signature, the audit record and the
+	// upstream request share one query representation.
+	parsedQuery, queryErr := url.ParseQuery(r.URL.RawQuery)
 	base := esb.CallLog{
 		RequestID: requestID, SystemCode: systemName, ServiceID: serviceID,
 		SrcPath: truncateRunes(r.URL.RequestURI(), maxSrcPathRunes), HTTPMethod: method,
 		ReqHeaders: auditHeaders(r.Header, h.cfg.SensitiveHeaders),
-		ReqParams:  maskAuditParams(r.URL.Query(), h.cfg.AuditMaskFields),
+		ReqParams:  maskAuditParams(parsedQuery, h.cfg.AuditMaskFields),
 		ReqBody:    encodeBody(maskAuditBody(requestBody, h.cfg.AuditMaskFields, headerValue(r.Header, "Content-Type"))),
 		ESBStatus:  "REJECTED", AttemptNo: 1, CreatedAt: time.Now().UnixMilli(),
 	}
@@ -80,6 +87,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if int64(len(requestBody)) > h.cfg.MaxBodyBytes {
 		base.ErrorMsg = truncateErrorMsg("request body exceeds configured limit")
 		reject(http.StatusRequestEntityTooLarge, "ESB_40001", base.ErrorMsg)
+		return
+	}
+	if queryErr != nil {
+		base.ErrorMsg = truncateErrorMsg("invalid query string: " + queryErr.Error())
+		reject(http.StatusBadRequest, "ESB_40001", "invalid query string")
 		return
 	}
 	if !supportedMethod(method) {
@@ -137,7 +149,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := authenticateInbound(r.Header, method, requestID, system.SystemCode, serviceID,
-		r.URL.Path, r.URL.Query().Encode(), requestBody, *h.cfg.DataAuth); err != nil {
+		r.URL.Path, parsedQuery.Encode(), requestBody, *h.cfg.DataAuth); err != nil {
 		base.ErrorMsg = truncateErrorMsg("inbound authentication failed: " + err.Error())
 		reject(http.StatusUnauthorized, "ESB_40101", "inbound authentication failed")
 		return
@@ -185,7 +197,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = claimer.CompleteRequest(ctx, system.SystemCode, requestID, status)
 		}
 		defer releaseClaim()
-	} else if exists, err := h.requestAlreadySucceeded(r.Context(), requestID); err != nil {
+	} else if exists, err := h.requestAlreadySucceeded(r.Context(), system.SystemCode, requestID); err != nil {
 		base.ErrorMsg = truncateErrorMsg("check request id: " + err.Error())
 		reject(http.StatusInternalServerError, "ESB_50001", "request validation unavailable")
 		return
@@ -247,7 +259,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	breakerRecord = true
 	callCtx, cancel := context.WithTimeout(r.Context(), serviceTimeout(service.TimeoutMS, h.cfg.MaxTimeoutMS))
 	defer cancel()
-	response, forwardErr := h.forward(callCtx, service.TargetURL, base.HTTPMethod, r, outboundBody,
+	response, forwardErr := h.forward(callCtx, service.TargetURL, base.HTTPMethod, r, parsedQuery.Encode(), outboundBody,
 		system.SystemCode, serviceID, requestID, service.AllowPrivateTarget, *service)
 	base.DurationMS = time.Since(started).Milliseconds()
 	if forwardErr != nil {
@@ -350,11 +362,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyResponse(w, response.Header, response.StatusCode, responseBody, requestID)
 }
 
-func (h *Handler) requestAlreadySucceeded(ctx context.Context, requestID string) (bool, error) {
+func (h *Handler) requestAlreadySucceeded(ctx context.Context, systemCode, requestID string) (bool, error) {
 	if h.auditRepo == nil {
 		return false, errors.New("audit repository unavailable")
 	}
-	return h.auditRepo.ExistsSuccessfulRequest(ctx, requestID)
+	return h.auditRepo.ExistsSuccessfulRequest(ctx, systemCode, requestID)
 }
 
 func (h *Handler) reject(w http.ResponseWriter, r *http.Request, call *esb.CallLog, status int, code, message string) {
