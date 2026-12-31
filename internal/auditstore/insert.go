@@ -6,9 +6,35 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/openesb/forwardmq/pkg/esb"
 )
+
+// maxErrorMsgColumnRunes bounds the error_msg value written to the
+// esb_call_log.error_msg TEXT column. A longer value fails the insert with
+// MySQL error 1406 in strict SQL mode, which would drop the audit row (and,
+// for the async writer, the whole batch). Every error_msg write goes through
+// clampErrorMsg as a last line of defense regardless of upstream handling.
+const maxErrorMsgColumnRunes = 512
+
+// clampErrorMsg cuts an audit error message to maxErrorMsgColumnRunes runes
+// and appends a visible marker when truncation happened.
+func clampErrorMsg(value string) string {
+	if utf8.RuneCountInString(value) <= maxErrorMsgColumnRunes {
+		return value
+	}
+	cut := 0
+	count := 0
+	for index := range value {
+		if count == maxErrorMsgColumnRunes {
+			cut = index
+			break
+		}
+		count++
+	}
+	return value[:cut] + "...[truncated]"
+}
 
 func (s *MySQLStore) Insert(ctx context.Context, call *esb.CallLog) (int64, error) {
 	if call == nil {
@@ -54,7 +80,7 @@ func (s *MySQLStore) Insert(ctx context.Context, call *esb.CallLog) (int64, erro
 		call.RequestID, call.SystemCode, call.ServiceID, call.SrcPath, call.TargetURL,
 		call.HTTPMethod, string(reqHeaders), string(reqParams), call.ReqBody,
 		respHeaders, call.RespBody, respStatus, call.ESBStatus, call.DurationMS,
-		nullableString(call.ErrorMsg), retryOf, attempt, createdAt)
+		nullableString(clampErrorMsg(call.ErrorMsg)), retryOf, attempt, createdAt)
 	if err != nil {
 		return 0, fmt.Errorf("insert call log: %w", err)
 	}
