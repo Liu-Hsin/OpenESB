@@ -90,6 +90,7 @@ type proxyConfig struct {
 	CircuitProbes         int
 	ReadyMaxAuditFailures int64
 	MetricsToken          string
+	PassThroughHeaders    []string
 }
 
 func envString(key, fallback string) string {
@@ -126,6 +127,28 @@ func envFloat(key string, fallback float64) float64 {
 	return fallback
 }
 
+func envStringList(key string) []string {
+	raw := os.Getenv(key)
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var values []string
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		lower := strings.ToLower(item)
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		values = append(values, item)
+	}
+	return values
+}
+
 func loadConfig() proxyConfig {
 	errorRate := envFloat("ESB_CIRCUIT_ERROR_RATE", 0)
 	return proxyConfig{
@@ -150,6 +173,7 @@ func loadConfig() proxyConfig {
 		CircuitProbes:         envInt("ESB_CIRCUIT_PROBES", 3),
 		ReadyMaxAuditFailures: int64(envInt("ESB_READY_MAX_AUDIT_FAILURES", 0)),
 		MetricsToken:          strings.TrimSpace(os.Getenv("ESB_METRICS_TOKEN")),
+		PassThroughHeaders:    envStringList("ESB_PASS_THROUGH_HEADERS"),
 	}
 }
 
@@ -162,18 +186,19 @@ func auditStatsProvider(store *auditstore.AsyncStore) syncproxy.AuditStatsProvid
 
 func newHandler(cfg proxyConfig, cfgRepo esb.ConfigRepo, auditRepo esb.AuditRepo, asyncStore *auditstore.AsyncStore) http.Handler {
 	proxy := syncproxy.NewHandler(syncproxy.HandlerConfig{
-		StrictSSRF:        cfg.StrictSSRF,
-		MaxBodyBytes:      cfg.MaxBodyBytes,
-		MaxTimeoutMS:      cfg.TimeoutMS,
-		GlobalQPS:         cfg.GlobalQPS,
-		TenantQPS:         cfg.TenantQPS,
-		RateLimitTenants:  cfg.RateLimitTenants,
-		CircuitEnabled:    cfg.CircuitEnabled,
-		CircuitWindow:     time.Duration(cfg.CircuitWindowMS) * time.Millisecond,
-		CircuitErrorRate:  cfg.CircuitErrorRate,
-		CircuitMinSamples: cfg.CircuitMinSamples,
-		CircuitCooldown:   time.Duration(cfg.CircuitCooldownMS) * time.Millisecond,
-		CircuitProbes:     cfg.CircuitProbes,
+		StrictSSRF:         cfg.StrictSSRF,
+		MaxBodyBytes:       cfg.MaxBodyBytes,
+		MaxTimeoutMS:       cfg.TimeoutMS,
+		PassThroughHeaders: cfg.PassThroughHeaders,
+		GlobalQPS:          cfg.GlobalQPS,
+		TenantQPS:          cfg.TenantQPS,
+		RateLimitTenants:   cfg.RateLimitTenants,
+		CircuitEnabled:     cfg.CircuitEnabled,
+		CircuitWindow:      time.Duration(cfg.CircuitWindowMS) * time.Millisecond,
+		CircuitErrorRate:   cfg.CircuitErrorRate,
+		CircuitMinSamples:  cfg.CircuitMinSamples,
+		CircuitCooldown:    time.Duration(cfg.CircuitCooldownMS) * time.Millisecond,
+		CircuitProbes:      cfg.CircuitProbes,
 	}, cfgRepo, auditRepo)
 
 	if asyncStore != nil {
