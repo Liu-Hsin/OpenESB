@@ -254,6 +254,9 @@ func main() {
 		defer lazy.Close()
 		auditRepo = lazy
 		mysqlAuditStore = lazy
+		// Best-effort pool priming: keeps the first admin log query from
+		// racing a cold or OS-reaped connection. Never blocks startup.
+		lazy.Warmup(2, logger)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
