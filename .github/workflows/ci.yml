@@ -107,3 +107,78 @@ jobs:
           name: openesb-linux-amd64
           path: openesb-linux-amd64.tar.gz
           retention-days: 14
+
+  release-build:
+    name: Release artifacts (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: [web]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { goos: linux,   goarch: amd64, ext: tar.gz }
+          - { goos: linux,   goarch: arm64, ext: tar.gz }
+          - { goos: darwin,  goarch: arm64, ext: tar.gz }
+          - { goos: windows, goarch: amd64, ext: zip }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build binaries
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p staging/bin
+          SUFFIX=""
+          if [ "${{ matrix.goos }}" = "windows" ]; then SUFFIX=".exe"; fi
+          go build -o staging/bin/esb-proxy${SUFFIX}  ./cmd/esb-proxy
+          go build -o staging/bin/esb-admin${SUFFIX}  ./cmd/esb-admin
+          go build -o staging/bin/esb-web${SUFFIX}    ./cmd/esb-web
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: staging/web/dist
+
+      - name: Create archive
+        env:
+          NAME: openesb-${{ matrix.goos }}-${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          if [ "$EXT" = "zip" ]; then
+            zip -r "${NAME}.zip" staging
+          else
+            tar -czf "${NAME}.tar.gz" staging
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: openesb-${{ matrix.goos }}-${{ matrix.goarch }}.*
+          retention-days: 7
+
+  release-publish:
+    name: Publish GitHub release
+    needs: [release-build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release create "$GITHUB_REF_NAME" dist/* --title "OpenESB $GITHUB_REF_NAME" --generate-notes
