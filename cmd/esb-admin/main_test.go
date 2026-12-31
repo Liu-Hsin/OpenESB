@@ -158,6 +158,97 @@ func TestRunSessionPurgerNoOpsWithoutRepoOrInterval(t *testing.T) {
 	}
 }
 
+type fakeAdminAuditPurger struct {
+	mu       sync.Mutex
+	cutoffs  []int64
+	err      error
+	sig      chan struct{}
+	affected int64
+}
+
+func (f *fakeAdminAuditPurger) DeleteAdminAuditBefore(_ context.Context, cutoffMillis int64) (int64, error) {
+	f.mu.Lock()
+	f.cutoffs = append(f.cutoffs, cutoffMillis)
+	err := f.err
+	removed := f.affected
+	f.mu.Unlock()
+	if f.sig != nil {
+		select {
+		case f.sig <- struct{}{}:
+		default:
+		}
+	}
+	return removed, err
+}
+
+func TestRunAdminAuditPurgerPurgesAtStartupAndOnInterval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := &fakeAdminAuditPurger{sig: make(chan struct{}, 16)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runAdminAuditPurger(ctx, fake, 30, 10*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	select {
+	case <-fake.sig:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no initial admin audit purge")
+	}
+	select {
+	case <-fake.sig:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no periodic admin audit purge")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("admin audit purger did not stop after context cancellation")
+	}
+	fake.mu.Lock()
+	cutoffs := append([]int64(nil), fake.cutoffs...)
+	fake.mu.Unlock()
+	if len(cutoffs) < 2 {
+		t.Fatalf("purge calls = %d, want at least 2", len(cutoffs))
+	}
+	if cutoffs[0] <= 0 {
+		t.Fatalf("cutoff = %d, want current epoch millis", cutoffs[0])
+	}
+}
+
+func TestRunAdminAuditPurgerLogsErrorsAndNoOpsWhenDisabled(t *testing.T) {
+	// days <= 0 or nil repo must be a no-op without touching the store.
+	runAdminAuditPurger(context.Background(), nil, 30, time.Hour, nil)
+	fake := &fakeAdminAuditPurger{}
+	runAdminAuditPurger(context.Background(), fake, 0, time.Hour, nil)
+	fake.mu.Lock()
+	calls := len(fake.cutoffs)
+	fake.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("disabled purger still ran: %d calls", calls)
+	}
+
+	// Errors are logged as warnings, not fatal.
+	ctx, cancel := context.WithCancel(context.Background())
+	failing := &fakeAdminAuditPurger{err: errors.New("database is locked"), sig: make(chan struct{}, 16)}
+	var buf bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runAdminAuditPurger(ctx, failing, 7, time.Hour, slog.New(slog.NewTextHandler(&buf, nil)))
+	}()
+	select {
+	case <-failing.sig:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no initial admin audit purge")
+	}
+	cancel()
+	<-done
+	if !strings.Contains(buf.String(), "admin audit retention purge failed") {
+		t.Fatalf("purge error was not logged: %s", buf.String())
+	}
+}
+
 func TestAdminServerHasWriteTimeoutAboveRetryTimeout(t *testing.T) {
 	server := newAdminServer("127.0.0.1:0", http.NotFoundHandler())
 	if server.ReadTimeout != 10*time.Second {
