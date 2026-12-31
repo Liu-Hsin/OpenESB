@@ -29,11 +29,11 @@ func (s *MySQLStore) GetByID(ctx context.Context, id int64) (*esb.CallLog, error
 	return call, nil
 }
 
-func (s *MySQLStore) ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error) {
+func (s *MySQLStore) ExistsSuccessfulRequest(ctx context.Context, systemCode, requestID string) (bool, error) {
 	var exists int
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM esb_call_log WHERE request_id = ? AND esb_status = 'OK'
-	)`, requestID).Scan(&exists)
+		SELECT 1 FROM esb_call_log WHERE system_name = ? AND request_id = ? AND esb_status = 'OK'
+	)`, systemCode, requestID).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check successful request: %w", err)
 	}

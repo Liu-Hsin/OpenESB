@@ -250,7 +250,7 @@ func TestAsyncInsertRejectsNil(t *testing.T) {
 	}
 }
 
-func newDedupTestStore(lookup func(context.Context, string) (bool, error)) *AsyncStore {
+func newDedupTestStore(lookup func(context.Context, string, string) (bool, error)) *AsyncStore {
 	return &AsyncStore{
 		cfg: AsyncConfig{
 			DedupLookupTimeout: 50 * time.Millisecond,
@@ -261,12 +261,12 @@ func newDedupTestStore(lookup func(context.Context, string) (bool, error)) *Asyn
 
 func TestAsyncExistsSuccessfulRequestSharedHitIsNotCachedLocally(t *testing.T) {
 	calls := 0
-	store := newDedupTestStore(func(context.Context, string) (bool, error) {
+	store := newDedupTestStore(func(context.Context, string, string) (bool, error) {
 		calls++
 		return true, nil
 	})
 	for i := 0; i < 2; i++ {
-		exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-1")
+		exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1")
 		if err != nil || !exists {
 			t.Fatalf("call %d: exists=%v err=%v", i, exists, err)
 		}
@@ -278,12 +278,12 @@ func TestAsyncExistsSuccessfulRequestSharedHitIsNotCachedLocally(t *testing.T) {
 
 func TestAsyncExistsSuccessfulRequestSharedMiss(t *testing.T) {
 	calls := 0
-	store := newDedupTestStore(func(context.Context, string) (bool, error) {
+	store := newDedupTestStore(func(context.Context, string, string) (bool, error) {
 		calls++
 		return false, nil
 	})
 	for i := 0; i < 2; i++ {
-		exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-1")
+		exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1")
 		if err != nil || exists {
 			t.Fatalf("call %d: exists=%v err=%v", i, exists, err)
 		}
@@ -299,10 +299,10 @@ func TestAsyncExistsSuccessfulRequestFailsOpenOnLookupError(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(previous)
 
-	store := newDedupTestStore(func(context.Context, string) (bool, error) {
+	store := newDedupTestStore(func(context.Context, string, string) (bool, error) {
 		return false, errors.New("connection refused")
 	})
-	exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-1")
+	exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1")
 	if err != nil || exists {
 		t.Fatalf("expected fail-open, got exists=%v err=%v", exists, err)
 	}
@@ -315,12 +315,12 @@ func TestAsyncExistsSuccessfulRequestFailsOpenOnLookupError(t *testing.T) {
 }
 
 func TestAsyncExistsSuccessfulRequestFailsOpenOnTimeout(t *testing.T) {
-	store := newDedupTestStore(func(ctx context.Context, _ string) (bool, error) {
+	store := newDedupTestStore(func(ctx context.Context, _ string, _ string) (bool, error) {
 		<-ctx.Done()
 		return false, ctx.Err()
 	})
 	start := time.Now()
-	exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-1")
+	exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1")
 	elapsed := time.Since(start)
 	if err != nil || exists {
 		t.Fatalf("expected fail-open on timeout, got exists=%v err=%v", exists, err)
@@ -335,7 +335,7 @@ func TestAsyncExistsSuccessfulRequestFailsOpenOnTimeout(t *testing.T) {
 
 func TestAsyncExistsSuccessfulRequestWithoutMySQL(t *testing.T) {
 	store := &AsyncStore{cfg: AsyncConfig{DedupLookupTimeout: 20 * time.Millisecond}}
-	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-1"); err != nil || exists {
+	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1"); err != nil || exists {
 		t.Fatalf("expected miss without lookup backend, got exists=%v err=%v", exists, err)
 	}
 	if store.DedupFallbacks() != 0 {
@@ -353,21 +353,21 @@ func TestAsyncExistsSuccessfulRequestUsesMySQLQuery(t *testing.T) {
 		cfg:   AsyncConfig{DedupLookupTimeout: time.Second},
 		mysql: &MySQLStore{db: db},
 	}
-	query := regexp.QuoteMeta("SELECT EXISTS(")
-	mock.ExpectQuery(query).WithArgs("req-1").
+	query := "system_name = \\? AND request_id = \\?"
+	mock.ExpectQuery(query).WithArgs("A", "req-1").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
-	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-1"); err != nil || !exists {
+	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1"); err != nil || !exists {
 		t.Fatalf("expected shared MySQL hit, got exists=%v err=%v", exists, err)
 	}
 	// A shared hit must not populate a local cache: the next call queries MySQL.
-	mock.ExpectQuery(query).WithArgs("req-1").
+	mock.ExpectQuery(query).WithArgs("A", "req-1").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
-	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-1"); err != nil || !exists {
+	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1"); err != nil || !exists {
 		t.Fatalf("expected second shared MySQL hit, got exists=%v err=%v", exists, err)
 	}
 
-	mock.ExpectQuery(query).WithArgs("req-2").WillReturnError(errors.New("connection refused"))
-	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-2"); err != nil || exists {
+	mock.ExpectQuery(query).WithArgs("A", "req-2").WillReturnError(errors.New("connection refused"))
+	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-2"); err != nil || exists {
 		t.Fatalf("expected fail-open on MySQL error, got exists=%v err=%v", exists, err)
 	}
 	if store.DedupFallbacks() != 1 {

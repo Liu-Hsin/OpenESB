@@ -75,7 +75,7 @@ func (m *memClaimRepo) Insert(context.Context, *esb.CallLog) (int64, error) { re
 func (m *memClaimRepo) GetByID(context.Context, int64) (*esb.CallLog, error) {
 	return nil, esb.ErrNotFound
 }
-func (m *memClaimRepo) ExistsSuccessfulRequest(context.Context, string) (bool, error) {
+func (m *memClaimRepo) ExistsSuccessfulRequest(context.Context, string, string) (bool, error) {
 	return false, nil
 }
 func (m *memClaimRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64, error) {

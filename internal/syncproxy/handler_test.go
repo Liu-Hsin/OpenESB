@@ -74,7 +74,7 @@ func (m *testAuditRepo) Insert(_ context.Context, call *esb.CallLog) (int64, err
 func (m *testAuditRepo) GetByID(context.Context, int64) (*esb.CallLog, error) {
 	return nil, esb.ErrNotFound
 }
-func (m *testAuditRepo) ExistsSuccessfulRequest(context.Context, string) (bool, error) {
+func (m *testAuditRepo) ExistsSuccessfulRequest(context.Context, string, string) (bool, error) {
 	return m.exists, nil
 }
 func (m *testAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64, error) {
@@ -213,7 +213,7 @@ func TestStrictSSRFRejectsLoopbackTarget(t *testing.T) {
 		StrictSSRF: true, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	}, &testConfigRepo{
 		system:  esb.System{ID: 11, SystemCode: "A", Description: "A system", Enabled: true},
-		service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://127.0.0.1:8080", Enabled: true},
+		service: esb.Service{SystemID: 11, ServiceID: "SVC", TargetURL: "http://localhost:8080", Enabled: true},
 	}, audit)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, requestFor(""))
@@ -223,6 +223,7 @@ func TestStrictSSRFRejectsLoopbackTarget(t *testing.T) {
 }
 
 func TestStrictSSRFAllowsPrivateTargetOnlyWithServicePermission(t *testing.T) {
+	restoreBaselineHostPolicy(t)
 	privateTarget := "http://" + net.JoinHostPort(net.IPv4(10, 20, 30, 40).String(), "8000") + "/resource"
 	for _, test := range []struct {
 		target              string
@@ -241,6 +242,33 @@ func TestStrictSSRFAllowsPrivateTargetOnlyWithServicePermission(t *testing.T) {
 		err := validateTarget(test.target, true, true)
 		if (err == nil) != test.privatePermissionOK {
 			t.Errorf("validateTarget(%q, private permission) err=%v", test.target, err)
+		}
+	}
+}
+
+// TestNonStrictSSRFStillEnforcesBaselineHostPolicy verifies that the
+// baseline host policy (hostname blacklist + public-IP rule) is applied
+// even when ESB_STRICT_SSRF=false, which now only disables the dial-layer
+// deep validation.
+func TestNonStrictSSRFStillEnforcesBaselineHostPolicy(t *testing.T) {
+	restoreBaselineHostPolicy(t)
+	for _, test := range []struct {
+		target             string
+		allowPrivateTarget bool
+		wantErr            bool
+	}{
+		{target: "http://localhost:8000/resource", wantErr: true},
+		{target: "http://127.0.0.1:8000/resource", wantErr: true},
+		{target: "http://169.254.169.254/latest/meta-data", wantErr: true},
+		{target: "http://metadata.google.internal/computeMetadata/v1", wantErr: true},
+		{target: "http://10.0.0.1:8000/resource", wantErr: true},
+		{target: "http://192.168.1.10:8000/resource", allowPrivateTarget: true},
+		{target: "https://api.example.com/v1"},
+	} {
+		err := validateTarget(test.target, false, test.allowPrivateTarget)
+		if (err != nil) != test.wantErr {
+			t.Errorf("validateTarget(%q, strict=false, private=%v) err=%v, wantErr=%v",
+				test.target, test.allowPrivateTarget, err, test.wantErr)
 		}
 	}
 }

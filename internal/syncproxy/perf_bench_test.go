@@ -90,7 +90,7 @@ func (r *perfAuditRepo) Insert(ctx context.Context, call *esb.CallLog) (int64, e
 func (r *perfAuditRepo) GetByID(ctx context.Context, id int64) (*esb.CallLog, error) {
 	return nil, esb.ErrNotFound
 }
-func (r *perfAuditRepo) ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error) {
+func (r *perfAuditRepo) ExistsSuccessfulRequest(ctx context.Context, systemCode, requestID string) (bool, error) {
 	return false, nil
 }
 func (r *perfAuditRepo) Query(ctx context.Context, q esb.LogQuery) ([]esb.CallLog, int64, error) {

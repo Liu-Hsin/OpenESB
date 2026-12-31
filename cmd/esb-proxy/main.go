@@ -28,7 +28,7 @@ func (noopAuditRepo) Insert(context.Context, *esb.CallLog) (int64, error) { retu
 func (noopAuditRepo) GetByID(context.Context, int64) (*esb.CallLog, error) {
 	return nil, esb.ErrNotFound
 }
-func (noopAuditRepo) ExistsSuccessfulRequest(context.Context, string) (bool, error) {
+func (noopAuditRepo) ExistsSuccessfulRequest(context.Context, string, string) (bool, error) {
 	return false, nil
 }
 func (noopAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64, error) {

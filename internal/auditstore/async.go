@@ -62,7 +62,7 @@ type AsyncStore struct {
 	cfg           AsyncConfig
 	mysql         *MySQLStore
 	ch            chan *esb.CallLog
-	dedupLookup   func(context.Context, string) (bool, error)
+	dedupLookup   func(context.Context, string, string) (bool, error)
 	dedupFallback atomic.Int64
 	dropped       atomic.Int64
 	written       atomic.Int64
@@ -186,7 +186,7 @@ func (s *AsyncStore) Insert(_ context.Context, call *esb.CallLog) (int64, error)
 // Repositories backed by AsyncStore claim the (system_code, request_id) key
 // atomically through RequestClaimer before forwarding; this lookup remains for
 // repositories that do not implement esb.RequestClaimer.
-func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID string) (bool, error) {
+func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, systemCode, requestID string) (bool, error) {
 	if requestID == "" {
 		return false, nil
 	}
@@ -200,7 +200,7 @@ func (s *AsyncStore) ExistsSuccessfulRequest(ctx context.Context, requestID stri
 
 	lookupCtx, cancel := context.WithTimeout(ctx, s.dedupLookupTimeout())
 	defer cancel()
-	exists, err := lookup(lookupCtx, requestID)
+	exists, err := lookup(lookupCtx, systemCode, requestID)
 	if err != nil {
 		// Fail open silently and count: per-request logging would turn a
 		// MySQL outage into a stderr flood on the forwarding path.

@@ -41,11 +41,33 @@ func TestInsertAndExistsSuccessfulRequest(t *testing.T) {
 		t.Fatalf("Insert id=%d call=%+v err=%v", id, call, err)
 	}
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS(")).
-		WithArgs("req-1").
+		WithArgs("A", "req-1").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
-	exists, err := store.ExistsSuccessfulRequest(context.Background(), "req-1")
+	exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1")
 	if err != nil || !exists {
 		t.Fatalf("ExistsSuccessfulRequest=%v, %v", exists, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExistsSuccessfulRequestScopesToSystemCode(t *testing.T) {
+	store, mock := mockStore(t)
+	// The lookup must constrain both system_name and request_id so a request
+	// id that succeeded for one calling system cannot block another system.
+	expectation := `system_name = \? AND request_id = \? AND esb_status = 'OK'`
+	mock.ExpectQuery(expectation).
+		WithArgs("A", "req-1").
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(0))
+	mock.ExpectQuery(expectation).
+		WithArgs("B", "req-1").
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
+	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "A", "req-1"); err != nil || exists {
+		t.Fatalf("same id for system A: exists=%v err=%v", exists, err)
+	}
+	if exists, err := store.ExistsSuccessfulRequest(context.Background(), "B", "req-1"); err != nil || !exists {
+		t.Fatalf("same id for system B: exists=%v err=%v", exists, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
