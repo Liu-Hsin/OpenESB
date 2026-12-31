@@ -102,6 +102,22 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PARAM", "invalid credentials payload")
 		return
 	}
+	// decodeJSON already caps the request body at 1 MB, but even that much
+	// data may legally decode into one huge username. Cap the credential
+	// fields themselves: the login limiter embeds the username verbatim in
+	// its LRU keys, so an oversized username would amplify memory per
+	// request. Lengths are measured in bytes, matching the 64-byte username
+	// cap enforced by buildAccount. The check runs before any limiter state
+	// is read or written, so oversized payloads cost nothing, cannot pollute
+	// limiter keys and do not reveal whether a username exists.
+	const (
+		maxLoginUsernameBytes = 128
+		maxLoginPasswordBytes = 1024
+	)
+	if len(input.Username) > maxLoginUsernameBytes || len(input.Password) > maxLoginPasswordBytes {
+		writeError(w, http.StatusBadRequest, "INVALID_PARAM", "credentials exceed the allowed length")
+		return
+	}
 	username := strings.TrimSpace(input.Username)
 	limiter := h.loginLimiter
 	if limiter == nil {
