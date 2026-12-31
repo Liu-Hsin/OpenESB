@@ -34,11 +34,32 @@ type adminConfig struct {
 	BootstrapUser string
 	BootstrapPass string
 	BootstrapName string
+
+	AdminAuditRetentionDays     int
+	AdminAuditRetentionInterval time.Duration
 }
 
 func envString(key, fallback string) string {
 	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
 		return value
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		if parsed, err := strconv.Atoi(value); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		if parsed, err := time.ParseDuration(value); err == nil {
+			return parsed
+		}
 	}
 	return fallback
 }
@@ -64,6 +85,9 @@ func loadConfig() adminConfig {
 		BootstrapUser: strings.TrimSpace(os.Getenv("ESB_ADMIN_USERNAME")),
 		BootstrapPass: os.Getenv("ESB_ADMIN_PASSWORD"),
 		BootstrapName: strings.TrimSpace(os.Getenv("ESB_ADMIN_DISPLAY_NAME")),
+
+		AdminAuditRetentionDays:     envInt("ESB_ADMIN_AUDIT_RETENTION_DAYS", 0),
+		AdminAuditRetentionInterval: envDuration("ESB_AUDIT_RETENTION_INTERVAL", adminAuditPurgeInterval),
 	}
 }
 
@@ -113,6 +137,10 @@ func ensureBootstrapAccount(ctx context.Context, repo esb.AccountRepo, logger *s
 // the configuration database.
 const sessionPurgeInterval = time.Hour
 
+// adminAuditPurgeInterval is the fallback period for sys_admin_audit retention
+// cleanup when ESB_AUDIT_RETENTION_INTERVAL is not set.
+const adminAuditPurgeInterval = time.Hour
+
 // sessionPurger is the subset of esb.AccountRepo required for periodic
 // session cleanup.
 type sessionPurger interface {
@@ -132,6 +160,53 @@ func runSessionPurger(ctx context.Context, repo sessionPurger, interval time.Dur
 	purge := func() {
 		if err := repo.PurgeExpiredSessions(ctx, time.Now().UnixMilli()); err != nil && ctx.Err() == nil {
 			logger.Warn("purge expired sessions failed", "error", err)
+		}
+	}
+	purge()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			purge()
+		}
+	}
+}
+
+// adminAuditPurger is the subset of esb.AdminAuditRepo required for periodic
+// sys_admin_audit cleanup.
+type adminAuditPurger interface {
+	DeleteAdminAuditBefore(ctx context.Context, cutoffMillis int64) (int64, error)
+}
+
+// runAdminAuditPurger removes sys_admin_audit rows older than the configured
+// retention window once immediately and then on every interval tick until ctx
+// is cancelled. days <= 0 disables it so administrative audit history is kept
+// forever by default.
+func runAdminAuditPurger(ctx context.Context, repo adminAuditPurger, days int, interval time.Duration, logger *slog.Logger) {
+	if repo == nil || days <= 0 {
+		return
+	}
+	if interval <= 0 {
+		interval = adminAuditPurgeInterval
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Info("admin audit retention job started", "days", days, "interval", interval.String())
+	purge := func() {
+		cutoff := time.Now().AddDate(0, 0, -days).UnixMilli()
+		removed, err := repo.DeleteAdminAuditBefore(ctx, cutoff)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Warn("admin audit retention purge failed", "error", err)
+			}
+			return
+		}
+		if removed > 0 {
+			logger.Info("admin audit retention purge removed expired rows", "deleted", removed, "days", days)
 		}
 	}
 	purge()
@@ -197,6 +272,7 @@ func main() {
 	}
 	go runSessionPurger(ctx, cfgRepo, sessionPurgeInterval, logger)
 	go auditstore.NewStoreRetentionJob(mysqlAuditStore, auditstore.RetentionConfigFromEnv(), logger).Run(ctx)
+	go runAdminAuditPurger(ctx, cfgRepo, cfg.AdminAuditRetentionDays, cfg.AdminAuditRetentionInterval, logger)
 
 	accounts, err := cfgRepo.ListAccounts(ctx)
 	if err != nil {
