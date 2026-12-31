@@ -103,7 +103,7 @@ func NewAsync(cfg AsyncConfig) (*AsyncStore, error) {
 	}
 	db.SetMaxOpenConns(16)
 	db.SetMaxIdleConns(8)
-	db.SetConnMaxLifetime(30 * time.Minute)
+	applyFreshnessTuning(db)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &AsyncStore{
@@ -118,6 +118,10 @@ func NewAsync(cfg AsyncConfig) (*AsyncStore, error) {
 	}
 	s.wg.Add(1)
 	go s.reapClaimsLoop(ctx)
+	// Prime the pool so the first forwarded request or admin query does not
+	// race a cold (or OS-reaped) connection. Non-blocking, best-effort; the
+	// warmup goroutine self-terminates via its own 10s timeout.
+	s.mysql.Warmup(2, nil)
 	return s, nil
 }
 
