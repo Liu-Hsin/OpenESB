@@ -70,6 +70,85 @@ func TestAccountRepoCRUD(t *testing.T) {
 	}
 }
 
+// TestUpdateAccountRejectsDemotingLastAdmin verifies the transactional
+// last-admin guard. Concurrent demotions are simulated with sequential calls:
+// each call sees the committed state at its own transaction snapshot, so a
+// rejected demotion must leave the last enabled administrator untouched.
+func TestUpdateAccountRejectsDemotingLastAdmin(t *testing.T) {
+	store, err := NewSQLite(SQLiteConfig{Path: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	last := &esb.Account{Username: "root", Role: esb.RoleAdmin, Enabled: true, PasswordHash: "hash"}
+	if err := store.CreateAccount(ctx, last); err != nil {
+		t.Fatal(err)
+	}
+
+	demote := &esb.Account{ID: last.ID, Username: "root", DisplayName: "Root",
+		Role: esb.RoleViewer, Enabled: true, PasswordHash: "hash"}
+	if err := store.UpdateAccount(ctx, demote); !errors.Is(err, esb.ErrLastAdmin) {
+		t.Fatalf("demote last admin error = %v, want ErrLastAdmin", err)
+	}
+	disable := &esb.Account{ID: last.ID, Username: "root", DisplayName: "Root",
+		Role: esb.RoleAdmin, Enabled: false, PasswordHash: "hash"}
+	if err := store.UpdateAccount(ctx, disable); !errors.Is(err, esb.ErrLastAdmin) {
+		t.Fatalf("disable last admin error = %v, want ErrLastAdmin", err)
+	}
+	stored, err := store.GetAccountByID(ctx, last.ID)
+	if err != nil || !stored.Enabled || stored.Role != esb.RoleAdmin {
+		t.Fatalf("last admin was modified: %+v, %v", stored, err)
+	}
+
+	// Updates that keep an enabled administrator enabled are never blocked,
+	// even when it is the only admin.
+	rename := &esb.Account{ID: last.ID, Username: "root", DisplayName: "Root Renamed",
+		Role: esb.RoleAdmin, Enabled: true, PasswordHash: "hash"}
+	if err := store.UpdateAccount(ctx, rename); err != nil {
+		t.Fatalf("cosmetic update of last admin = %v", err)
+	}
+
+	// A disabled administrator account carries no guard: it can be updated
+	// freely because it does not satisfy the invariant.
+	if err := store.DeleteAccount(ctx, last.ID); err != nil {
+		t.Fatal(err)
+	}
+	off := &esb.Account{Username: "off", Role: esb.RoleAdmin, Enabled: false, PasswordHash: "hash"}
+	if err := store.CreateAccount(ctx, off); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAccount(ctx, &esb.Account{ID: off.ID, Username: "off",
+		Role: esb.RoleViewer, Enabled: false, PasswordHash: "hash"}); err != nil {
+		t.Fatalf("update disabled admin = %v", err)
+	}
+
+	// Once a second enabled administrator exists, either one may be demoted.
+	root := &esb.Account{Username: "root", Role: esb.RoleAdmin, Enabled: true, PasswordHash: "hash"}
+	if err := store.CreateAccount(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	backup := &esb.Account{Username: "backup", Role: esb.RoleAdmin, Enabled: true, PasswordHash: "hash"}
+	if err := store.CreateAccount(ctx, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAccount(ctx, &esb.Account{ID: root.ID, Username: "root",
+		Role: esb.RoleOperator, Enabled: true, PasswordHash: "hash"}); err != nil {
+		t.Fatalf("demote admin with backup = %v", err)
+	}
+	// Demoting the backup in turn would leave "backup" as the last admin,
+	// so only a further enabled administrator unlocks it.
+	carol := &esb.Account{Username: "carol", Role: esb.RoleAdmin, Enabled: true, PasswordHash: "hash"}
+	if err := store.CreateAccount(ctx, carol); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAccount(ctx, &esb.Account{ID: backup.ID, Username: "backup",
+		Role: esb.RoleViewer, Enabled: true, PasswordHash: "hash"}); err != nil {
+		t.Fatalf("demote non-last admin = %v", err)
+	}
+}
+
 func TestAccountSessionLifecycle(t *testing.T) {
 	store, err := NewSQLite(SQLiteConfig{Path: ":memory:"})
 	if err != nil {

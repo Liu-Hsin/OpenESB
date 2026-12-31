@@ -9,6 +9,11 @@ var (
 	ErrDuplicate         = errors.New("duplicate record")
 	ErrNotFound          = errors.New("record not found")
 	ErrSystemHasServices = errors.New("system has services")
+	// ErrLastAdmin reports an update that would disable or demote the only
+	// enabled administrator account. Account repositories must enforce the
+	// guard inside the same transaction as the write so concurrent updates
+	// can never leave the installation without an enabled administrator.
+	ErrLastAdmin = errors.New("cannot remove the last enabled administrator")
 )
 
 type ConfigRepo interface {
