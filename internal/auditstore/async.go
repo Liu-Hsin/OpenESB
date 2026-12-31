@@ -476,6 +476,6 @@ func callInsertArgs(call *esb.CallLog) []any {
 		call.RequestID, call.SystemCode, call.ServiceID, call.SrcPath, call.TargetURL,
 		call.HTTPMethod, string(reqHeaders), string(reqParams), call.ReqBody,
 		respHeaders, call.RespBody, respStatus, call.ESBStatus, call.DurationMS,
-		nullableString(call.ErrorMsg), retryOf, attempt, createdAt,
+		nullableString(clampErrorMsg(call.ErrorMsg)), retryOf, attempt, createdAt,
 	}
 }
