@@ -74,7 +74,7 @@ func (m *testAuditRepo) Insert(_ context.Context, call *esb.CallLog) (int64, err
 func (m *testAuditRepo) GetByID(context.Context, int64) (*esb.CallLog, error) {
 	return nil, esb.ErrNotFound
 }
-func (m *testAuditRepo) ExistsSuccessfulRequest(context.Context, string) (bool, error) {
+func (m *testAuditRepo) ExistsSuccessfulRequest(context.Context, string, string) (bool, error) {
 	return m.exists, nil
 }
 func (m *testAuditRepo) Query(context.Context, esb.LogQuery) ([]esb.CallLog, int64, error) {

@@ -26,7 +26,7 @@ func (m *failingAuditRepo) GetByID(context.Context, int64) (*esb.CallLog, error)
 	return nil, m.err
 }
 
-func (m *failingAuditRepo) ExistsSuccessfulRequest(context.Context, string) (bool, error) {
+func (m *failingAuditRepo) ExistsSuccessfulRequest(context.Context, string, string) (bool, error) {
 	return false, m.err
 }
 

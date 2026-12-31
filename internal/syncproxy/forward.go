@@ -101,6 +101,7 @@ func (h *Handler) forward(
 	ctx context.Context,
 	target, method string,
 	inbound *http.Request,
+	inboundQuery string,
 	body []byte,
 	systemCode, serviceID, requestID string,
 	allowPrivateTarget bool,
@@ -112,7 +113,11 @@ func (h *Handler) forward(
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	outboundURL := *u
-	outboundURL.RawQuery = mergeQuery(u.RawQuery, inbound.URL.RawQuery)
+	mergedQuery, err := mergeQuery(u.RawQuery, inboundQuery)
+	if err != nil {
+		return nil, fmt.Errorf("merge query: %w", err)
+	}
+	outboundURL.RawQuery = mergedQuery
 	req, err := http.NewRequestWithContext(ctx, method, outboundURL.String(), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create upstream request: %w", err)
@@ -247,19 +252,21 @@ func applyDownstreamAuth(req *http.Request, service esb.Service) error {
 // mergeQuery combines the target URL's fixed query parameters with the
 // inbound request's query. Target parameters always win on key collisions so
 // callers cannot override fixed downstream parameters such as tokens,
-// versions or pagination. Malformed query strings are ignored rather than
-// concatenated verbatim.
-func mergeQuery(targetQuery, requestQuery string) string {
+// versions or pagination. A malformed query string on either side is reported
+// as an error instead of being silently dropped: silently clearing the query
+// would let a request signed with parameters reach the upstream without any
+// of them, which lenient upstreams may answer with unrestricted defaults.
+func mergeQuery(targetQuery, requestQuery string) (string, error) {
 	if targetQuery == "" && requestQuery == "" {
-		return ""
+		return "", nil
 	}
 	target, err := url.ParseQuery(targetQuery)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("parse target query: %w", err)
 	}
 	inbound, err := url.ParseQuery(requestQuery)
 	if err != nil {
-		return target.Encode()
+		return "", fmt.Errorf("parse inbound query: %w", err)
 	}
 	for key, values := range inbound {
 		if _, exists := target[key]; exists {
@@ -267,7 +274,7 @@ func mergeQuery(targetQuery, requestQuery string) string {
 		}
 		target[key] = values
 	}
-	return target.Encode()
+	return target.Encode(), nil
 }
 
 func copyResponse(w http.ResponseWriter, source http.Header, status int, body []byte, requestID string) {
